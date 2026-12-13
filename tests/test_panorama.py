@@ -15,8 +15,8 @@ import unittest
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 import numpy as np
-from PyQt5.QtCore import QCoreApplication, QPoint, QSettings, Qt
-from PyQt5.QtGui import QMouseEvent
+from PyQt5.QtCore import QCoreApplication, QEvent, QPoint, QSettings, Qt
+from PyQt5.QtGui import QKeyEvent, QMouseEvent
 from PyQt5.QtWidgets import QApplication
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -40,7 +40,15 @@ from coolscan.gui.main_window import (
     _export_scan_result,
     _orient_scan_landscape,
 )
-from coolscan.processing import RenderParams, _compute_oriented_ridge_map, remove_dust_ir_density
+from coolscan.processing import (
+    RenderParams,
+    _compute_oriented_ridge_map,
+    _develop_to_pos_f32,
+    develop_film_frame,
+    extract_strip_calibration,
+    remove_dust_ir_density,
+)
+from coolscan.scanner import ScanResult
 from coolscan.scsi_transport import (
     ERROR_IO_PENDING,
     ERROR_OPERATION_ABORTED,
@@ -136,6 +144,7 @@ class _MockCoolscanTransport(ScannerTransport):
         direction: int = ScannerTransport.DIR_NONE,
         data_out: bytes = b"",
         alloc_len: int = 0,
+        chunk_size: int = 65536,
     ) -> tuple[bytes, SenseInfo]:
         op = cdb[0]
         self.cdbs.append((op, cdb, data_out))
@@ -913,7 +922,7 @@ class TestPanoramaPipeline(unittest.TestCase):
                 self.assertTrue(win2._chk_panorama_mode.isChecked())
                 self.assertTrue(win2._chk_prepend_lead.isChecked())
                 self.assertAlmostEqual(win2._spin_flen.value(), 65.0, places=2)
-                self.assertAlmostEqual(win2._spin_pitch.value(), 68.0, places=2)
+                self.assertAlmostEqual(win2._spin_pitch.value(), 66.5, places=2)
                 self.assertEqual(len(win2._strip_canvas.frames), 3)
             finally:
                 win2._export_worker.stop()
@@ -971,6 +980,7 @@ class TestPanoramaPipeline(unittest.TestCase):
                 direction: int = ScannerTransport.DIR_NONE,
                 data_out: bytes = b"",
                 alloc_len: int = 0,
+                chunk_size: int = 65536,
             ) -> tuple[bytes, SenseInfo]:
                 op = cdb[0]
                 if op == 0x24:
@@ -980,6 +990,9 @@ class TestPanoramaPipeline(unittest.TestCase):
                         self.cdbs.append((op, cdb, data_out))
                         return b"", decode_sense(b"\x05\x05\x26\x00")
                 if op == 0x28:
+                    if cdb[2] != 0x00:
+                        self.cdbs.append((op, cdb, data_out))
+                        return bytes(alloc_len), _ok_sense()
                     w1 = self._active_windows.get(1, {})
                     if w1.get("scan_kind") == 0x02:
                         self.cdbs.append((op, cdb, data_out))
@@ -991,7 +1004,9 @@ class TestPanoramaPipeline(unittest.TestCase):
                         if len(raw) < alloc_len:
                             raw = raw + bytes(alloc_len - len(raw))
                         return raw[:alloc_len], _ok_sense()
-                return super().execute_cdb(cdb, direction=direction, data_out=data_out, alloc_len=alloc_len)
+                return super().execute_cdb(
+                    cdb, direction=direction, data_out=data_out, alloc_len=alloc_len, chunk_size=chunk_size
+                )
 
         t = _ContRetryMock()
         scanner = CoolscanScanner(transport=t)
@@ -1013,6 +1028,7 @@ class TestPanoramaPipeline(unittest.TestCase):
         self.assertLess(tail_ops.index(0xC1), tail_ops.index(0x00))
         self.assertLess(tail_ops.index(0x00), tail_ops.index(0x17))
 
+    @unittest.skipUnless(sys.platform == "win32", "Windows scsiscan.sys overlapped I/O test")
     def test_ls4000_overlapped_cancel_and_recover(self) -> None:
         import ctypes
         from unittest.mock import patch
@@ -1143,6 +1159,7 @@ class TestPanoramaPipeline(unittest.TestCase):
                 direction: int = ScannerTransport.DIR_NONE,
                 data_out: bytes = b"",
                 alloc_len: int = 0,
+                chunk_size: int = 65536,
             ) -> tuple[bytes, SenseInfo]:
                 op = cdb[0]
                 if self.inject_seq_err_op is not None and op == self.inject_seq_err_op:
@@ -1161,7 +1178,9 @@ class TestPanoramaPipeline(unittest.TestCase):
                     n_lines = max(1, alloc_len // (cont_lw * 6))
                     raw = np.full((n_lines, 3, cont_lw), 12000, dtype=">u2").tobytes()
                     return raw[:alloc_len].ljust(alloc_len, b"\x00"), _ok_sense()
-                return super().execute_cdb(cdb, direction=direction, data_out=data_out, alloc_len=alloc_len)
+                return super().execute_cdb(
+                    cdb, direction=direction, data_out=data_out, alloc_len=alloc_len, chunk_size=chunk_size
+                )
 
         for product in ("LS-4000 ED", "LS-50 ED"):
             tm = _AbortInjectMock(product=product)
@@ -1342,9 +1361,13 @@ class TestPanoramaPipeline(unittest.TestCase):
                 direction: int = ScannerTransport.DIR_NONE,
                 data_out: bytes = b"",
                 alloc_len: int = 0,
+                chunk_size: int = 65536,
             ) -> tuple[bytes, SenseInfo]:
                 op = cdb[0]
                 if op == 0x28:
+                    if cdb[2] != 0x00:
+                        self.cdbs.append((op, cdb, data_out))
+                        return bytes(alloc_len), _ok_sense()
                     w1 = self._active_windows.get(1, {})
                     if w1.get("scan_kind") == 0x02:
                         self.cdbs.append((op, cdb, data_out))
@@ -1414,7 +1437,9 @@ class TestPanoramaPipeline(unittest.TestCase):
                                 block[:, c, :] = vals_q
                     raw = block.tobytes()
                     return raw[:alloc_len].ljust(alloc_len, b"\x00"), _ok_sense()
-                return super().execute_cdb(cdb, direction=direction, data_out=data_out, alloc_len=alloc_len)
+                return super().execute_cdb(
+                    cdb, direction=direction, data_out=data_out, alloc_len=alloc_len, chunk_size=chunk_size
+                )
 
         for product, true_lead_mm, y_scale in [("LS-4000 ED", 5.0, 1.0), ("LS-50 ED", 2.5, 1.0195)]:
             tm = _LeadMockTransport(product=product, overview_start_mm=true_lead_mm)
@@ -1449,6 +1474,1531 @@ class TestPanoramaPipeline(unittest.TestCase):
             res_pano = sc.scan_window(0.0, 0.0, 25.06, 65.0, dpi=400, include_ir=False, skip_ae=True)
             self.assertEqual(res_pano.tile_count, 2)
             self.assertLess(res_pano.y_mm, 0.6)
+
+
+    def test_ls5000_profile_16bit_and_multisampling(self) -> None:
+        from coolscan.scanner import CoolscanScanner, ScannerProfile
+        from coolscan.sense_codes import SenseInfo, decode_sense
+        from coolscan.transport import ScannerTransport
+        from coolscan.usb_transport import UsbDeviceSummary
+
+        prof_code = ScannerProfile.for_model("LS-5000")
+        prof_name = ScannerProfile.for_model("Super Coolscan 5000 ED")
+        for prof in (prof_code, prof_name):
+            self.assertEqual(prof.model_key, "LS-5000")
+            self.assertEqual(prof.max_bits, 16)
+            self.assertTrue(prof.supports_multisampling)
+            self.assertTrue(prof.use_usb_512_block_padding)
+
+        class _FakeLS5000Transport(ScannerTransport):
+            def __init__(self) -> None:
+                super().__init__()
+                self.summary = UsbDeviceSummary(
+                    device_path="libusb://001:002",
+                    bus_type="usb",
+                    model_name="Super Coolscan 5000 ED (LS-5000)",
+                    product_code="LS-5000",
+                    vendor_id=0x04B0,
+                    product_id=0x4002,
+                    max_packet_size=512,
+                )
+                self.read_alloc_lens: list[int] = []
+                self.set_window_payloads: list[bytes] = []
+                self._line_idx = 0
+
+            @property
+            def is_open(self) -> bool:
+                return True
+
+            def open(self):
+                return self.summary
+
+            def close(self) -> None:
+                pass
+
+            def set_timeouts(self, read_s: int, write_s: int, event_s: int = 5) -> None:
+                pass
+
+            def reset_pipes(self) -> None:
+                pass
+
+            def recover(self) -> None:
+                pass
+
+            def execute_cdb(
+                self,
+                cdb: bytes,
+                direction: int = ScannerTransport.DIR_NONE,
+                data_out: bytes = b"",
+                alloc_len: int = 0,
+                chunk_size: int = 65536,
+            ) -> tuple[bytes, SenseInfo]:
+                op = cdb[0]
+                ok = decode_sense(bytes(18))
+                if op == 0x24:  # SET WINDOW
+                    self.set_window_payloads.append(data_out)
+                    return b"", ok
+                if op == 0x25:  # GET WINDOW
+                    buf = bytearray(max(alloc_len, 66))
+                    # Report 4x2 window at 16-bit, 3 channels (offsets match _parse_get_window_reply)
+                    # header 8B + descriptor
+                    # width at desc+12..16, length at desc+16..20, bits at desc+25
+                    struct.pack_into(">II", buf, 8 + 12, 4, 2)
+                    buf[8 + 25] = 16
+                    return bytes(buf[:alloc_len]), ok
+                if op == 0x28:  # READ(10)
+                    self.read_alloc_lens.append(alloc_len)
+                    # Channel-planar 1 line: 4 pixels x 3 channels x 2 bytes (big-endian u16)
+                    vals = [0xABCD, 0xABCD, 0xABCD, 0xABCD, 0x1234, 0x1234, 0x1234, 0x1234, 0xF00D, 0xF00D, 0xF00D, 0xF00D]
+                    raw = struct.pack(">" + "H" * len(vals), *vals)
+                    if len(raw) < alloc_len:
+                        raw += bytes(alloc_len - len(raw))
+                    self._line_idx += 1
+                    return raw[:alloc_len], ok
+                return bytes(alloc_len), ok
+
+        tr = _FakeLS5000Transport()
+        sc = CoolscanScanner(transport=tr)
+        sc.profile = prof_code
+        sc._profile_loaded = True
+        self.assertAlmostEqual(CoolscanScanner.LS5000_Y_SCALE, 1.0195, places=4)
+        self.assertAlmostEqual(CoolscanScanner.LS5000_Y_OFFSET_MM, 1.0, places=4)
+        self.assertAlmostEqual(
+            CoolscanScanner.LS5000_OVERVIEW_LINE_PITCH_MUD,
+            (4000.0 / 97.0) * (1.0295 / 1.0195),
+            places=4,
+        )
+        self.assertAlmostEqual(CoolscanScanner.LS50_OVERVIEW_LINE_PITCH_MUD, 4000.0 / 97.0, places=4)
+        self.assertAlmostEqual(sc.y_scale(), 1.0195, places=4)
+        self.assertAlmostEqual(sc.default_y_offset_mm(), 1.0, places=4)
+
+        # Verify LS-50 and LS-4000 defaults remain intact (backward compatibility)
+        sc_ls50 = CoolscanScanner(transport=_MockCoolscanTransport("LS-50 ED"))
+        sc_ls50.profile = ScannerProfile.for_model("LS-50 ED")
+        sc_ls50._profile_loaded = True
+        self.assertAlmostEqual(CoolscanScanner.LS50_Y_SCALE, 1.0195, places=4)
+        self.assertAlmostEqual(CoolscanScanner.LS50_Y_OFFSET_MM, 1.5, places=4)
+        self.assertAlmostEqual(sc_ls50.y_scale(), 1.0195, places=4)
+        self.assertAlmostEqual(sc_ls50.default_y_offset_mm(), 1.5, places=4)
+
+        sc_ls4000 = CoolscanScanner(transport=_MockCoolscanTransport("LS-4000 ED"))
+        sc_ls4000.profile = ScannerProfile.for_model("LS-4000 ED")
+        sc_ls4000._profile_loaded = True
+        self.assertAlmostEqual(sc_ls4000.y_scale(), 1.0, places=4)
+        self.assertAlmostEqual(sc_ls4000.default_y_offset_mm(), 3.80, places=4)
+
+        rgb, ir = sc._scan_single_tile(
+            x_off_mud=0,
+            y_off_mud=0,
+            lw=4,
+            lh=2,
+            pitch=1,
+            real_dpi=4000,
+            bit_depth=14,
+            include_ir=False,
+            exposures={1: 60000, 2: 60000, 3: 60000},
+        )
+        self.assertIsNone(ir)
+        self.assertEqual(rgb.shape, (2, 4, 3))
+        self.assertEqual(rgb.dtype, np.uint16)
+        # 16-bit LS-5000 must NOT shift bits (shift_bits == 0)
+        self.assertEqual(int(rgb[0, 0, 0]), 0xABCD)
+        self.assertEqual(int(rgb[0, 0, 1]), 0x1234)
+        self.assertEqual(int(rgb[0, 0, 2]), 0xF00D)
+        # Multi-line READ(0x28) on LS-5000 with per-line 512-byte USB stride (2 lines = 1024B in 1 READ)
+        self.assertEqual(len(tr.read_alloc_lens), 1)
+        self.assertTrue(all(n == 1024 for n in tr.read_alloc_lens))
+        # SET WINDOW descriptor byte w[26] (offset 8+26=34) must carry max_bits=16
+        self.assertEqual(len(tr.set_window_payloads), 3)
+        self.assertTrue(all(p[8 + 26] == 16 for p in tr.set_window_payloads))
+
+        # Verify scan_window enables multisampling=2 for LS-5000 (2 passes x 2 lines = 4 extra reads)
+        prev_reads = len(tr.read_alloc_lens)
+        tr.set_window_payloads.clear()
+        res_ms = sc.scan_window(
+            x_mm=0.0,
+            y_mm=0.0,
+            w_mm=1.0,
+            h_mm=0.5,
+            dpi=400,
+            bit_depth=14,
+            include_ir=False,
+            multisampling=2,
+            skip_ae=True,
+        )
+        self.assertEqual(res_ms.bit_depth, 16)
+        self.assertEqual(res_ms.multisampling, 2)
+        self.assertGreater(len(tr.read_alloc_lens), prev_reads)
+
+    def test_libusb_transport_protocol_and_routing(self) -> None:
+        from unittest import mock
+        import coolscan.transport as transport_mod
+        from coolscan.libusb_transport import LibUsbScanTransport, LibUsbTransportError
+        from coolscan.transport import ScannerTransport
+        from coolscan.usb_transport import UsbDeviceSummary
+
+        class _FakeEndpoint:
+            def __init__(self, reads: list[bytes]) -> None:
+                self.bEndpointAddress = 0x81
+                self.wMaxPacketSize = 512
+                self.writes: list[bytes] = []
+                self._reads = list(reads)
+
+            def write(self, payload: bytes, timeout: int = 0) -> int:
+                self.writes.append(bytes(payload))
+                return len(payload)
+
+            def read(self, size: int, timeout: int = 0) -> bytes:
+                if not self._reads:
+                    return b""
+                return self._reads.pop(0)[:size]
+
+        class _FakeDev:
+            def clear_halt(self, _addr: int) -> None:
+                pass
+
+        ok_sense = bytes(18)
+
+        # 1) DIR_IN with busy retry (0x00 -> 0x03 -> payload -> 0x06 sense)
+        ep_in = _FakeEndpoint([b"\x00", b"\x03", b"HELLO", ok_sense])
+        ep_out = _FakeEndpoint([])
+        tr = LibUsbScanTransport()
+        tr._dev = _FakeDev()
+        tr._ep_in = ep_in
+        tr._ep_out = ep_out
+        tr.summary = UsbDeviceSummary(
+            device_path="libusb://001:005",
+            bus_type="usb",
+            model_name="Super Coolscan 5000 ED (LS-5000)",
+            product_code="LS-5000",
+            vendor_id=0x04B0,
+            product_id=0x4002,
+            max_packet_size=512,
+        )
+        data, sense = tr.execute_cdb(b"\x12\x00\x00\x00\x05\x00", direction=ScannerTransport.DIR_IN, alloc_len=5)
+        self.assertEqual(data, b"HELLO")
+        self.assertEqual(sense.sense_key, 0)
+        self.assertEqual(ep_out.writes, [b"\x12\x00\x00\x00\x05\x00", b"\xd0", b"\xd0", b"\x06"])
+
+        # 2) DIR_OUT (0x02 -> payload -> 0x06 sense)
+        tr._ep_in = _FakeEndpoint([b"\x02", ok_sense])
+        tr._ep_out = _FakeEndpoint([])
+        data_out_res, sense_out = tr.execute_cdb(
+            b"\x24\x00\x00\x00\x00\x00\x00\x00\x04\x00",
+            direction=ScannerTransport.DIR_OUT,
+            data_out=b"\x01\x02\x03\x04",
+        )
+        self.assertEqual(data_out_res, b"")
+        self.assertEqual(sense_out.sense_key, 0)
+        self.assertEqual(tr._ep_out.writes[2], b"\x01\x02\x03\x04")
+
+        # 3) DIR_NONE (0x01 -> 0x06 sense)
+        tr._ep_in = _FakeEndpoint([b"\x01", ok_sense])
+        tr._ep_out = _FakeEndpoint([])
+        _, sense_none = tr.execute_cdb(b"\x00\x00\x00\x00\x00\x00", direction=ScannerTransport.DIR_NONE)
+        self.assertEqual(sense_none.sense_key, 0)
+
+        # 4) Cooperative cancel_io raises aborted LibUsbTransportError
+        tr.cancel_io()
+        with self.assertRaises(LibUsbTransportError) as ctx:
+            tr._check_cancelled()
+        self.assertTrue(ctx.exception.is_aborted)
+
+        # 5) Platform routing in coolscan.transport
+        fake_summary = tr.summary
+        with mock.patch.object(sys, "platform", "darwin"), mock.patch.object(
+            LibUsbScanTransport, "discover", return_value=[fake_summary]
+        ):
+            found = transport_mod.discover_all_scanners()
+            self.assertEqual(len(found), 1)
+            self.assertEqual(found[0].product_code, "LS-5000")
+            created = transport_mod.create_transport(fake_summary)
+            self.assertIsInstance(created, LibUsbScanTransport)
+
+    def test_strip_locked_calibration_and_exposure_consistency(self) -> None:
+        # 1) Color negative strip-locked calibration: dark vs bright frames + identical reference patch
+        base_true = np.array([0.86, 0.62, 0.42], dtype=np.float32)
+        h_f, w_f = 96, 96
+        yy, xx = np.mgrid[0:h_f, 0:w_f].astype(np.float32)
+        grad = 0.5 + 0.5 * np.sin(yy * 0.11) * np.cos(xx * 0.13)
+
+        # Thin negative frame (lower optical density -> darker positive scene)
+        d_thin = np.stack([0.18 + 0.30 * grad, 0.16 + 0.28 * grad, 0.15 + 0.26 * grad], axis=-1)
+        # Dense negative frame (higher optical density -> brighter positive scene)
+        d_dense = np.stack([0.75 + 0.45 * grad, 0.72 + 0.42 * grad, 0.70 + 0.40 * grad], axis=-1)
+
+        # Embed an identical mid-density reference patch into both frames
+        ref_d = np.array([0.55, 0.50, 0.46], dtype=np.float32)
+        d_thin[36:60, 36:60, :] = ref_d
+        d_dense[36:60, 36:60, :] = ref_d
+
+        def _d_to_u16(d_arr: np.ndarray) -> np.ndarray:
+            trans = base_true[None, None, :] * np.power(10.0, -d_arr)
+            return np.clip(np.round(trans * 65535.0), 1, 65535).astype(np.uint16)
+
+        frame_thin_u16 = _d_to_u16(d_thin)
+        frame_dense_u16 = _d_to_u16(d_dense)
+        border_u16 = _d_to_u16(np.zeros((h_f, 24, 3), dtype=np.float32))
+        strip_u16 = np.concatenate([border_u16, frame_thin_u16, border_u16, frame_dense_u16, border_u16], axis=1)
+
+        cal = extract_strip_calibration(strip_u16, film_type="color_negative")
+        self.assertEqual(cal["film_type"], "color_negative")
+        for key in ("base_rgb_norm", "d_low", "d_high", "gamma_blend"):
+            self.assertIn(key, cal)
+            self.assertEqual(len(cal[key]), 3)
+        self.assertTrue(np.allclose(cal["base_rgb_norm"], base_true, atol=0.02))
+
+        p_unlock = RenderParams(film_type="color_negative", ir_dust_removal=False, sharpness=0.0)
+        p_lock = RenderParams(film_type="color_negative", ir_dust_removal=False, sharpness=0.0, locked_calibration=cal)
+
+        pos_thin_u = _develop_to_pos_f32(frame_thin_u16, p_unlock)
+        pos_dense_u = _develop_to_pos_f32(frame_dense_u16, p_unlock)
+        pos_thin_l = _develop_to_pos_f32(frame_thin_u16, p_lock)
+        pos_dense_l = _develop_to_pos_f32(frame_dense_u16, p_lock)
+        assert pos_thin_u is not None and pos_dense_u is not None
+        assert pos_thin_l is not None and pos_dense_l is not None
+
+        # Without lock, per-frame auto-exposure makes identical reference patches diverge strongly
+        self.assertGreater(
+            float(np.abs(pos_thin_u[36:60, 36:60].mean() - pos_dense_u[36:60, 36:60].mean())),
+            0.10,
+        )
+        # With lock, identical reference patches match tightly and relative brightness is preserved
+        self.assertLess(float(np.max(np.abs(pos_thin_l[36:60, 36:60] - pos_dense_l[36:60, 36:60]))), 1e-4)
+        self.assertGreater(float(pos_dense_l.mean()) - float(pos_thin_l.mean()), 0.15)
+
+        # Film-type mismatch in locked_calibration must be safely ignored (falls back to unlocked)
+        p_mismatch = RenderParams(
+            film_type="color_negative",
+            ir_dust_removal=False,
+            sharpness=0.0,
+            locked_calibration={"film_type": "slide_positive", "pos_lo": 0.1, "pos_hi": 0.9},
+        )
+        pos_mismatch = _develop_to_pos_f32(frame_thin_u16, p_mismatch)
+        assert pos_mismatch is not None
+        self.assertTrue(np.allclose(pos_mismatch, pos_thin_u, atol=1e-5))
+
+        # 2) IR-repaired density_f32 path with locked_calibration and shifted per-frame base_rgb_norm
+        frame_base = np.array([0.54, 0.39, 0.27], dtype=np.float32)  # deliberately differs from lock base_true
+        density_clean = (
+            -np.log10(
+                np.clip(
+                    (frame_dense_u16.astype(np.float32) / np.float32(65535.0)) / frame_base[None, None, :],
+                    1e-4,
+                    1.0,
+                )
+            )
+        ).astype(np.float32)
+        raw_with_dust = frame_dense_u16.copy()
+        raw_with_dust[10:13, 10:13, :] = 120  # opaque dark dust in raw negative
+        defect_mask = np.zeros((h_f, w_f), dtype=np.uint8)
+        defect_mask[10:13, 10:13] = 255
+
+        pos_ir_direct = _develop_to_pos_f32(
+            raw_with_dust,
+            p_lock,
+            density_f32=density_clean,
+            base_rgb_norm=frame_base,
+            defect_mask=defect_mask,
+        )
+        pos_ir_density_only = _develop_to_pos_f32(
+            None,
+            p_lock,
+            density_f32=density_clean,
+            base_rgb_norm=frame_base,
+            defect_mask=None,
+        )
+        pos_unrepaired = _develop_to_pos_f32(raw_with_dust, p_lock)
+        assert pos_ir_direct is not None and pos_ir_density_only is not None and pos_unrepaired is not None
+        # Log-offset compensation (delta = log10(lock_base / frame_base)) matches clean direct locked output
+        self.assertLess(float(np.max(np.abs(pos_ir_direct - pos_dense_l))), 2e-3)
+        self.assertLess(float(np.max(np.abs(pos_ir_density_only - pos_dense_l))), 2e-3)
+        # Unrepaired dust pixel deviates strongly, confirming defect_mask repair actually took effect
+        self.assertGreater(float(np.mean(np.abs(pos_unrepaired[10:13, 10:13] - pos_dense_l[10:13, 10:13]))), 0.15)
+
+        # 3) Slide positive strip-locked calibration
+        slide_dark = np.clip((0.08 + 0.22 * grad)[..., None] * np.array([1.0, 0.95, 0.90]), 0.01, 0.99)
+        slide_bright = np.clip((0.55 + 0.35 * grad)[..., None] * np.array([1.0, 0.95, 0.90]), 0.01, 0.99)
+        ref_s = np.array([0.42, 0.38, 0.34], dtype=np.float32)
+        slide_dark[36:60, 36:60, :] = ref_s
+        slide_bright[36:60, 36:60, :] = ref_s
+        slide_dark_u16 = np.round(slide_dark * 65535.0).astype(np.uint16)
+        slide_bright_u16 = np.round(slide_bright * 65535.0).astype(np.uint16)
+        slide_strip_u16 = np.concatenate([slide_dark_u16, slide_bright_u16], axis=1)
+
+        slide_cal = extract_strip_calibration(slide_strip_u16, film_type="slide_positive")
+        self.assertEqual(slide_cal["film_type"], "slide_positive")
+        self.assertIn("pos_lo", slide_cal)
+        self.assertIn("pos_hi", slide_cal)
+        self.assertLess(slide_cal["pos_lo"], slide_cal["pos_hi"])
+
+        ps_lock = RenderParams(
+            film_type="slide_positive", ir_dust_removal=False, sharpness=0.0, locked_calibration=slide_cal
+        )
+        ps_dark = _develop_to_pos_f32(slide_dark_u16, ps_lock)
+        ps_bright = _develop_to_pos_f32(slide_bright_u16, ps_lock)
+        assert ps_dark is not None and ps_bright is not None
+        self.assertLess(float(np.max(np.abs(ps_dark[36:60, 36:60] - ps_bright[36:60, 36:60]))), 1e-4)
+        self.assertGreater(float(ps_bright.mean()) - float(ps_dark.mean()), 0.15)
+
+        # 4) CoolscanScanner._strip_overview_exposures consistency across LS-50, LS-4000, LS-5000 when skip_ae=True
+        class _OverviewExposureMock(_MockCoolscanTransport):
+            def execute_cdb(
+                self,
+                cdb: bytes,
+                direction: int = ScannerTransport.DIR_NONE,
+                data_out: bytes = b"",
+                alloc_len: int = 0,
+                chunk_size: int = 65536,
+            ) -> tuple[bytes, SenseInfo]:
+                if cdb[0] == 0x28 and self._active_windows.get(1, {}).get("scan_kind") == 0x02:
+                    self.cdbs.append((cdb[0], cdb, data_out))
+                    if self._is_ls50:
+                        n_lines = max(1, alloc_len // 1024)
+                        raw = np.full((n_lines, 1024), 64, dtype=np.uint8).tobytes()
+                        return raw[:alloc_len], _ok_sense()
+                    n_lines = max(1, alloc_len // (96 * 6))
+                    raw = np.full((n_lines, 3, 96), 12000, dtype=">u2").tobytes()
+                    return raw[:alloc_len].ljust(alloc_len, b"\x00"), _ok_sense()
+                return super().execute_cdb(
+                    cdb, direction=direction, data_out=data_out, alloc_len=alloc_len, chunk_size=chunk_size
+                )
+
+        ov_exp = {1: 81000, 2: 115000, 3: 132000}
+        for product in ("LS-50 ED", "LS-4000 ED", "LS-5000 ED"):
+            tm = _OverviewExposureMock(product=product)
+            sc = CoolscanScanner(transport=tm)
+            sc._cached_exposures = dict(ov_exp)
+            sc.scan_strip_overview(prepend_lead=False)
+            self.assertEqual(sc._strip_overview_exposures, ov_exp)
+
+            # A subsequent AE scan updates _cached_exposures but must NOT clobber _strip_overview_exposures
+            sc.scan_window(0.0, 2.5, 25.06, 20.0, dpi=400, include_ir=False, skip_ae=False)
+            self.assertEqual(sc._cached_exposures, tm.ae_exposures)
+            self.assertEqual(sc._strip_overview_exposures, ov_exp)
+
+            # Both single-tile and multi-tile skip_ae=True scans must lock to _strip_overview_exposures
+            for h_mm in (20.0, 65.0):
+                tm.set_window_calls.clear()
+                sc.scan_window(0.0, 2.5, 25.06, h_mm, dpi=400, include_ir=False, skip_ae=True)
+                scan_calls = [c for c in tm.set_window_calls if c["scan_kind"] == 0x01 and c["wid"] in (1, 2, 3)]
+                self.assertGreaterEqual(len(scan_calls), 3)
+                for c in scan_calls:
+                    self.assertEqual(c["exp"], ov_exp[c["wid"]])
+
+    def test_strip_trailing_empty_trim_film_end_and_auto_align(self) -> None:
+        # 1) _trim_strip_trailing_empty: dark & white margins, uint8 & uint16, IR, y_mm=0 and px/mm invariants
+        orig_h_mm = 232.0
+        n_y, n_x = 928, 96  # exact 4.0 px/mm
+        px_per_mm = n_y / orig_h_mm
+        film_rows = int(round(150.0 * px_per_mm))  # 600 rows of film, 328 rows (82 mm) trailing empty
+        rng = np.random.default_rng(1234)
+        film_tex = rng.integers(50, 175, size=(film_rows, n_x, 3), dtype=np.uint8)
+
+        for bg_val in (0, 255):
+            rgb = np.full((n_y, n_x, 3), bg_val, dtype=np.uint8)
+            rgb[:film_rows] = film_tex
+            ir = np.full((n_y, n_x), 30000, dtype=np.uint16)
+            res = ScanResult(
+                rgb=rgb,
+                ir=ir,
+                dpi=97,
+                bit_depth=8,
+                width_px=n_x,
+                height_px=n_y,
+                x_mm=0.0,
+                y_mm=0.0,
+                w_mm=25.06,
+                h_mm=orig_h_mm,
+            )
+            trimmed, trimmed_mm = CoolscanMainWindow._trim_strip_trailing_empty(res, pad_mm=4.0)
+            self.assertGreater(trimmed_mm, 70.0)
+            self.assertAlmostEqual(trimmed.y_mm, 0.0, places=6)
+            self.assertEqual(trimmed.height_px, trimmed.rgb.shape[0])
+            self.assertIsNotNone(trimmed.ir)
+            assert trimmed.ir is not None
+            self.assertEqual(trimmed.ir.shape[0], trimmed.height_px)
+            self.assertTrue(np.array_equal(trimmed.rgb[:film_rows], rgb[:film_rows]))
+            # px/mm scale invariant must remain unchanged
+            self.assertAlmostEqual(trimmed.height_px / trimmed.h_mm, px_per_mm, places=3)
+            self.assertAlmostEqual(trimmed.h_mm, 154.0, delta=0.5)
+
+        # uint16 variant
+        rgb16 = np.zeros((n_y, n_x, 3), dtype=np.uint16)
+        rgb16[:film_rows] = film_tex.astype(np.uint16) << 8
+        res16 = ScanResult(
+            rgb=rgb16, ir=None, dpi=97, bit_depth=16, width_px=n_x, height_px=n_y,
+            x_mm=0.0, y_mm=0.0, w_mm=25.06, h_mm=orig_h_mm,
+        )
+        t16, t16_mm = CoolscanMainWindow._trim_strip_trailing_empty(res16, pad_mm=4.0)
+        self.assertGreater(t16_mm, 70.0)
+        self.assertAlmostEqual(t16.height_px / t16.h_mm, px_per_mm, places=3)
+
+        # Short trailing empty (< 10 mm) or all-empty strip must NOT be trimmed
+        short_rgb = np.full((n_y, n_x, 3), 0, dtype=np.uint8)
+        short_rgb[: n_y - int(round(6.0 * px_per_mm))] = 110
+        res_short = ScanResult(
+            rgb=short_rgb, ir=None, dpi=97, bit_depth=8, width_px=n_x, height_px=n_y,
+            x_mm=0.0, y_mm=0.0, w_mm=25.06, h_mm=orig_h_mm,
+        )
+        unchanged, trim0 = CoolscanMainWindow._trim_strip_trailing_empty(res_short, pad_mm=4.0)
+        self.assertEqual(trim0, 0.0)
+        self.assertEqual(unchanged.height_px, n_y)
+
+        all_empty = ScanResult(
+            rgb=np.zeros((n_y, n_x, 3), dtype=np.uint8), ir=None, dpi=97, bit_depth=8,
+            width_px=n_x, height_px=n_y, x_mm=0.0, y_mm=0.0, w_mm=25.06, h_mm=orig_h_mm,
+        )
+        _, trim_empty = CoolscanMainWindow._trim_strip_trailing_empty(all_empty, pad_mm=4.0)
+        self.assertEqual(trim_empty, 0.0)
+
+        # 2) _detect_strip_film_end_mm & dark-border frame auto-alignment on a synthetic 6-frame strip
+        with tempfile.TemporaryDirectory() as tmp:
+            ini_path = str(Path(tmp) / "align_settings.ini")
+            win = CoolscanMainWindow(
+                initial_simulation=True,
+                auto_connect=False,
+                enable_film_watch=False,
+                settings=QSettings(ini_path, QSettings.IniFormat),
+            )
+            try:
+                # 2a) Film end detection on an untrimmed strip ending at 154 mm
+                end_rows = int(round(154.0 * px_per_mm))
+                partial_rgb = np.zeros((n_y, n_x, 3), dtype=np.uint8)
+                partial_rgb[:end_rows] = rng.integers(60, 160, size=(end_rows, n_x, 3), dtype=np.uint8)
+                partial_res = ScanResult(
+                    rgb=partial_rgb, ir=None, dpi=97, bit_depth=8, width_px=n_x, height_px=n_y,
+                    x_mm=0.0, y_mm=0.0, w_mm=25.06, h_mm=orig_h_mm,
+                )
+                win._raw_strip_result = partial_res
+                win._strip_len_mm = orig_h_mm
+                detected_end = win._detect_strip_film_end_mm()
+                self.assertAlmostEqual(detected_end, 155.0, delta=1.5)
+
+                # _on_strip_ready trims trailing empty while keeping y_mm=0, px/mm, and locked calibration
+                win._on_strip_ready(partial_res)
+                assert win._raw_strip_result is not None
+                self.assertAlmostEqual(win._raw_strip_result.y_mm, 0.0, places=6)
+                self.assertLess(win._strip_len_mm, 165.0)
+                self.assertAlmostEqual(
+                    win._raw_strip_result.height_px / win._raw_strip_result.h_mm, px_per_mm, places=3
+                )
+                self.assertIsNotNone(win._strip_locked_cal)
+
+                # 2b) Synthetic 6-frame color negative strip with realistic 1.6mm clear film base gaps (dark borders in positive)
+                true_start = 3.6
+                true_pitch = 37.6
+                gap_half = 0.8
+                clear_base = np.array([225, 175, 130], dtype=np.uint8)  # unexposed negative -> black border in positive
+                strip6 = np.tile(clear_base[None, None, :], (n_y, n_x, 1))
+                for i in range(6):
+                    fy0_px = int(round((true_start + i * true_pitch + gap_half) * px_per_mm))
+                    fy1_px = int(round((true_start + (i + 1) * true_pitch - gap_half) * px_per_mm))
+                    fy0_px = max(0, min(n_y, fy0_px))
+                    fy1_px = max(fy0_px + 1, min(n_y, fy1_px))
+                    yy_f = np.linspace(0.0, 1.0, fy1_px - fy0_px, dtype=np.float32)[:, None]
+                    xx_f = np.linspace(0.0, 1.0, n_x, dtype=np.float32)[None, :]
+                    scene = 0.5 + 0.25 * np.sin((yy_f + i * 0.2) * 6.0) * np.cos(xx_f * 4.0)
+                    # Exposed negative interior has lower raw transmission -> bright positive content
+                    strip6[fy0_px:fy1_px, :, 0] = np.clip(65 + scene * 45, 35, 135).astype(np.uint8)
+                    strip6[fy0_px:fy1_px, :, 1] = np.clip(50 + scene * 35, 25, 110).astype(np.uint8)
+                    strip6[fy0_px:fy1_px, :, 2] = np.clip(38 + scene * 28, 18, 90).astype(np.uint8)
+
+                res6 = ScanResult(
+                    rgb=strip6, ir=None, dpi=97, bit_depth=8, width_px=n_x, height_px=n_y,
+                    x_mm=0.0, y_mm=0.0, w_mm=25.06, h_mm=orig_h_mm,
+                )
+                win._on_strip_ready(res6)
+                win._apply_preset(6, reset_offset=True)
+                # Deliberately misalign offset and pitch before invoking auto-align
+                win._spin_offset.setValue(0.4)
+                win._spin_pitch.setValue(38.4)
+                win._on_relayout_clicked(count_override=6)
+
+                win._on_auto_align_frames_clicked()
+                self.assertAlmostEqual(win._spin_offset.value(), true_start, delta=0.5)
+                self.assertAlmostEqual(win._spin_pitch.value(), true_pitch, delta=0.3)
+                self.assertEqual(len(win._strip_canvas.frames), 6)
+                for i, box in enumerate(win._strip_canvas.frames):
+                    self.assertAlmostEqual(box.y_mm, true_start + i * true_pitch, delta=0.8)
+            finally:
+                win._export_worker.stop()
+                win._export_worker.wait(5000)
+                win._preview_worker.stop()
+                win._preview_worker.wait(5000)
+                win.close()
+
+    def test_noritsu_per_cut_cmyd_rotation_and_rendering(self) -> None:
+        # 1) Processing-level CMY·D sign convention & 90/180/270 rotation geometry
+        h, w = 24, 36
+        yy, xx = np.mgrid[0:h, 0:w].astype(np.float32)
+        base_grad = 0.30 + 0.35 * (yy / float(h)) + 0.15 * (xx / float(w))
+        neg_u16 = np.clip(
+            np.stack([0.85 * np.power(10.0, -base_grad), 0.62 * np.power(10.0, -base_grad), 0.42 * np.power(10.0, -base_grad)], axis=-1)
+            * 65535.0,
+            100,
+            65535,
+        ).astype(np.uint16)
+        slide_u16 = np.clip(
+            np.stack([base_grad, base_grad * 0.95, base_grad * 0.90], axis=-1) * 65535.0,
+            100,
+            65535,
+        ).astype(np.uint16)
+
+        for ft, raw in (("color_negative", neg_u16), ("slide_positive", slide_u16)):
+            p0 = RenderParams(film_type=ft, ir_dust_removal=False, sharpness=0.0, saturation=1.0)
+            ref = _develop_to_pos_f32(raw, p0)
+            assert ref is not None
+            mid = ref[4:-4, 4:-4]
+
+            p_c_pos = RenderParams(film_type=ft, ir_dust_removal=False, sharpness=0.0, saturation=1.0, cmy_c=6)
+            p_c_neg = RenderParams(film_type=ft, ir_dust_removal=False, sharpness=0.0, saturation=1.0, cmy_c=-6)
+            r_c_pos = _develop_to_pos_f32(raw, p_c_pos)
+            r_c_neg = _develop_to_pos_f32(raw, p_c_neg)
+            assert r_c_pos is not None and r_c_neg is not None
+            # +C lowers Red, -C raises Red; G/B unchanged when saturation=1.0
+            self.assertLess(float(r_c_pos[4:-4, 4:-4, 0].mean()), float(mid[..., 0].mean()) - 0.03)
+            self.assertGreater(float(r_c_neg[4:-4, 4:-4, 0].mean()), float(mid[..., 0].mean()) + 0.03)
+            self.assertTrue(np.allclose(r_c_pos[4:-4, 4:-4, 1:], mid[..., 1:], atol=1e-4))
+
+            p_m_pos = RenderParams(film_type=ft, ir_dust_removal=False, sharpness=0.0, saturation=1.0, cmy_m=6)
+            r_m_pos = _develop_to_pos_f32(raw, p_m_pos)
+            assert r_m_pos is not None
+            self.assertLess(float(r_m_pos[4:-4, 4:-4, 1].mean()), float(mid[..., 1].mean()) - 0.03)
+            self.assertTrue(np.allclose(r_m_pos[4:-4, 4:-4, [0, 2]], mid[..., [0, 2]], atol=1e-4))
+
+            p_y_pos = RenderParams(film_type=ft, ir_dust_removal=False, sharpness=0.0, saturation=1.0, cmy_y=6)
+            r_y_pos = _develop_to_pos_f32(raw, p_y_pos)
+            assert r_y_pos is not None
+            self.assertLess(float(r_y_pos[4:-4, 4:-4, 2].mean()), float(mid[..., 2].mean()) - 0.03)
+            self.assertTrue(np.allclose(r_y_pos[4:-4, 4:-4, :2], mid[..., :2], atol=1e-4))
+
+            p_d_pos = RenderParams(film_type=ft, ir_dust_removal=False, sharpness=0.0, saturation=1.0, cmy_d=6)
+            p_d_neg = RenderParams(film_type=ft, ir_dust_removal=False, sharpness=0.0, saturation=1.0, cmy_d=-6)
+            r_d_pos = _develop_to_pos_f32(raw, p_d_pos)
+            r_d_neg = _develop_to_pos_f32(raw, p_d_neg)
+            assert r_d_pos is not None and r_d_neg is not None
+            # +D darker, -D brighter across all channels
+            self.assertLess(float(r_d_pos[4:-4, 4:-4].mean()), float(mid.mean()) - 0.05)
+            self.assertGreater(float(r_d_neg[4:-4, 4:-4].mean()), float(mid.mean()) + 0.05)
+
+        # Rotation geometry: bright top-left marker moves CW around corners
+        rot_src = np.full((20, 30, 3), 18000, dtype=np.uint16)
+        rot_src[0:2, 0:2, :] = 62000  # bright marker in slide_positive at top-left
+        r0 = _develop_to_pos_f32(rot_src, RenderParams(film_type="slide_positive", ir_dust_removal=False, sharpness=0.0, rotation_deg=0))
+        r90 = _develop_to_pos_f32(rot_src, RenderParams(film_type="slide_positive", ir_dust_removal=False, sharpness=0.0, rotation_deg=90))
+        r180 = _develop_to_pos_f32(rot_src, RenderParams(film_type="slide_positive", ir_dust_removal=False, sharpness=0.0, rotation_deg=180))
+        r270 = _develop_to_pos_f32(rot_src, RenderParams(film_type="slide_positive", ir_dust_removal=False, sharpness=0.0, rotation_deg=270))
+        assert r0 is not None and r90 is not None and r180 is not None and r270 is not None
+        self.assertEqual(r0.shape, (20, 30, 3))
+        self.assertEqual(r90.shape, (30, 20, 3))
+        self.assertEqual(r180.shape, (20, 30, 3))
+        self.assertEqual(r270.shape, (30, 20, 3))
+        self.assertGreater(float(r90[0, -1, 0]), float(r90[-1, 0, 0]) + 0.3)
+        self.assertGreater(float(r180[-1, -1, 0]), float(r180[0, 0, 0]) + 0.3)
+        self.assertGreater(float(r270[-1, 0, 0]), float(r270[0, -1, 0]) + 0.3)
+
+        # 2) Headless GUI per-cut Noritsu CMY·D, rotation, keyboard shortcuts, strip overlay & lock injection
+        with tempfile.TemporaryDirectory() as tmp:
+            ini_path = str(Path(tmp) / "noritsu_settings.ini")
+            win = CoolscanMainWindow(
+                initial_simulation=True,
+                auto_connect=False,
+                enable_film_watch=False,
+                settings=QSettings(ini_path, QSettings.IniFormat),
+            )
+            try:
+                rng = np.random.default_rng(77)
+                strip_rgb = rng.integers(60, 180, size=(464, 48, 3), dtype=np.uint8)
+                res = ScanResult(
+                    rgb=strip_rgb, ir=None, dpi=97, bit_depth=8, width_px=48, height_px=464,
+                    x_mm=0.0, y_mm=0.0, w_mm=25.06, h_mm=232.0,
+                )
+                win._on_strip_ready(res)
+                win._apply_preset(6, reset_offset=True)
+                self.assertGreaterEqual(len(win._strip_canvas.frames), 2)
+
+                def _pixmap_to_rgb(pm) -> np.ndarray:
+                    img = pm.toImage().convertToFormat(4)  # QImage.Format_RGB32
+                    ptr = img.bits()
+                    ptr.setsize(img.byteCount())
+                    arr = np.frombuffer(ptr, dtype=np.uint8).reshape(img.height(), img.width(), 4)
+                    return arr[:, :, [2, 1, 0]].copy()
+
+                base_img = _pixmap_to_rgb(win._strip_canvas._pixmap)
+
+                # Adjust Frame 1 only (CMY·D + 90° CW)
+                win._strip_canvas.select_frame(0)
+                win._adjust_strip_frame_cmyd("c", 4)
+                win._adjust_strip_frame_cmyd("m", -3)
+                win._adjust_strip_frame_cmyd("d", -5)
+                win._rotate_strip_frame(90)
+
+                p1 = win._frame_params[1]
+                self.assertEqual((p1.cmy_c, p1.cmy_m, p1.cmy_y, p1.cmy_d, p1.rotation_deg), (4, -3, 0, -5, 90))
+                self.assertNotIn(2, win._frame_params)
+                self.assertEqual(win._strip_cmy_readouts["c"].text(), "C +4")
+                self.assertEqual(win._strip_cmy_readouts["m"].text(), "M -3")
+                self.assertEqual(win._strip_cmy_readouts["d"].text(), "D -5")
+                self.assertEqual(win._lbl_strip_rot.text(), "90°")
+                self.assertEqual(win._strip_canvas._frame_annotations[1], (90, "C+4 M-3 D-5", False))
+                self.assertEqual(win._strip_canvas._frame_annotations[2], (0, "", False))
+
+                # Strip overlay rendering updates F1 pixel region without altering F2 pixel region
+                graded_img = _pixmap_to_rgb(win._strip_canvas._pixmap)
+                f1, f2 = win._strip_canvas.frames[0], win._strip_canvas.frames[1]
+                w_px = graded_img.shape[1]
+                f1_c0, f1_c1 = int(round(f1.y_mm / 232.0 * w_px)) + 2, int(round(f1.end_mm() / 232.0 * w_px)) - 2
+                f2_c0, f2_c1 = int(round(f2.y_mm / 232.0 * w_px)) + 2, int(round(f2.end_mm() / 232.0 * w_px)) - 2
+                self.assertGreater(float(np.abs(graded_img[:, f1_c0:f1_c1].astype(np.float32) - base_img[:, f1_c0:f1_c1].astype(np.float32)).mean()), 2.0)
+                self.assertTrue(np.array_equal(graded_img[:, f2_c0:f2_c1], base_img[:, f2_c0:f2_c1]))
+
+                # Keyboard shortcuts on Tab 0: 4 (+1C), Shift+4 (+5C), 3 (+1D), 2 (reset CMY·D, keep rotation)
+                win._tabs.setCurrentIndex(0)
+                win.keyPressEvent(QKeyEvent(QEvent.KeyPress, Qt.Key_4, Qt.NoModifier))
+                self.assertEqual(win._frame_params[1].cmy_c, 5)
+                win.keyPressEvent(QKeyEvent(QEvent.KeyPress, Qt.Key_4, Qt.ShiftModifier))
+                self.assertEqual(win._frame_params[1].cmy_c, 10)
+                win.keyPressEvent(QKeyEvent(QEvent.KeyPress, Qt.Key_3, Qt.NoModifier))
+                self.assertEqual(win._frame_params[1].cmy_d, -4)
+                # Clamping at ±50
+                win._adjust_strip_frame_cmyd("c", 100)
+                self.assertEqual(win._frame_params[1].cmy_c, 50)
+                # Key 2 resets CMY·D to 0 while keeping rotation_deg=90
+                win.keyPressEvent(QKeyEvent(QEvent.KeyPress, Qt.Key_2, Qt.NoModifier))
+                p1_reset = win._frame_params[1]
+                self.assertEqual((p1_reset.cmy_c, p1_reset.cmy_m, p1_reset.cmy_y, p1_reset.cmy_d), (0, 0, 0, 0))
+                self.assertEqual(p1_reset.rotation_deg, 90)
+
+                # Strip color lock toggle injects/clears locked_calibration while preserving per-cut grading
+                win._adjust_strip_frame_cmyd("y", -2)
+                win._chk_lock_strip_color.setChecked(True)
+                eff_on = win._effective_frame_params(win._frame_params[1])
+                self.assertIsNotNone(eff_on.locked_calibration)
+                self.assertEqual(eff_on.cmy_y, -2)
+                self.assertEqual(eff_on.rotation_deg, 90)
+                win._chk_lock_strip_color.setChecked(False)
+                eff_off = win._effective_frame_params(eff_on)
+                self.assertIsNone(eff_off.locked_calibration)
+                self.assertEqual(eff_off.cmy_y, -2)
+            finally:
+                win._export_worker.stop()
+                win._export_worker.wait(5000)
+                win._preview_worker.stop()
+                win._preview_worker.wait(5000)
+                win.close()
+
+    def test_frozen_libusb_shifted_shortcuts_slide_align_and_single_overlay(self) -> None:
+        from unittest import mock
+        from coolscan import libusb_transport as lt
+
+        # 1) Frozen macOS .app libusb-1.0.dylib discovery (_MEIPASS & Frameworks fallback)
+        with mock.patch.object(sys, "frozen", False, create=True):
+            self.assertEqual(lt._frozen_libusb_candidate_paths(), [])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            meipass_dir = tmp_path / "meipass"
+            meipass_dir.mkdir()
+            meipass_dylib = meipass_dir / "libusb-1.0.dylib"
+            meipass_dylib.write_bytes(b"")
+
+            app_contents = tmp_path / "App.app" / "Contents"
+            macos_dir = app_contents / "MacOS"
+            fw_dir = app_contents / "Frameworks"
+            macos_dir.mkdir(parents=True)
+            fw_dir.mkdir(parents=True)
+            fake_exe = macos_dir / "ScanStudio"
+            fake_exe.write_bytes(b"")
+            fw_dylib = fw_dir / "libusb-1.0.dylib"
+            fw_dylib.write_bytes(b"")
+
+            calls: list[Optional[str]] = []
+
+            class _FakeBackendMod:
+                def get_backend(self, find_library=None):
+                    resolved = find_library("usb-1.0") if find_library is not None else None
+                    calls.append(resolved)
+                    return ("backend", resolved) if resolved else None
+
+            # 1a) _MEIPASS dylib takes priority over default/system search when frozen
+            with (
+                mock.patch.object(sys, "frozen", True, create=True),
+                mock.patch.object(sys, "_MEIPASS", str(meipass_dir), create=True),
+                mock.patch.object(sys, "executable", str(fake_exe)),
+            ):
+                backend = lt._get_libusb_backend(_FakeBackendMod())
+                self.assertEqual(backend, ("backend", str(meipass_dylib)))
+                self.assertEqual(calls, [str(meipass_dylib)])
+
+            # 1b) Falls back to Contents/Frameworks/libusb-1.0.dylib when _MEIPASS has none
+            meipass_dylib.unlink()
+            calls.clear()
+            with (
+                mock.patch.object(sys, "frozen", True, create=True),
+                mock.patch.object(sys, "_MEIPASS", str(meipass_dir), create=True),
+                mock.patch.object(sys, "executable", str(fake_exe)),
+            ):
+                backend_fw = lt._get_libusb_backend(_FakeBackendMod())
+                self.assertEqual(backend_fw, ("backend", str(fw_dylib)))
+                self.assertEqual(calls, [str(fw_dylib)])
+
+        # 2, 3, 4) Headless GUI checks: Shift+1..9 symbols, slide_positive Dmax auto-align, single overlay call
+        with tempfile.TemporaryDirectory() as tmp:
+            ini_path = str(Path(tmp) / "fixes_settings.ini")
+            win = CoolscanMainWindow(
+                initial_simulation=True,
+                auto_connect=False,
+                enable_film_watch=False,
+                settings=QSettings(ini_path, QSettings.IniFormat),
+            )
+            try:
+                # 2) slide_positive inter-frame opaque Dmax dark borders in _on_auto_align_frames_clicked
+                orig_h_mm = 232.0
+                n_y, n_x = 928, 96  # 4.0 px/mm
+                px_per_mm = n_y / orig_h_mm
+                true_start = 4.0
+                true_pitch = 37.8
+                gap_half = 0.8
+                # Dmax opaque dark borders (raw_mean < 0.03, raw_std < 0.02)
+                slide_strip = np.full((n_y, n_x, 3), 2, dtype=np.uint8)
+                for i in range(6):
+                    fy0_px = max(0, min(n_y, int(round((true_start + i * true_pitch + gap_half) * px_per_mm))))
+                    fy1_px = max(fy0_px + 1, min(n_y, int(round((true_start + (i + 1) * true_pitch - gap_half) * px_per_mm))))
+                    yy_f = np.linspace(0.0, 1.0, fy1_px - fy0_px, dtype=np.float32)[:, None]
+                    xx_f = np.linspace(0.0, 1.0, n_x, dtype=np.float32)[None, :]
+                    scene = 0.55 + 0.25 * np.sin((yy_f + i * 0.25) * 5.0) * np.cos(xx_f * 4.0)
+                    slide_strip[fy0_px:fy1_px, :, 0] = np.clip(scene * 210, 60, 235).astype(np.uint8)
+                    slide_strip[fy0_px:fy1_px, :, 1] = np.clip(scene * 195, 55, 225).astype(np.uint8)
+                    slide_strip[fy0_px:fy1_px, :, 2] = np.clip(scene * 180, 50, 215).astype(np.uint8)
+
+                slide_idx = win._combo_film_type.findData("slide_positive")
+                self.assertGreaterEqual(slide_idx, 0)
+                win._combo_film_type.setCurrentIndex(slide_idx)
+
+                res_slide = ScanResult(
+                    rgb=slide_strip, ir=None, dpi=97, bit_depth=8, width_px=n_x, height_px=n_y,
+                    x_mm=0.0, y_mm=0.0, w_mm=25.06, h_mm=orig_h_mm,
+                )
+                win._on_strip_ready(res_slide)
+                win._apply_preset(6, reset_offset=True)
+                win._spin_offset.setValue(0.6)
+                win._spin_pitch.setValue(38.4)
+                win._on_relayout_clicked(count_override=6)
+
+                win._on_auto_align_frames_clicked()
+                self.assertAlmostEqual(win._spin_offset.value(), true_start, delta=0.5)
+                self.assertAlmostEqual(win._spin_pitch.value(), true_pitch, delta=0.3)
+                self.assertEqual(len(win._strip_canvas.frames), 6)
+
+                # 3) Shift+1..9 shifted symbol keys on Tab 0 + Keypad '*' guard + Tab 1
+                win._tabs.setCurrentIndex(0)
+                win._strip_canvas.select_frame(0)
+                win._reset_strip_frame_cmyd()
+
+                shifted_cases = [
+                    (Qt.Key_Dollar, "c", 5),       # Shift+4 -> +5C
+                    (Qt.Key_Ampersand, "c", 0),    # Shift+7 -> -5C
+                    (Qt.Key_Percent, "m", 5),      # Shift+5 -> +5M
+                    (Qt.Key_Asterisk, "m", 0),     # Shift+8 -> -5M
+                    (Qt.Key_AsciiCircum, "y", 5),  # Shift+6 -> +5Y
+                    (Qt.Key_ParenLeft, "y", 0),    # Shift+9 -> -5Y
+                    (Qt.Key_NumberSign, "d", 5),   # Shift+3 -> +5D
+                    (Qt.Key_Exclam, "d", 0),       # Shift+1 -> -5D
+                ]
+                for qt_key, axis, expected in shifted_cases:
+                    win.keyPressEvent(QKeyEvent(QEvent.KeyPress, qt_key, Qt.ShiftModifier))
+                    self.assertEqual(getattr(win._frame_params[1], f"cmy_{axis}"), expected)
+
+                # Shift+2 (Key_At) resets CMY·D to 0
+                win.keyPressEvent(QKeyEvent(QEvent.KeyPress, Qt.Key_Dollar, Qt.ShiftModifier))
+                win.keyPressEvent(QKeyEvent(QEvent.KeyPress, Qt.Key_NumberSign, Qt.ShiftModifier))
+                self.assertEqual((win._frame_params[1].cmy_c, win._frame_params[1].cmy_d), (5, 5))
+                win.keyPressEvent(QKeyEvent(QEvent.KeyPress, Qt.Key_At, Qt.ShiftModifier))
+                p_rst = win._frame_params[1]
+                self.assertEqual((p_rst.cmy_c, p_rst.cmy_m, p_rst.cmy_y, p_rst.cmy_d), (0, 0, 0, 0))
+
+                # Numpad '*' (KeypadModifier) must NOT trigger Shift+8 (-5M)
+                win.keyPressEvent(QKeyEvent(QEvent.KeyPress, Qt.Key_Asterisk, Qt.KeypadModifier))
+                win.keyPressEvent(QKeyEvent(QEvent.KeyPress, Qt.Key_Asterisk, Qt.ShiftModifier | Qt.KeypadModifier))
+                self.assertEqual(win._frame_params[1].cmy_m, 0)
+
+                # Tab 1 shifted shortcuts also fire 5-step Noritsu adjustments and reset
+                win._tabs.setCurrentIndex(1)
+                win.keyPressEvent(QKeyEvent(QEvent.KeyPress, Qt.Key_Dollar, Qt.ShiftModifier))
+                self.assertEqual(win._cmy_c, 5)
+                win.keyPressEvent(QKeyEvent(QEvent.KeyPress, Qt.Key_At, Qt.ShiftModifier))
+                self.assertEqual((win._cmy_c, win._cmy_m, win._cmy_y, win._cmy_d), (0, 0, 0, 0))
+
+                # 4) Single-call _apply_strip_frame_overlays() and clean overlay reset
+                win._tabs.setCurrentIndex(0)
+                win._strip_canvas.select_frame(0)
+
+                def _pixmap_bytes(pm) -> bytes:
+                    img = pm.toImage().convertToFormat(4)
+                    ptr = img.bits()
+                    ptr.setsize(img.byteCount())
+                    return bytes(ptr)
+
+                base_bytes = _pixmap_bytes(win._strip_canvas._pixmap)
+                with mock.patch.object(
+                    win, "_apply_strip_frame_overlays", wraps=win._apply_strip_frame_overlays
+                ) as spy_overlay:
+                    win._adjust_strip_frame_cmyd("c", 4)
+                    self.assertEqual(spy_overlay.call_count, 1)
+                    self.assertTrue(win._strip_overlays_active)
+                    self.assertNotEqual(_pixmap_bytes(win._strip_canvas._pixmap), base_bytes)
+
+                    spy_overlay.reset_mock()
+                    win._rotate_strip_frame(90)
+                    self.assertEqual(spy_overlay.call_count, 0)
+                    self.assertEqual(win._strip_canvas._frame_annotations[1][0], 90)
+
+                    spy_overlay.reset_mock()
+                    win._reset_strip_frame_cmyd()
+                    self.assertEqual(spy_overlay.call_count, 1)
+                    self.assertFalse(win._strip_overlays_active)
+                    # Resetting the last graded frame cleanly restores the baseline strip pixmap
+                    self.assertEqual(_pixmap_bytes(win._strip_canvas._pixmap), base_bytes)
+            finally:
+                win._export_worker.stop()
+                win._export_worker.wait(5000)
+                win._preview_worker.stop()
+                win._preview_worker.wait(5000)
+                win.close()
+
+    def test_ls5000_overview_pitch_xpan_overlap_cal_and_auto_y_migration(self) -> None:
+        # 1) Physics-accurate LS-5000 / LS-50 / LS-4000 mock for overview px/mm, 2-tile XPan overlap, and Y-cal (+4.5/+6.0mm)
+        class _LS5000PhysicsMock(_MockCoolscanTransport):
+            def __init__(self, product: str, overview_start_mm: float = 0.0) -> None:
+                super().__init__(product=product, bcd_device=0x0110)
+                self._is_ls5000 = "LS-5000" in product
+                self._is_usb_ved = self._is_ls50 or self._is_ls5000
+                self._overview_start_mm = float(overview_start_mm)
+
+            def _pattern(self, phys_y_mud: np.ndarray, phys_x_mud: np.ndarray) -> np.ndarray:
+                ym = phys_y_mud * (25.4 / 4000.0)
+                xm = phys_x_mud * (25.4 / 4000.0)
+                return (
+                    0.46
+                    + 0.26 * np.sin(ym * 0.71 + 0.018 * ym * ym) * np.cos(xm * 0.37)
+                    + 0.16 * np.cos((ym - 0.7 * xm) * 0.53)
+                )
+
+            def execute_cdb(
+                self,
+                cdb: bytes,
+                direction: int = ScannerTransport.DIR_NONE,
+                data_out: bytes = b"",
+                alloc_len: int = 0,
+                chunk_size: int = 65536,
+            ) -> tuple[bytes, SenseInfo]:
+                op = cdb[0]
+                if op == 0x12 and (cdb[1] & 0x01) and cdb[2] == 0xC1 and self._is_ls5000:
+                    raw_c1, sr_c1 = super().execute_cdb(
+                        cdb, direction=direction, data_out=data_out, alloc_len=alloc_len, chunk_size=chunk_size
+                    )
+                    buf = bytearray(raw_c1)
+                    if len(buf) > 82:
+                        buf[82] = 16  # real LS-5000 ED VPD 0xC1 reports 16-bit ADC
+                    return bytes(buf), sr_c1
+                if op == 0x28:
+                    if cdb[2] != 0x00:
+                        self.cdbs.append((op, cdb, data_out))
+                        return bytes(alloc_len), _ok_sense()
+                    w1 = self._active_windows.get(1, {})
+                    if w1.get("scan_kind") == 0x02:
+                        self.cdbs.append((op, cdb, data_out))
+                        start_mud = self._overview_start_mm * 4000.0 / 25.4
+                        if self._is_usb_ved:
+                            line_bytes = 1024
+                            n_lines = max(1, alloc_len // line_bytes)
+                            pitch_mud = (
+                                CoolscanScanner.LS5000_OVERVIEW_LINE_PITCH_MUD
+                                if self._is_ls5000
+                                else CoolscanScanner.LS50_OVERVIEW_LINE_PITCH_MUD
+                            )
+                            ys = (start_mud + (self._read_cursor_y + np.arange(n_lines)) * pitch_mud).astype(np.float32)[:, None]
+                            valid_w = 96
+                            # Match _decode_ved_overview_data reverse indexing ([:, -3::-1, :])
+                            xs = np.linspace(3946.0, 0.0, valid_w, dtype=np.float32)[None, :]
+                            full_scale = 52000.0 if self._is_ls5000 else 13000.0
+                            max_val = 62000 if self._is_ls5000 else 15500
+                            vals = np.clip(self._pattern(ys, xs) * full_scale, 400, max_val).astype(">u2")
+                            rgb16 = np.zeros((n_lines, 3, valid_w), dtype=">u2")
+                            for c in range(3):
+                                rgb16[:, c, :] = vals
+                            blocks = np.zeros((n_lines, line_bytes), dtype=np.uint8)
+                            blocks[:, 6 : 6 + valid_w * 3 * 2] = np.frombuffer(rgb16.tobytes(), dtype=np.uint8).reshape(
+                                n_lines, valid_w * 3 * 2
+                            )
+                            self._read_cursor_y += n_lines
+                            return blocks.tobytes()[:alloc_len], _ok_sense()
+                        cont_lw = 96
+                        line_bytes = cont_lw * 3 * 2
+                        n_lines = max(1, alloc_len // line_bytes)
+                        pitch_mud = 42.0
+                        ys = (start_mud + (self._read_cursor_y + np.arange(n_lines)) * pitch_mud).astype(np.float32)[:, None]
+                        xs = np.linspace(3946.0, 0.0, cont_lw, dtype=np.float32)[None, :]
+                        vals = np.clip(self._pattern(ys, xs) * 13000.0, 400, 15500).astype(">u2")
+                        block = np.zeros((n_lines, 3, cont_lw), dtype=">u2")
+                        for c in range(3):
+                            block[:, c, :] = vals
+                        self._read_cursor_y += n_lines
+                        return block.tobytes()[:alloc_len].ljust(alloc_len, b"\x00"), _ok_sense()
+
+                    # scan_kind == 0x01: exact padded-line layout matching _scan_single_tile
+                    pitch = max(1, 4000 // max(100, int(w1.get("x_res", 400))))
+                    lw = max(2, int(w1.get("w_mud", 4000)) // pitch)
+                    lh = max(2, int(w1.get("h_mud", 4000)) // pitch)
+                    y_off = int(w1.get("y_off", 0))
+                    bpp = int(w1.get("bpp", 16 if self._is_ls5000 else 14))
+                    n_colors = max(1, len(self._last_scan_windows))
+                    bytes_per_px = 2 if bpp > 8 else 1
+                    line_bytes = n_colors * lw * bytes_per_px
+                    padded_line_bytes = ((line_bytes + 511) // 512) * 512 if self._is_usb_ved else line_bytes
+                    n_lines = max(1, min(lh - self._read_cursor_y, alloc_len // max(1, padded_line_bytes)))
+                    motor_scale = 1.0195 if self._is_usb_ved else 1.0
+                    phys_y_off = float(y_off) / motor_scale
+                    ys = (phys_y_off + (self._read_cursor_y + np.arange(n_lines)) * pitch).astype(np.float32)[:, None]
+                    xs = np.linspace(3946.0, 0.0, lw, dtype=np.float32)[None, :]
+                    if bytes_per_px == 2:
+                        full_scale = 52000.0 if self._is_ls5000 else 13000.0
+                        max_val = 62000 if self._is_ls5000 else 15500
+                        vals = np.clip(self._pattern(ys, xs) * full_scale, 400, max_val).astype(">u2")
+                        block = np.zeros((n_lines, n_colors, lw), dtype=">u2")
+                        for c in range(n_colors):
+                            block[:, c, :] = vals
+                    else:
+                        vals = np.clip(self._pattern(ys, xs) * 220.0, 10, 245).astype(np.uint8)
+                        block = np.zeros((n_lines, n_colors, lw), dtype=np.uint8)
+                        for c in range(n_colors):
+                            block[:, c, :] = vals
+                    self._read_cursor_y += n_lines
+                    raw_lines = np.frombuffer(block.tobytes(), dtype=np.uint8).reshape(n_lines, line_bytes)
+                    if padded_line_bytes > line_bytes:
+                        out = np.zeros((n_lines, padded_line_bytes), dtype=np.uint8)
+                        out[:, :line_bytes] = raw_lines
+                        raw = out.tobytes()
+                    else:
+                        raw = raw_lines.tobytes()
+                    return raw[:alloc_len].ljust(alloc_len, b"\x00"), _ok_sense()
+                return super().execute_cdb(
+                    cdb, direction=direction, data_out=data_out, alloc_len=alloc_len, chunk_size=chunk_size
+                )
+
+        # 1a) Overview px/mm invariance across LS-5000, LS-50, and LS-4000
+        expected_pitches = [
+            ("LS-5000 ED", CoolscanScanner.LS5000_OVERVIEW_LINE_PITCH_MUD),
+            ("LS-50 ED", CoolscanScanner.LS50_OVERVIEW_LINE_PITCH_MUD),
+            ("LS-4000 ED", 42.0),
+        ]
+        ov_results: dict[str, ScanResult] = {}
+        for prod, exp_pitch_mud in expected_pitches:
+            sc = CoolscanScanner(transport=_LS5000PhysicsMock(prod, overview_start_mm=1.0))
+            ov = sc.scan_strip_overview(prepend_lead=False)
+            ov_results[prod] = ov
+            exp_px_per_mm = 4000.0 / (25.4 * exp_pitch_mud)
+            self.assertAlmostEqual(ov.height_px / ov.h_mm, exp_px_per_mm, places=3)
+
+        # LS-5000 overview h_mm is ~1.0295/1.0195x longer than LS-50 for the same scanline count
+        self.assertEqual(ov_results["LS-5000 ED"].height_px, ov_results["LS-50 ED"].height_px)
+        self.assertAlmostEqual(
+            ov_results["LS-5000 ED"].h_mm / ov_results["LS-50 ED"].h_mm,
+            1.0295 / 1.0195,
+            places=3,
+        )
+
+        # 1b) LS-5000 2-tile XPan (65mm) overlap accuracy (dy_px ≈ 0)
+        sc_xpan = CoolscanScanner(transport=_LS5000PhysicsMock("LS-5000 ED", overview_start_mm=0.0))
+        res_xpan = sc_xpan.scan_window(0.0, 10.0, 25.06, 65.0, dpi=400, include_ir=False, skip_ae=True)
+        self.assertEqual(res_xpan.tile_count, 2)
+        self.assertIsNotNone(res_xpan.stitch_info)
+        assert res_xpan.stitch_info is not None
+        seams = res_xpan.stitch_info.get("seams", [])
+        self.assertEqual(len(seams), 1)
+        self.assertFalse(seams[0]["fallback"])
+        self.assertGreater(seams[0]["ncc_score"], 0.90)
+        self.assertLessEqual(abs(int(seams[0]["dy_px"])), 1)
+        stitched_mm = res_xpan.height_px * (25.4 / 400.0)
+        self.assertAlmostEqual(stitched_mm, 65.0, delta=0.35)
+
+        # 1c) calibrate_strip_y_offset() convergence on LS-5000 (+4.5mm, +6.0mm) at 400 DPI
+        for true_off_mm in (4.5, 6.0):
+            tm_cal = _LS5000PhysicsMock("LS-5000 ED", overview_start_mm=true_off_mm / 1.0195)
+            sc_cal = CoolscanScanner(transport=tm_cal)
+            ov_cal = sc_cal.scan_strip_overview(prepend_lead=False)
+            tm_cal.set_window_calls.clear()
+            cal_off, cal_conf, _ = sc_cal.calibrate_strip_y_offset(ov_cal)
+            self.assertIsNotNone(cal_off)
+            self.assertGreaterEqual(cal_conf, 0.90)
+            self.assertAlmostEqual(float(cal_off), true_off_mm, delta=0.35)
+            self.assertAlmostEqual(sc_cal.get_y_offset_mm(), float(cal_off), places=2)
+            probe_sw = [c for c in tm_cal.set_window_calls if c["scan_kind"] == 0x01 and c["wid"] == 1]
+            self.assertGreaterEqual(len(probe_sw), 1)
+            self.assertTrue(all(c["x_res"] == 400 and c["y_res"] == 400 for c in probe_sw))
+
+        # 1d) Model-specific probe DPI branching: LS-5000 -> 400 DPI; LS-50 & LS-4000 -> 200 DPI
+        for prod, expected_probe_dpi, off_mm in (
+            ("LS-5000 ED", 400, 3.0),
+            ("LS-50 ED", 200, 2.5),
+            ("LS-4000 ED", 200, 4.0),
+        ):
+            y_sc = 1.0195 if "LS-50" in prod else 1.0
+            tm_dpi = _LS5000PhysicsMock(prod, overview_start_mm=off_mm / y_sc)
+            sc_dpi = CoolscanScanner(transport=tm_dpi)
+            ov_lead = sc_dpi.scan_strip_overview(prepend_lead=True)
+            lead_sw = [c for c in tm_dpi.set_window_calls if c["scan_kind"] == 0x01 and c["wid"] == 1]
+            self.assertGreaterEqual(len(lead_sw), 1)
+            self.assertTrue(all(c["x_res"] == expected_probe_dpi and c["y_res"] == expected_probe_dpi for c in lead_sw))
+            tm_dpi.set_window_calls.clear()
+            cal_m, cal_c, _ = sc_dpi.calibrate_strip_y_offset(ov_lead)
+            self.assertIsNotNone(cal_m)
+            self.assertGreaterEqual(cal_c, 0.85)
+            cal_sw = [c for c in tm_dpi.set_window_calls if c["scan_kind"] == 0x01 and c["wid"] == 1]
+            self.assertGreaterEqual(len(cal_sw), 1)
+            self.assertTrue(all(c["x_res"] == expected_probe_dpi and c["y_res"] == expected_probe_dpi for c in cal_sw))
+
+        # 1e) estimate_y_offset_from_probe() with y_scale=1.0195 on a full 37.84mm probe (s_line=1.0x, origin=1/y_scale)
+        from coolscan.scanner import estimate_y_offset_from_probe
+
+        y_scale_test = 1.0195
+        true_off = 1.25
+        ov_h_mm = 232.0
+        ov_h_px, ov_w_px = 875, 94
+        probe_h_mm = 37.84
+        probe_hw_y_mm = 40.0
+        probe_h_px, probe_w_px = 596, 196
+
+        def _phys_pat(ym: np.ndarray, xm: np.ndarray) -> np.ndarray:
+            return (
+                0.46
+                + 0.27 * np.sin(ym * 0.77 + 0.015 * ym * ym) * np.cos(xm * 0.39)
+                + 0.17 * np.cos((ym - 0.65 * xm) * 0.58)
+            )
+
+        y_ov_phys = (true_off / y_scale_test) + np.linspace(0.0, ov_h_mm, ov_h_px, endpoint=False, dtype=np.float32)[:, None]
+        x_ov_phys = np.linspace(0.0, 25.06, ov_w_px, dtype=np.float32)[None, :]
+        ov_pat = np.clip(_phys_pat(y_ov_phys, x_ov_phys) * 210.0 + 18.0, 0, 255).astype(np.uint8)
+        ov_rgb_u8 = np.repeat(ov_pat[:, :, None], 3, axis=2)
+
+        # On LS-50/LS-5000 hardware, hw_y origin scales by 1/y_scale while intra-tile scanlines advance at 1.000x
+        y_pr_phys = (probe_hw_y_mm / y_scale_test) + np.linspace(
+            0.0, probe_h_mm, probe_h_px, endpoint=False, dtype=np.float32
+        )[:, None]
+        x_pr_phys = np.linspace(0.0, 25.06, probe_w_px, dtype=np.float32)[None, :]
+        pr_pat = np.clip(_phys_pat(y_pr_phys, x_pr_phys) * 52000.0 + 4000.0, 0, 65535).astype(np.uint16)
+        pr_rgb_u16 = np.repeat(pr_pat[:, :, None], 3, axis=2)
+
+        est_off, est_conf = estimate_y_offset_from_probe(
+            overview_rgb=ov_rgb_u8,
+            overview_h_mm=ov_h_mm,
+            probe_rgb=pr_rgb_u16,
+            probe_h_mm=probe_h_mm,
+            probe_hw_y_mm=probe_hw_y_mm,
+            probe_req_y_mm=38.0,
+            y_scale=y_scale_test,
+        )
+        self.assertIsNotNone(est_off)
+        self.assertGreaterEqual(est_conf, 0.95)
+        self.assertAlmostEqual(float(est_off), true_off, delta=0.15)
+
+        # 2) app/auto_y_cal_default_v2 one-time QSettings migration (fresh, legacy False -> True once, manual False persisted)
+        with tempfile.TemporaryDirectory() as tmp:
+            # 2a) Fresh QSettings defaults to True
+            fresh_ini = str(Path(tmp) / "fresh_auto_y.ini")
+            w_fresh = CoolscanMainWindow(
+                initial_simulation=True,
+                auto_connect=False,
+                enable_film_watch=False,
+                settings=QSettings(fresh_ini, QSettings.IniFormat),
+            )
+            try:
+                self.assertTrue(w_fresh._chk_auto_y_cal.isChecked())
+            finally:
+                w_fresh._export_worker.stop()
+                w_fresh._export_worker.wait(5000)
+                w_fresh._preview_worker.stop()
+                w_fresh._preview_worker.wait(5000)
+                w_fresh.close()
+
+            # 2b) Legacy INI with strip/auto_y_calibrate=False (no v2 flag) migrates once to True
+            mig_ini = str(Path(tmp) / "legacy_auto_y.ini")
+            legacy_s = QSettings(mig_ini, QSettings.IniFormat)
+            legacy_s.setValue("strip/auto_y_calibrate", False)
+            legacy_s.sync()
+
+            w_mig = CoolscanMainWindow(
+                initial_simulation=True,
+                auto_connect=False,
+                enable_film_watch=False,
+                settings=QSettings(mig_ini, QSettings.IniFormat),
+            )
+            try:
+                self.assertTrue(w_mig._chk_auto_y_cal.isChecked())
+                check_mig = QSettings(mig_ini, QSettings.IniFormat)
+                self.assertTrue(check_mig.value("app/auto_y_cal_default_v2", False, type=bool))
+
+                # User manually turns it OFF after migration -> must persist across reload
+                w_mig._chk_auto_y_cal.setChecked(False)
+                w_mig._save_settings()
+            finally:
+                w_mig._export_worker.stop()
+                w_mig._export_worker.wait(5000)
+                w_mig._preview_worker.stop()
+                w_mig._preview_worker.wait(5000)
+                w_mig.close()
+
+            w_after = CoolscanMainWindow(
+                initial_simulation=True,
+                auto_connect=False,
+                enable_film_watch=False,
+                settings=QSettings(mig_ini, QSettings.IniFormat),
+            )
+            try:
+                self.assertFalse(w_after._chk_auto_y_cal.isChecked())
+            finally:
+                w_after._export_worker.stop()
+                w_after._export_worker.wait(5000)
+                w_after._preview_worker.stop()
+                w_after._preview_worker.wait(5000)
+                w_after.close()
+
+            # 3) XPan 3-cut preset (pitch=66.5, stale offset fit) & symmetric auto-align centering on synthetic 3-cut XPan strip
+            xpan_ini = str(Path(tmp) / "xpan_align.ini")
+            w_xpan = CoolscanMainWindow(
+                initial_simulation=True,
+                auto_connect=False,
+                enable_film_watch=False,
+                settings=QSettings(xpan_ini, QSettings.IniFormat),
+            )
+            try:
+                orig_h_mm = 232.0
+                n_y, n_x = 928, 96  # 4.0 px/mm
+                px_per_mm = n_y / orig_h_mm
+                true_gap0 = 2.0
+                true_pitch = 66.5
+                gap_half = 0.75
+                film_end_mm = true_gap0 + 3.0 * true_pitch + 1.5  # 203.0 mm
+                film_end_px = int(round(film_end_mm * px_per_mm))
+
+                clear_base = np.array([225, 175, 130], dtype=np.uint8)
+                xpan_strip = np.zeros((n_y, n_x, 3), dtype=np.uint8)
+                xpan_strip[:film_end_px] = clear_base[None, None, :]
+                for i in range(3):
+                    fy0_px = max(0, min(film_end_px, int(round((true_gap0 + i * true_pitch + gap_half) * px_per_mm))))
+                    fy1_px = max(fy0_px + 1, min(film_end_px, int(round((true_gap0 + (i + 1) * true_pitch - gap_half) * px_per_mm))))
+                    yy_f = np.linspace(0.0, 1.0, fy1_px - fy0_px, dtype=np.float32)[:, None]
+                    xx_f = np.linspace(0.0, 1.0, n_x, dtype=np.float32)[None, :]
+                    scene = 0.5 + 0.25 * np.sin((yy_f + i * 0.3) * 7.0) * np.cos(xx_f * 4.0)
+                    xpan_strip[fy0_px:fy1_px, :, 0] = np.clip(65 + scene * 45, 35, 135).astype(np.uint8)
+                    xpan_strip[fy0_px:fy1_px, :, 1] = np.clip(50 + scene * 35, 25, 110).astype(np.uint8)
+                    xpan_strip[fy0_px:fy1_px, :, 2] = np.clip(38 + scene * 28, 18, 90).astype(np.uint8)
+
+                res_xpan_ov = ScanResult(
+                    rgb=xpan_strip, ir=None, dpi=97, bit_depth=8, width_px=n_x, height_px=n_y,
+                    x_mm=0.0, y_mm=0.0, w_mm=25.06, h_mm=orig_h_mm,
+                )
+                w_xpan._on_strip_ready(res_xpan_ov)
+
+                # Stale large offset must be auto-fitted so all 3 XPan cuts remain placed
+                w_xpan._spin_offset.setValue(12.0)
+                w_xpan._apply_xpan_preset()
+                self.assertAlmostEqual(w_xpan._spin_pitch.value(), 66.5, places=2)
+                self.assertAlmostEqual(w_xpan._spin_flen.value(), 65.0, places=2)
+                self.assertEqual(len(w_xpan._strip_canvas.frames), 3)
+                self.assertLessEqual(w_xpan._spin_offset.value(), 6.0)
+
+                # Misalign offset & pitch (68.0) and verify symmetric centering: box_start = gap0 + 0.5*(66.5 - 65.0) = 2.75
+                w_xpan._spin_offset.setValue(0.4)
+                w_xpan._spin_pitch.setValue(68.0)
+                w_xpan._on_relayout_clicked(count_override=3)
+
+                w_xpan._on_auto_align_frames_clicked()
+                expected_box_start = true_gap0 + 0.5 * (true_pitch - 65.0)
+                self.assertAlmostEqual(w_xpan._spin_pitch.value(), true_pitch, delta=0.3)
+                self.assertAlmostEqual(w_xpan._spin_offset.value(), expected_box_start, delta=0.45)
+                self.assertEqual(len(w_xpan._strip_canvas.frames), 3)
+                for i, box in enumerate(w_xpan._strip_canvas.frames):
+                    self.assertAlmostEqual(box.y_mm, expected_box_start + i * true_pitch, delta=0.6)
+            finally:
+                w_xpan._export_worker.stop()
+                w_xpan._export_worker.wait(5000)
+                w_xpan._preview_worker.stop()
+                w_xpan._preview_worker.wait(5000)
+                w_xpan.close()
+
+    def test_strip_color_lock_dual_tab_sync_and_per_cut_strip_preview(self) -> None:
+        from unittest import mock
+
+        def _pm_to_rgb(pm) -> np.ndarray:
+            img = pm.toImage().convertToFormat(4)  # QImage.Format_RGB32
+            ptr = img.bits()
+            ptr.setsize(img.byteCount())
+            arr = np.frombuffer(ptr, dtype=np.uint8).reshape(img.height(), img.width(), 4)
+            return arr[:, :, [2, 1, 0]].copy()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ini_path = str(Path(tmp) / "lock_sync.ini")
+            win = CoolscanMainWindow(
+                initial_simulation=True,
+                auto_connect=False,
+                enable_film_watch=False,
+                settings=QSettings(ini_path, QSettings.IniFormat),
+            )
+            try:
+                # 1) Exact label on Tab 1 & Tab 2, minimum width <= 1340, zero-recursion two-way sync
+                self.assertEqual(win._chk_lock_strip_color.text(), "스트립 컬러,노출 잠금")
+                self.assertEqual(win._chk_lock_strip_color_dev.text(), "스트립 컬러,노출 잠금")
+                self.assertLessEqual(win.minimumSizeHint().width(), 1340)
+                self.assertFalse(win._chk_lock_strip_color.isChecked())
+                self.assertFalse(win._chk_lock_strip_color_dev.isChecked())
+
+                rendered_gens: list[int] = []
+                win._preview_worker.previewReady.connect(lambda g, _res: rendered_gens.append(int(g)))
+
+                def _wait_preview() -> None:
+                    target_gen = win._preview_gen
+                    deadline = time.monotonic() + 5.0
+                    while target_gen not in rendered_gens and time.monotonic() < deadline:
+                        QCoreApplication.processEvents()
+                        time.sleep(0.005)
+                    QCoreApplication.processEvents()
+                    self.assertIn(target_gen, rendered_gens)
+
+                t1_signals: list[bool] = []
+                t2_signals: list[bool] = []
+                win._chk_lock_strip_color.toggled.connect(t1_signals.append)
+                win._chk_lock_strip_color_dev.toggled.connect(t2_signals.append)
+
+                win._chk_lock_strip_color.setChecked(True)
+                self.assertTrue(win._chk_lock_strip_color_dev.isChecked())
+                self.assertEqual(t1_signals, [True])
+                self.assertEqual(t2_signals, [])  # QSignalBlocker prevented recursive signal on Tab 2
+
+                win._chk_lock_strip_color_dev.setChecked(False)
+                self.assertFalse(win._chk_lock_strip_color.isChecked())
+                self.assertEqual(t1_signals, [True])  # QSignalBlocker prevented recursive signal on Tab 1
+                self.assertEqual(t2_signals, [False])
+
+                # 2) Multi-exposure synthetic negative strip: F1 thin/dark negative vs F2..F6 dense/bright negative
+                h_mm = 232.0
+                n_y, n_x = 464, 48  # 2.0 px/mm
+                px_per_mm = n_y / h_mm
+                yy = np.linspace(0.0, 1.0, n_y, dtype=np.float32)[:, None]
+                xx = np.linspace(0.0, 1.0, n_x, dtype=np.float32)[None, :]
+                pat = 0.5 + 0.4 * np.sin(yy * 28.0) * np.cos(xx * 6.0)
+
+                base_rgb = np.array([225.0, 165.0, 115.0], dtype=np.float32)
+                strip_rgb = np.zeros((n_y, n_x, 3), dtype=np.uint8)
+                f1_end_row = int(round(41.0 * px_per_mm))
+                # F1: thin negative (high raw transmission near base -> dark positive under strip lock, bright under per-cut auto)
+                d_f1 = 0.04 + 0.14 * pat[:f1_end_row]
+                # F2..F6: dense negative (low raw transmission -> bright positive)
+                d_rest = 0.55 + 0.55 * pat[f1_end_row:]
+                for c in range(3):
+                    strip_rgb[:f1_end_row, :, c] = np.clip(base_rgb[c] * np.power(10.0, -d_f1), 8, 250).astype(np.uint8)
+                    strip_rgb[f1_end_row:, :, c] = np.clip(base_rgb[c] * np.power(10.0, -d_rest), 8, 250).astype(np.uint8)
+
+                strip_res = ScanResult(
+                    rgb=strip_rgb, ir=None, dpi=97, bit_depth=8, width_px=n_x, height_px=n_y,
+                    x_mm=0.0, y_mm=0.0, w_mm=25.06, h_mm=h_mm,
+                )
+                win._on_strip_ready(strip_res)
+                win._apply_preset(6, reset_offset=True)
+                self.assertEqual(len(win._strip_canvas.frames), 6)
+
+                f1_box = win._strip_canvas.frames[0]
+                img_strip_off = _pm_to_rgb(win._strip_canvas._pixmap)
+                w_px = img_strip_off.shape[1]
+                f1_c0 = int(round(f1_box.y_mm / h_mm * w_px)) + 2
+                f1_c1 = int(round(f1_box.end_mm() / h_mm * w_px)) - 2
+
+                # Toggle ON from Tab 2: single _apply_strip_frame_overlays() call + F1 changes strongly vs per-cut auto
+                with mock.patch.object(
+                    win, "_apply_strip_frame_overlays", wraps=win._apply_strip_frame_overlays
+                ) as spy_ov:
+                    win._chk_lock_strip_color_dev.setChecked(True)
+                    self.assertEqual(spy_ov.call_count, 1)
+
+                img_strip_on = _pm_to_rgb(win._strip_canvas._pixmap)
+                f1_diff_on_off = float(
+                    np.abs(
+                        img_strip_off[:, f1_c0:f1_c1].astype(np.float32)
+                        - img_strip_on[:, f1_c0:f1_c1].astype(np.float32)
+                    ).mean()
+                )
+                self.assertGreater(f1_diff_on_off, 15.0)
+
+                # 3) Preview F1 with 90° rotation + slider adjustment, verify Tab 2 live re-render & metadata badge
+                win._strip_canvas.select_frame(0)
+                win._rotate_strip_frame(90)
+                win._frame_params[1] = win._frame_params[1].__class__(
+                    **{**win._frame_params[1].__dict__, "exposure_ev": 0.2, "ir_dust_removal": False}
+                )
+                win._apply_strip_frame_overlays()
+
+                # Create a 16-bit F1 preview matching f1_box geometry with distinct left-vs-right polarity along Y
+                f1_h_px, f1_w_px = 160, 100
+                f1_raw = np.zeros((f1_h_px, f1_w_px, 3), dtype=np.uint16)
+                # Left half (small y_mm): thin negative (high raw -> dark positive); Right half (large y_mm): denser (lower raw -> brighter positive)
+                f1_d = np.zeros((f1_h_px, f1_w_px), dtype=np.float32)
+                f1_d[: f1_h_px // 2, :] = 0.06
+                f1_d[f1_h_px // 2 :, :] = 0.24
+                for c in range(3):
+                    f1_raw[:, :, c] = np.clip((base_rgb[c] / 255.0) * np.power(10.0, -f1_d) * 65535.0, 200, 65000).astype(
+                        np.uint16
+                    )
+                f1_res = ScanResult(
+                    rgb=f1_raw, ir=None, dpi=400, bit_depth=16,
+                    width_px=f1_w_px, height_px=f1_h_px,
+                    x_mm=f1_box.x_mm, y_mm=f1_box.y_mm, w_mm=f1_box.height_mm, h_mm=f1_box.length_mm,
+                )
+                win._on_frame_previewed(1, f1_res, req_length_mm=f1_box.length_mm)
+                _wait_preview()
+                self.assertIsNotNone(win._last_dev_pixmap)
+                self.assertIn("스트립 컬러,노출 잠금", win._lbl_dev_meta.text())
+                dev_on_rgb = _pm_to_rgb(win._last_dev_pixmap)
+                strip_on_with_sld = _pm_to_rgb(win._strip_canvas._pixmap)
+
+                # Toggle OFF from Tab 2: single overlay call, Tab 2 live preview + metadata badge update immediately
+                with mock.patch.object(
+                    win, "_apply_strip_frame_overlays", wraps=win._apply_strip_frame_overlays
+                ) as spy_ov_off:
+                    win._chk_lock_strip_color_dev.setChecked(False)
+                    _wait_preview()
+                    self.assertEqual(spy_ov_off.call_count, 1)
+
+                self.assertNotIn("스트립 컬러,노출 잠금", win._lbl_dev_meta.text())
+                dev_off_rgb = _pm_to_rgb(win._last_dev_pixmap)
+                self.assertGreater(
+                    float(np.abs(dev_off_rgb.astype(np.float32) - dev_on_rgb.astype(np.float32)).mean()),
+                    15.0,
+                )
+
+                # Verify Tab 1 strip thumbnail used _scanned_frames[1] in UNROTATED strip orientation (left darker than right)
+                # even though F1 has rotation_deg == 90, while preserving 90° and SLD annotations
+                self.assertIn(1, win._strip_cut_raw_cache)
+                ann1 = win._strip_canvas._frame_annotations[1]
+                self.assertEqual(ann1[0], 90)
+                self.assertTrue(ann1[2])  # SLD badge active due to exposure_ev=0.2
+
+                strip_off_previewed = _pm_to_rgb(win._strip_canvas._pixmap)
+                f1_mid = (f1_c0 + f1_c1) // 2
+                left_mean = float(strip_off_previewed[:, f1_c0:f1_mid].mean())
+                right_mean = float(strip_off_previewed[:, f1_mid:f1_c1].mean())
+                self.assertGreater(right_mean - left_mean, 40.0)
+
+                # Re-previewing F1 with inverted left/right polarity while lock is OFF immediately refreshes Tab 1 strip thumbnail
+                f1_res_flipped = ScanResult(
+                    rgb=np.ascontiguousarray(f1_raw[::-1]), ir=None, dpi=400, bit_depth=16,
+                    width_px=f1_w_px, height_px=f1_h_px,
+                    x_mm=f1_box.x_mm, y_mm=f1_box.y_mm, w_mm=f1_box.height_mm, h_mm=f1_box.length_mm,
+                )
+                win._on_frame_previewed(1, f1_res_flipped, req_length_mm=f1_box.length_mm)
+                _wait_preview()
+                strip_off_flipped = _pm_to_rgb(win._strip_canvas._pixmap)
+                left_mean2 = float(strip_off_flipped[:, f1_c0:f1_mid].mean())
+                right_mean2 = float(strip_off_flipped[:, f1_mid:f1_c1].mean())
+                self.assertGreater(left_mean2 - right_mean2, 40.0)
+
+                # Hardware-offset res.y_mm (e.g. LS-5000 F5 hw_y = y_mm * 1.0195 + 4.5) must still use _scanned_frames[5]
+                # via _frame_scanned_geom, while moving the box >= 5 mm or truncating h_mm falls back to overview slice
+                f5_box = win._strip_canvas.frames[4]
+                f5_hw_y_mm = f5_box.y_mm * 1.0195 + 4.5
+                f5_res = ScanResult(
+                    rgb=f1_raw.copy(), ir=None, dpi=400, bit_depth=16,
+                    width_px=f1_w_px, height_px=f1_h_px,
+                    x_mm=f5_box.x_mm, y_mm=f5_hw_y_mm, w_mm=f5_box.height_mm, h_mm=f5_box.length_mm,
+                )
+                win._on_frame_previewed(5, f5_res, req_length_mm=f5_box.length_mm)
+                _wait_preview()
+                self.assertIn(5, win._frame_scanned_geom)
+                self.assertIn(5, win._strip_cut_raw_cache)
+                strip_f5 = _pm_to_rgb(win._strip_canvas._pixmap)
+                f5_c0 = int(round(f5_box.y_mm / h_mm * w_px)) + 2
+                f5_c1 = int(round(f5_box.end_mm() / h_mm * w_px)) - 2
+                f5_mid = (f5_c0 + f5_c1) // 2
+                self.assertGreater(
+                    float(strip_f5[:, f5_mid:f5_c1].mean()) - float(strip_f5[:, f5_c0:f5_mid].mean()),
+                    40.0,
+                )
+                # Moving F5 box by +5 mm falls back to overview slice (uint8 overview vs uint16 high-res)
+                orig_f5_y = f5_box.y_mm
+                try:
+                    f5_box.y_mm = orig_f5_y + 5.0
+                    assert win._strip_landscape_raw is not None
+                    fb_patch = win._get_strip_cut_raw_patch(
+                        f5_box, win._strip_landscape_raw, 0, win._strip_landscape_raw.shape[0], f5_c0, f5_c1
+                    )
+                    self.assertEqual(fb_patch.dtype, np.uint8)
+                finally:
+                    f5_box.y_mm = orig_f5_y
+
+                # Truncated scan (h_mm 6mm shorter than box) also falls back to overview slice
+                win._scanned_frames[5] = ScanResult(
+                    rgb=f1_raw.copy(), ir=None, dpi=400, bit_depth=16,
+                    width_px=f1_w_px, height_px=f1_h_px,
+                    x_mm=f5_box.x_mm, y_mm=f5_hw_y_mm, w_mm=f5_box.height_mm, h_mm=f5_box.length_mm - 6.0,
+                )
+                assert win._strip_landscape_raw is not None
+                trunc_patch = win._get_strip_cut_raw_patch(
+                    f5_box, win._strip_landscape_raw, 0, win._strip_landscape_raw.shape[0], f5_c0, f5_c1
+                )
+                self.assertEqual(trunc_patch.dtype, np.uint8)
+
+                # Toggling lock back ON snaps Tab 1 strip thumbnail back to unified strip-locked rendering
+                win._chk_lock_strip_color_dev.setChecked(True)
+                _wait_preview()
+                strip_back_on = _pm_to_rgb(win._strip_canvas._pixmap)
+                self.assertTrue(np.array_equal(strip_back_on[:, f1_c0:f1_c1], strip_on_with_sld[:, f1_c0:f1_c1]))
+
+                # 4) preview_frame and scan_frames pass lock_exposure matching lock state
+                recorded_starts: list[tuple[str, dict]] = []
+                with mock.patch.object(
+                    win,
+                    "_start_worker",
+                    side_effect=lambda task, frames=None, cfg=None: recorded_starts.append((task, dict(cfg or {}))),
+                ):
+                    win._chk_lock_strip_color_dev.setChecked(False)
+                    win._on_preview_single_clicked()
+                    self.assertFalse(win._gather_scan_cfg()["lock_exposure"])
+                    win._chk_lock_strip_color_dev.setChecked(True)
+                    win._on_preview_single_clicked()
+                    self.assertTrue(win._gather_scan_cfg()["lock_exposure"])
+
+                self.assertEqual(
+                    recorded_starts,
+                    [("preview_frame", {"lock_exposure": False}), ("preview_frame", {"lock_exposure": True})],
+                )
+
+                # 5) QSettings("develop/lock_strip_color") persistence across restart (currently True)
+                win._save_settings()
+            finally:
+                win._export_worker.stop()
+                win._export_worker.wait(5000)
+                win._preview_worker.stop()
+                win._preview_worker.wait(5000)
+                win.close()
+
+            s_check = QSettings(ini_path, QSettings.IniFormat)
+            self.assertTrue(s_check.value("develop/lock_strip_color", False, type=bool))
+
+            win2 = CoolscanMainWindow(
+                initial_simulation=True,
+                auto_connect=False,
+                enable_film_watch=False,
+                settings=QSettings(ini_path, QSettings.IniFormat),
+            )
+            try:
+                self.assertTrue(win2._chk_lock_strip_color.isChecked())
+                self.assertTrue(win2._chk_lock_strip_color_dev.isChecked())
+            finally:
+                win2._export_worker.stop()
+                win2._export_worker.wait(5000)
+                win2._preview_worker.stop()
+                win2._preview_worker.wait(5000)
+                win2.close()
 
 
 if __name__ == "__main__":
