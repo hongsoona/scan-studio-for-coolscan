@@ -2,6 +2,7 @@
 """High-level Coolscan (V ED [LS-50] / 5000 ED [LS-5000] / 4000 ED [LS-4000] / 9000 ED [LS-9000]) SCSI command controller."""
 from __future__ import annotations
 
+import math
 import os
 import re
 
@@ -2642,6 +2643,7 @@ class CoolscanScanner:
                 progress_cb=progress_cb,
                 skip_ae=skip_ae,
                 y_offset_mm=y_offset_mm,
+                fast_preview=fast_preview,
                 t0=t0,
             )
 
@@ -2960,6 +2962,7 @@ class CoolscanScanner:
         progress_cb: Optional[Callable[[float, str], None]] = None,
         skip_ae: bool = False,
         y_offset_mm: Optional[float] = None,
+        fast_preview: bool = False,
         t0: Optional[float] = None,
     ) -> ScanResult:
         """Execute multi-tile seamless panorama scan (>37.84mm) with single center AF/AE lock and raw RGB+IR stitch."""
@@ -2975,22 +2978,24 @@ class CoolscanScanner:
         pitch, real_dpi, x_off_mud, _, lw, _ = self._compute_window_geometry(
             x_mm=x_mm, y_mm=y_mm, w_mm=w_mm, h_mm=h_mm, dpi=dpi
         )
-
-        max_tile_h_mud = (self.profile.slot_max_h_mud // pitch) * pitch
-        if self.profile.model_key == "LS-9000":
-            # Keep LS-9000 panorama tiles <= 72mm (612: 2x~68mm ov~22mm; 617: 3x~70mm ov~20mm)
-            # so every tile stays cleanly inside the single-zone stage stroke without motor re-homing.
-            safe_ls9000_tile_mud = (int(round(72.0 * mud / 25.4)) // pitch) * pitch
-            max_tile_h_mud = min(max_tile_h_mud, max(pitch * 16, safe_ls9000_tile_mud))
-        max_tile_h_mm = max_tile_h_mud * 25.4 / mud
-        target_ov, min_ov = choose_panorama_overlap_ratios(h_mm, max_tile_h_mm)
-        tile_plans = plan_panorama_tiles_mm(
-            y_mm=y_mm,
-            h_mm=h_mm,
-            max_tile_h_mm=max_tile_h_mm,
-            target_overlap_ratio=target_ov,
-            min_overlap_ratio=min_ov,
+        use_ls9000_fast_preview = bool(
+            fast_preview
+            and self.profile.model_key == "LS-9000"
+            and not include_ir
+            and effective_samples == 1
         )
+        if use_ls9000_fast_preview:
+            min_x = max(666, int(self.profile.min_x_dpi or 666))
+            min_y = max(333, int(self.profile.min_y_dpi or 333))
+            pitch = max(1, mud // min_x)
+            real_dpi = mud // pitch
+            pitch_y = max(pitch, mud // min_y)
+            y_dpi = mud // pitch_y
+            lw = max(4, (min(self.profile.max_x_mud - x_off_mud, int(round(w_mm * mud / 25.4))) // pitch) & ~1)
+        else:
+            pitch_y = pitch
+            y_dpi = real_dpi
+        out_dpi = y_dpi if use_ls9000_fast_preview else real_dpi
 
         eff_offset_mm = float(y_offset_mm) if y_offset_mm is not None else self.get_y_offset_mm()
         lead_mm = 0.0 if y_offset_mm is not None else float(self._overview_lead_mm)
@@ -2998,27 +3003,75 @@ class CoolscanScanner:
         y_scale = self.y_scale()
         max_span_mud = self._max_y_span_mud()
 
+        max_tile_h_mud = (self.profile.slot_max_h_mud // pitch_y) * pitch_y
+        if self.profile.model_key == "LS-9000":
+            # Real-hardware verified LS-9000 non-vignetting panorama budget:
+            # Zone 0 (Tile 1 starting at hw_y <= 35mm) is clean up to 74.0mm;
+            # Zone 1/2 (Tile 2..N, or Tile 1 starting past 35mm) starts optical vignette at +64.5mm,
+            # so strictly cap Tile 2..N <= 63.0mm to prevent any white vignette bar on the right edge!
+            hw_start_est_mm = max(0.0, (y_mm - lead_mm) * y_scale + eff_offset_mm + holder_y_origin_mm)
+            t1_cap_mm = 74.0 if hw_start_est_mm <= 35.0 else 63.0
+            rest_cap_mm = 63.0
+            min_ov_mm = 12.0
+            safe_ls9000_tile_mud = (int(round(t1_cap_mm * mud / 25.4)) // pitch_y) * pitch_y
+            max_tile_h_mud = min(max_tile_h_mud, max(pitch_y * 16, safe_ls9000_tile_mud))
+
+            from .panorama import PanoramaTilePlan
+            if h_mm <= t1_cap_mm:
+                tile_plans = [PanoramaTilePlan(0, y_mm, h_mm, 0.0)]
+            else:
+                max_step_mm = max(10.0, rest_cap_mm - min_ov_mm)
+                rem_after_t1 = max(0.0, h_mm - t1_cap_mm)
+                n_rest = max(1, int(math.ceil(rem_after_t1 / max_step_mm)))
+                target_step = max(10.0, rest_cap_mm - 18.0)
+                t1_h = min(t1_cap_mm, max(58.0, h_mm - n_rest * target_step))
+                rest_h = rest_cap_mm if (t1_h + n_rest * rest_cap_mm - n_rest * min_ov_mm) >= h_mm else rest_cap_mm
+                # Shrink rest_h slightly when n_rest gives generous surplus so overlaps stay ~15..20mm
+                total_sum = t1_h + n_rest * rest_h
+                ov_mm = (total_sum - h_mm) / n_rest
+                if ov_mm > 20.0:
+                    excess = (ov_mm - 20.0) * n_rest
+                    rest_h = max(48.0, rest_h - excess / (n_rest + 1))
+                    t1_h = max(48.0, t1_h - excess / (n_rest + 1))
+                    ov_mm = (t1_h + n_rest * rest_h - h_mm) / n_rest
+                tile_plans = [PanoramaTilePlan(0, y_mm, t1_h, 0.0)]
+                cur_end = y_mm + t1_h
+                for ri in range(n_rest):
+                    ty = cur_end - ov_mm
+                    tile_plans.append(PanoramaTilePlan(ri + 1, ty, rest_h, ov_mm))
+                    cur_end = ty + rest_h
+        else:
+            max_tile_h_mm = max_tile_h_mud * 25.4 / mud
+            target_ov, min_ov = choose_panorama_overlap_ratios(h_mm, max_tile_h_mm)
+            tile_plans = plan_panorama_tiles_mm(
+                y_mm=y_mm,
+                h_mm=h_mm,
+                max_tile_h_mm=max_tile_h_mm,
+                target_overlap_ratio=target_ov,
+                min_overlap_ratio=min_ov,
+            )
+
         hw_tiles: list[dict] = []
         for plan in tile_plans:
             cal_y_mm = max(0.0, (plan.req_y_mm - lead_mm) * y_scale + eff_offset_mm + holder_y_origin_mm)
             raw_y_mud = min(
                 max(0, int(round(cal_y_mm * mud / 25.4))),
-                max(0, max_span_mud - pitch * 2),
+                max(0, max_span_mud - pitch_y * 2),
             )
             hw_y_mud = raw_y_mud if self.profile.model_key == "LS-9000" else ((raw_y_mud // 7) * 7)
 
-            req_tile_h_mud = max(pitch * 2, (int(round(plan.req_h_mm * mud / 25.4)) // pitch) * pitch)
-            avail_h_mud = max(pitch * 2, ((max_span_mud - hw_y_mud) // pitch) * pitch)
+            req_tile_h_mud = max(pitch_y * 2, (int(round(plan.req_h_mm * mud / 25.4)) // pitch_y) * pitch_y)
+            avail_h_mud = max(pitch_y * 2, ((max_span_mud - hw_y_mud) // pitch_y) * pitch_y)
             hw_h_mud = min(req_tile_h_mud, max_tile_h_mud, avail_h_mud)
-            hw_lh = max(2, hw_h_mud // pitch)
+            hw_lh = max(2, hw_h_mud // pitch_y)
 
             if hw_tiles:
                 prev = hw_tiles[-1]
                 step_phys_mud = float(hw_y_mud - prev["hw_y_mud"]) / max(1e-6, y_scale)
-                min_new_mud = max(pitch * 16, 64)
+                min_new_mud = max(pitch_y * 16, 64)
                 if step_phys_mud + hw_h_mud <= prev["hw_h_mud"] + min_new_mud:
                     continue
-                if hw_y_mud >= max_span_mud - pitch * 2:
+                if hw_y_mud >= max_span_mud - pitch_y * 2:
                     break
                 expected_ov_mm = max(0.0, (float(prev["hw_h_mud"]) - step_phys_mud) * 25.4 / mud)
             else:
@@ -3172,6 +3225,8 @@ class CoolscanScanner:
                             exposures=exposures,
                             cancel_event=cancel_event,
                             progress_cb=tile_cb,
+                            y_dpi=y_dpi,
+                            pitch_y=pitch_y,
                         )
 
                         if effective_samples == 1:
@@ -3196,6 +3251,16 @@ class CoolscanScanner:
                             acc_ir = np.clip((acc_ir + (effective_samples // 2)) // effective_samples, 0, max_val).astype(out_dtype)
 
                     assert acc_rgb is not None
+                    if use_ls9000_fast_preview and y_dpi < real_dpi:
+                        # Resample asymmetric 666x333 tile to square 333 DPI before stitching
+                        out_w = max(2, int(round(acc_rgb.shape[1] * y_dpi / real_dpi)))
+                        if cv2 is not None:
+                            acc_rgb = np.ascontiguousarray(
+                                cv2.resize(acc_rgb, (out_w, acc_rgb.shape[0]), interpolation=cv2.INTER_AREA)
+                            )
+                        else:
+                            xs = np.linspace(0, acc_rgb.shape[1] - 1, out_w).round().astype(np.intp)
+                            acc_rgb = np.ascontiguousarray(acc_rgb[:, xs, :])
                     is_frozen, f_start, f_len = detect_frozen_scanlines(acc_rgb)
                     if is_frozen:
                         frozen_info = {
@@ -3235,19 +3300,19 @@ class CoolscanScanner:
                 progress_cb(0.94, "파노라마 타일 2D 정합 및 무이음새 병합 중...")
 
             expected_overlaps_px = [
-                int(round(t["expected_overlap_prev_mm"] * real_dpi / 25.4))
+                int(round(t["expected_overlap_prev_mm"] * out_dpi / 25.4))
                 for t in hw_tiles[1:]
             ]
             full_rgb, full_ir, seam_stats = stitch_panorama_tiles(
                 tiles_rgb=tiles_rgb,
                 tiles_ir=tiles_ir,
                 expected_overlaps_px=expected_overlaps_px,
-                dpi=real_dpi,
+                dpi=out_dpi,
             )
 
             self._log_debug("scan_panorama_stitch", {
                 "model": self.profile.model_key,
-                "dpi": real_dpi,
+                "dpi": out_dpi,
                 "bit_depth": self.profile.max_bits if bit_depth > 8 else 8,
                 "exposures": exposures,
                 "focus_pos": focus_pos,
@@ -3262,7 +3327,7 @@ class CoolscanScanner:
                     ir_stats = compute_raw_ir_stats(full_ir)
                     self._log_debug("scan_window_ir_stats", {
                         "model": self.profile.model_key,
-                        "dpi": real_dpi,
+                        "dpi": out_dpi,
                         "bit_depth": self.profile.max_bits if bit_depth > 8 else 8,
                         "exposures": exposures,
                         **ir_stats,
@@ -3273,13 +3338,13 @@ class CoolscanScanner:
             if progress_cb:
                 progress_cb(1.0, "파노라마 스캔 완료")
 
-            actual_w_mm = full_rgb.shape[1] * 25.4 / real_dpi
-            actual_h_mm = full_rgb.shape[0] * 25.4 / real_dpi
+            actual_w_mm = full_rgb.shape[1] * 25.4 / out_dpi
+            actual_h_mm = full_rgb.shape[0] * 25.4 / out_dpi
             effective_bpp = self.profile.max_bits if bit_depth > 8 else 8
             return ScanResult(
                 rgb=full_rgb,
                 ir=full_ir,
-                dpi=real_dpi,
+                dpi=out_dpi,
                 bit_depth=effective_bpp,
                 width_px=int(full_rgb.shape[1]),
                 height_px=int(full_rgb.shape[0]),

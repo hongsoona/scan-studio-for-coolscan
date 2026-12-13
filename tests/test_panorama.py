@@ -3535,7 +3535,7 @@ class TestPanoramaPipeline(unittest.TestCase):
                 win._apply_ls9000_preset("mf_617")
                 self.assertTrue(win._chk_panorama_mode.isChecked())
                 self.assertEqual(len(win._strip_canvas.frames), 1)
-                self.assertAlmostEqual(win._strip_canvas.frames[0].length_mm, 170.0, places=1)
+                self.assertAlmostEqual(win._strip_canvas.frames[0].length_mm, 174.5, places=1)
                 self.assertAlmostEqual(win._strip_canvas.frames[0].height_mm, 53.5, places=1)
 
                 # FH-835S 35mm dual-row (up to 12 cuts, 2 rows across 56.9mm width)
@@ -3767,13 +3767,32 @@ class TestPanoramaPipeline(unittest.TestCase):
             dpi=666, bit_depth=16, include_ir=True, skip_ae=True,
         )
         self.assertEqual(len(tr617.tile_scans), 3)
-        for t in tr617.tile_scans:
+        for ti, t in enumerate(tr617.tile_scans):
             self.assertEqual(t["exps"], {1: 180000, 2: 260000, 3: 290000})
-            self.assertLessEqual(t["h_mud"] * 25.4 / 4000.0, 72.5)
+            cap_mm = 74.5 if ti == 0 else 63.5
+            self.assertLessEqual(t["h_mud"] * 25.4 / 4000.0, cap_mm)
         self.assertIsNotNone(res617.ir)
         self.assertEqual(res617.bit_depth, 16)
         self.assertAlmostEqual(res617.h_mm, 170.0, delta=2.0)
         self.assertAlmostEqual(res617.w_mm, 56.0, delta=0.5)
+
+        # Test 617 fast_preview=True uses 666x333 hardware readout -> square 333 DPI (~2x faster)
+        tr617_fast = _MockLS9000PanoTransport()
+        sc617_fast = CoolscanScanner(transport=tr617_fast)
+        sc617_fast._strip_overview_exposures = {1: 180000, 2: 260000, 3: 290000}
+        res617_fast = sc617_fast.scan_window(
+            x_mm=0.0, y_mm=6.0, w_mm=53.5, h_mm=174.5,
+            dpi=666, bit_depth=16, include_ir=False, skip_ae=True, fast_preview=True,
+        )
+        self.assertEqual(res617_fast.dpi, 333)
+        self.assertEqual(res617_fast.tile_count, 3)
+        self.assertLessEqual(tr617_fast.tile_scans[0]["h_mud"] * 25.4 / 4000.0, 74.5)
+        self.assertLessEqual(tr617_fast.tile_scans[1]["h_mud"] * 25.4 / 4000.0, 63.5)
+        self.assertLessEqual(tr617_fast.tile_scans[2]["h_mud"] * 25.4 / 4000.0, 63.5)
+        self.assertIsNone(res617_fast.ir)
+        self.assertAlmostEqual(res617_fast.h_mm, 174.5, delta=2.0)
+        self.assertAlmostEqual(res617_fast.w_mm, 53.5, delta=0.5)
+        self.assertLess(abs(res617_fast.width_px / max(1.0, res617_fast.w_mm) - res617_fast.height_px / max(1.0, res617_fast.h_mm)), 0.3)
 
 
 if __name__ == "__main__":

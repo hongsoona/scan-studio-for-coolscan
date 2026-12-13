@@ -2341,7 +2341,7 @@ class CoolscanMainWindow(QMainWindow):
         if preset_key in ("mf_612", "mf_617"):
             pano_specs = {
                 "mf_612": ("612 파노라마", 114.0, 2, "~22mm"),
-                "mf_617": ("617 파노라마", 170.0, 3, "~20mm"),
+                "mf_617": ("617 파노라마", 174.5, 3, "~18mm"),
             }
             name, flen, n_tiles, ov_txt = pano_specs[preset_key]
             pano_cap = round(min(self._max_panorama_mm(), strip_len), 2)
