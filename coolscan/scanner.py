@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""High-level Coolscan (V ED [LS-50] / 4000 ED [LS-4000]) SCSI command & SA-21 controller."""
+"""High-level Coolscan (V ED [LS-50] / 5000 ED [LS-5000] / 4000 ED [LS-4000]) SCSI command & SA-21 controller."""
 from __future__ import annotations
 
 import os
@@ -28,7 +28,7 @@ from .panorama import (
     stitch_panorama_tiles,
 )
 from .processing import compute_raw_ir_stats
-from .sense_codes import SenseInfo
+from .sense_codes import SenseInfo, decode_sense
 from .transport import (
     DeviceSummary,
     ScannerTransport,
@@ -56,8 +56,8 @@ _VED_OVERVIEW_LINE_BYTES = 1024
 _VED_OVERVIEW_LINE_TRAILER_BYTES = 4
 
 
-def _decode_ved_overview_data(raw: bytes, line_count: int) -> np.ndarray:
-    """Decode LS-50's 1024-byte padded overview lines (4B header + 3x96 channel-planar RGB16 + 442B padding)."""
+def _decode_ved_overview_data(raw: bytes, line_count: int, max_bits: int = 14) -> np.ndarray:
+    """Decode LS-50/LS-5000 1024-byte padded overview lines (6B header + 3x96 channel-planar RGB16 + padding)."""
     if line_count <= 0 or len(raw) != line_count * _VED_OVERVIEW_LINE_BYTES:
         raise ValueError(
             f"VED overview data length mismatch: {len(raw)} bytes for {line_count} lines"
@@ -74,8 +74,9 @@ def _decode_ved_overview_data(raw: bytes, line_count: int) -> np.ndarray:
     ).transpose(0, 2, 1)
     # CCD 끝단 SA-21 가이드 레일 차광부(2px) 제외 후 상하 반전
     rgb16 = rgb16[:, -3::-1, :]
+    full_scale = float((1 << max(8, min(16, int(max_bits)))) - 1)
     return np.ascontiguousarray(
-        np.clip((rgb16.astype(np.float32) / float((1 << 14) - 1)) * 255.0, 0.0, 255.0)
+        np.clip((rgb16.astype(np.float32) / full_scale) * 255.0, 0.0, 255.0)
         .astype(np.uint8)
     )
 
@@ -338,7 +339,7 @@ def prepend_leading_edge_to_overview(
 
 @dataclass
 class ScannerProfile:
-    """Model-specific geometry and SCSI protocol behavior for LS-50 and LS-4000."""
+    """Model-specific geometry and SCSI protocol behavior for LS-50, LS-5000, and LS-4000."""
 
     model_key: str = "LS-50"
     mud: int = 4000
@@ -357,6 +358,22 @@ class ScannerProfile:
     @classmethod
     def for_model(cls, product: str) -> "ScannerProfile":
         p = (product or "").upper()
+        if re.search(r"\bLS-5000\b", p) or "5000 ED" in p:
+            return cls(
+                model_key="LS-5000",
+                mud=4000,
+                max_x_mud=3946,
+                slot_pitch_mud=6000,
+                slot_max_h_mud=5959,
+                max_slots=6,
+                max_bits=16,
+                use_usb_512_block_padding=True,
+                get_window_includes_ir=False,
+                set_window_ctrl_byte=0x80,
+                supports_multisampling=True,
+                supports_panorama_tiling=True,
+                max_panorama_mm=DEFAULT_MAX_PANORAMA_MM,
+            )
         if re.search(r"\bLS-4000\b", p) or "4000 ED" in p:
             return cls(
                 model_key="LS-4000",
@@ -391,7 +408,7 @@ class ScannerProfile:
             )
         raise ValueError(
             f"지원하지 않는 스캐너 모델입니다: {product} "
-            "(지원 기종: Coolscan V ED [LS-50], Coolscan 4000 ED [LS-4000])"
+            "(지원 기종: Coolscan V ED [LS-50], Super Coolscan 5000 ED [LS-5000], Coolscan 4000 ED [LS-4000])"
         )
 
 
@@ -433,7 +450,7 @@ class DiagnosticSnapshot:
 
 
 class CoolscanScanner:
-    """Controller for Coolscan V ED (LS-50) USB and Coolscan 4000 ED (LS-4000) FireWire scanners."""
+    """Controller for Coolscan V ED (LS-50) USB, Super Coolscan 5000 ED (LS-5000) USB, and Coolscan 4000 ED (LS-4000) FireWire scanners."""
 
     STRIP_WIDTH_MM = 25.06
     MUD = 4000
@@ -448,20 +465,27 @@ class CoolscanScanner:
 # 모델별 프리뷰 좌표 대비 고해상도 스캔 Y축 오프셋 (mm)
     LS4000_Y_OFFSET_MM = 3.80
     LS50_Y_OFFSET_MM = 1.5  # LS-50 실측하면서 조정할 값
+    LS5000_Y_OFFSET_MM = 1.0  # LS-5000 실기 기준 초기 기본값 (자동 Y보정으로 정밀 보정)
     # LS-50 97 DPI 연속 오버뷰 물리 라인 피치 (gw1=97x97 DPI 기준 4000/97 ≈ 41.2371 MUD/line; 프리뷰 가로 늘어남 방지)
     LS50_OVERVIEW_LINE_PITCH_MUD = MUD / _VED_OVERVIEW_DPI
-    # LS-50 본스캔 이송 원점(hw_y) 배율 보정 (명령 대비 실제 이송비 ~0.981 → 1.0195x; F2~F6 누적 앞당김 보정)
+    # LS-5000 97 DPI 연속 오버뷰 물리 라인 피치 (실기 F1→F5/F6 42.45 MUD/line 기준 1.0295/1.0195 보정, ~41.642 MUD/line)
+    LS5000_OVERVIEW_LINE_PITCH_MUD = (MUD / _VED_OVERVIEW_DPI) * (1.0295 / 1.0195)
+    # LS-50/LS-5000 본스캔 이송 원점(hw_y) 배율 보정 (명령 대비 실제 이송비 ~0.981 → 1.0195x; F2~F6 누적 앞당김 보정)
     LS50_Y_SCALE = 1.0195
+    LS5000_Y_SCALE = 1.0195  # LS-5000 실기 400/2000/4000 DPI 타일 정합 실측 모터 이송비 (오버뷰 피치는 LS5000_OVERVIEW_LINE_PITCH_MUD로 분리)
     LS50_MAX_BASE_MUD = 2500
 
     def _log_debug(self, func_name: str, details: dict) -> None:
         """Write detailed scan/hardware operation log to logs/scan_debug.log without locking."""
         try:
-            if getattr(sys, "frozen", False):
-                base_dir = os.path.dirname(os.path.abspath(sys.executable))
+            if sys.platform == "darwin" and getattr(sys, "frozen", False):
+                log_dir = os.path.expanduser("~/Library/Logs/ScanStudioForCoolscan")
             else:
-                base_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
-            log_dir = os.path.join(base_dir, "logs")
+                if getattr(sys, "frozen", False):
+                    base_dir = os.path.dirname(os.path.abspath(sys.executable))
+                else:
+                    base_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+                log_dir = os.path.join(base_dir, "logs")
             os.makedirs(log_dir, exist_ok=True)
             log_path = os.path.join(log_dir, "scan_debug.log")
             ts = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime())
@@ -504,8 +528,10 @@ class CoolscanScanner:
         self._transport: Optional[ScannerTransport] = transport
         self._auto_transport = transport is None
         self._cached_exposures: Optional[dict[int, int]] = None
+        self._strip_overview_exposures: Optional[dict[int, int]] = None
         self._y_offset_override_mm: Optional[float] = None
         self._overview_lead_mm: float = 0.0
+        self._last_overview_result: Optional["ScanResult"] = None
         if transport is not None and transport.summary is not None:
             self.profile = ScannerProfile.for_model(
                 transport.summary.product_code or transport.summary.model_name
@@ -515,10 +541,13 @@ class CoolscanScanner:
         self._identity: Optional[ScannerIdentity] = None
         self._adapter: Optional[AdapterInfo] = None
         self._profile_loaded: bool = False
+        self._ls5000_lut_mode: Optional[str] = None
 
     def default_y_offset_mm(self) -> float:
         if self.profile.model_key == "LS-50":
             return float(self.LS50_Y_OFFSET_MM)
+        if self.profile.model_key == "LS-5000":
+            return float(self.LS5000_Y_OFFSET_MM)
         return float(self.LS4000_Y_OFFSET_MM)
 
     def get_y_offset_mm(self) -> float:
@@ -530,7 +559,11 @@ class CoolscanScanner:
         self._y_offset_override_mm = None if offset_mm is None else float(offset_mm)
 
     def y_scale(self) -> float:
-        return float(self.LS50_Y_SCALE) if self.profile.model_key == "LS-50" else 1.0
+        if self.profile.model_key == "LS-50":
+            return float(self.LS50_Y_SCALE)
+        if self.profile.model_key == "LS-5000":
+            return float(self.LS5000_Y_SCALE)
+        return 1.0
 
     @property
     def supports_multisampling(self) -> bool:
@@ -566,6 +599,7 @@ class CoolscanScanner:
     def clear_exposure_cache(self) -> None:
         """Clear cached per-channel auto-exposure values (e.g., on film swap)."""
         self._cached_exposures = None
+        self._strip_overview_exposures = None
         self._overview_lead_mm = 0.0
 
     def poll_film_state(self) -> tuple[bool, bool, SenseInfo]:
@@ -790,6 +824,17 @@ class CoolscanScanner:
 
         self.profile = profile
         self._profile_loaded = True
+        self._log_debug("ensure_profile", {
+            "product": ident.product,
+            "model_key": profile.model_key,
+            "max_bits": profile.max_bits,
+            "mud": profile.mud,
+            "max_x_mud": profile.max_x_mud,
+            "slot_max_h_mud": profile.slot_max_h_mud,
+            "max_slots": profile.max_slots,
+            "vpd_c1_len": len(c1),
+            "vpd_c1_tail_hex": c1[70:].hex(" ") if len(c1) > 70 else c1.hex(" "),
+        })
         return profile
 
     def collect_diagnostics(self) -> DiagnosticSnapshot:
@@ -1502,11 +1547,7 @@ class CoolscanScanner:
             raise self.ScannerSenseError(sense, f"GET WINDOW(wid={wid}) 실패: {sense.summary_ko()}")
         return data
 
-    def send_linear_lut(self, wid: int, bit_depth: int = 14) -> SenseInfo:
-        """Opcode 0x2A (DTC=0x03): Download linear identity LUT matching scanner max_bits."""
-        del bit_depth  # Coolscan expects 1 << max_bits entries even for 8-bit scans
-        n_lut = 1 << self.profile.max_bits
-        payload = np.arange(n_lut, dtype=">u2").tobytes()
+    def _send_lut_raw(self, wid: int, dtq: int, payload: bytes) -> SenseInfo:
         n_bytes = len(payload)
         cdb = bytes([
             0x2A,
@@ -1514,7 +1555,7 @@ class CoolscanScanner:
             0x03,
             0x00,
             wid & 0xFF,
-            0x01,
+            dtq & 0xFF,
             (n_bytes >> 16) & 0xFF,
             (n_bytes >> 8) & 0xFF,
             n_bytes & 0xFF,
@@ -1524,6 +1565,54 @@ class CoolscanScanner:
             cdb, direction=ScannerTransport.DIR_OUT, data_out=payload
         )
         return sense
+
+    def send_linear_lut(self, wid: int, bit_depth: int = 14) -> SenseInfo:
+        """Opcode 0x2A (DTC=0x03): Download linear identity LUT matching scanner max_bits."""
+        del bit_depth  # Coolscan expects full-scale linear LUT even for 8-bit scans
+        if self.profile.model_key != "LS-5000":
+            n_lut = 1 << self.profile.max_bits
+            payload = np.arange(n_lut, dtype=">u2").tobytes()
+            return self._send_lut_raw(wid, 0x01, payload)
+
+        # LS-5000 ED: 16-bit (131072B) LUT can return 0x05/24/00 depending on firmware LUT RAM size.
+        # Auto-probe once per session and cache the accepted LUT format (or skip if firmware is fixed-linear).
+        def _build_mode_payload(mode: str) -> tuple[int, bytes]:
+            if mode == "16bit_u2":
+                return 0x01, np.arange(1 << 16, dtype=">u2").tobytes()
+            if mode == "14bit_u2":
+                vals = np.rint(np.linspace(0, (1 << self.profile.max_bits) - 1, 1 << 14)).astype(">u2")
+                return 0x01, vals.tobytes()
+            if mode == "12bit_u2":
+                vals = np.rint(np.linspace(0, (1 << self.profile.max_bits) - 1, 1 << 12)).astype(">u2")
+                return 0x01, vals.tobytes()
+            if mode == "8bit_dtq1":
+                return 0x01, np.arange(256, dtype=np.uint8).tobytes()
+            return 0x00, np.arange(256, dtype=np.uint8).tobytes()
+
+        if self._ls5000_lut_mode == "skip":
+            return decode_sense(bytes(18))
+        if self._ls5000_lut_mode is not None:
+            dtq, payload = _build_mode_payload(self._ls5000_lut_mode)
+            return self._send_lut_raw(wid, dtq, payload)
+
+        candidates = ("16bit_u2", "14bit_u2", "12bit_u2", "8bit_dtq1", "8bit_dtq0")
+        tried: list[str] = []
+        for mode in candidates:
+            dtq, payload = _build_mode_payload(mode)
+            sense = self._send_lut_raw(wid, dtq, payload)
+            tried.append(f"{mode}({len(payload)}B,dtq={dtq})={sense.sense_key:02X}/{sense.asc:02X}/{sense.ascq:02X}")
+            if sense.is_ok:
+                self._ls5000_lut_mode = mode
+                self._log_debug("send_linear_lut_ls5000", {"wid": wid, "selected": mode, "tried": tried})
+                return sense
+            if not (sense.sense_key == 0x05 and sense.asc == 0x24):
+                self._log_debug("send_linear_lut_ls5000", {"wid": wid, "error": sense.summary_ko(), "tried": tried})
+                return sense
+
+        # Firmware rejected all 0x2A/0x03 LUT sizes with 0x05/24/00 -> bypass and use built-in linear LUT
+        self._ls5000_lut_mode = "skip"
+        self._log_debug("send_linear_lut_ls5000", {"wid": wid, "selected": "skip", "tried": tried})
+        return decode_sense(bytes(18))
 
     def set_window(
         self,
@@ -1734,10 +1823,18 @@ class CoolscanScanner:
             if not s_win.is_ok:
                 raise self.ScannerSenseError(s_win, f"SET WINDOW(wid={wid}) 실패: {s_win.summary_ko()}")
 
-        # LS-50 verifies (1, 2, 3); LS-4000 can verify active windows per profile
+        # LS-50/LS-5000 verifies (1, 2, 3); LS-4000 can verify active windows per profile
         gw_ids = window_ids if self.profile.get_window_includes_ir else [1, 2, 3]
+        gw1 = b""
         for wid in gw_ids:
-            self.get_window(wid)
+            gw = self.get_window(wid)
+            if wid == 1 and isinstance(gw, (bytes, bytearray)):
+                gw1 = bytes(gw)
+        gw1_info = ""
+        if len(gw1) >= 30:
+            gx_res, gy_res = struct.unpack_from(">HH", gw1, 10)
+            gx_off, gy_off, gw_mud, gh_mud = struct.unpack_from(">IIII", gw1, 14)
+            gw1_info = f"res={gx_res}x{gy_res}, off=({gx_off},{gy_off}), size=({gw_mud}x{gh_mud})"
 
         s_scan = self._issue_scan(window_ids)
         if not s_scan.is_ok and not s_scan.is_busy_warming_up:
@@ -1749,8 +1846,17 @@ class CoolscanScanner:
         bytes_per_pixel = 2 if bit_depth > 8 else 1
         n_colors = len(window_ids)
         line_bytes = n_colors * lw * bytes_per_pixel
-        # LS-50 USB firmware sends 1 scanline per READ(0x28), zero-padded to a 512-byte multiple
-        if self.profile.model_key == "LS-50":
+        # LS-50 / LS-5000 USB ASIC pads each scanline individually to a 512-byte multiple;
+        # LS-5000 ED supports multi-line READ(0x28) up to 128 KB (N * padded_line_bytes) with auto-fallback;
+        # LS-4000 FireWire uses multi-line READ(0x28) up to 64 KB without 512B padding.
+        if self.profile.use_usb_512_block_padding:
+            padded_line_bytes = ((line_bytes + 511) // 512) * 512
+        else:
+            padded_line_bytes = line_bytes
+
+        if self.profile.model_key == "LS-5000":
+            lines_per_chunk = max(1, min(32, 131072 // max(1, padded_line_bytes)))
+        elif self.profile.use_usb_512_block_padding:
             lines_per_chunk = 1
         else:
             lines_per_chunk = max(1, min(32, 65536 // max(1, line_bytes)))
@@ -1764,6 +1870,14 @@ class CoolscanScanner:
         )
 
         y = 0
+        t_read_start = time.perf_counter()
+        last_cb_t = 0.0
+        n_reads = 0
+        n_busy_retries = 0
+        first_read_len: Optional[int] = None
+        first_xfer_in: Optional[int] = None
+        first_pad_hex: Optional[str] = None
+        fallback_reason: Optional[str] = None
         while y < lh:
             if cancel_event and cancel_event.is_set():
                 try:
@@ -1773,11 +1887,7 @@ class CoolscanScanner:
                 raise InterruptedError("사용자 요청으로 스캔이 취소되었습니다.")
 
             n_lines = min(lines_per_chunk, lh - y)
-            want_bytes = n_lines * line_bytes
-            if self.profile.use_usb_512_block_padding and (want_bytes % 512 != 0):
-                xfer_in = ((want_bytes // 512) + 1) * 512
-            else:
-                xfer_in = want_bytes
+            xfer_in = n_lines * padded_line_bytes
 
             cdb_rd = bytes([
                 0x28,
@@ -1792,69 +1902,116 @@ class CoolscanScanner:
                 0x00,
             ])
 
+            retry_with_smaller_chunk = False
             while True:
                 if cancel_event and cancel_event.is_set():
                     raise InterruptedError("사용자 요청으로 스캔이 취소되었습니다.")
                 try:
                     raw, sr = self.transport.execute_cdb(
-                        cdb_rd, direction=ScannerTransport.DIR_IN, alloc_len=xfer_in
+                        cdb_rd,
+                        direction=ScannerTransport.DIR_IN,
+                        alloc_len=xfer_in,
+                        chunk_size=max(65536, xfer_in),
                     )
                 except TransportError as exc:
                     if self._is_cancel_exception(exc, cancel_event):
                         raise InterruptedError("사용자 요청으로 스캔이 취소되었습니다.") from exc
                     raise
                 if sr.is_busy_warming_up:
-                    self.wait_ready(timeout_s=60.0, poll_interval_s=0.005, cancel_event=cancel_event)
+                    n_busy_retries += 1
+                    self.wait_ready(timeout_s=60.0, poll_interval_s=0.001, cancel_event=cancel_event)
                     continue
                 if not sr.is_ok:
+                    if (
+                        self.profile.model_key == "LS-5000"
+                        and lines_per_chunk > 1
+                        and y == 0
+                        and sr.sense_key == 0x05
+                        and sr.asc == 0x24
+                    ):
+                        fallback_reason = f"sense_{sr.sense_key:02X}_{sr.asc:02X}_{sr.ascq:02X}"
+                        lines_per_chunk = 1
+                        retry_with_smaller_chunk = True
+                        break
                     raise self.ScannerSenseError(sr, f"영상 라인 수신(y={y}/{lh}) 실패: {sr.summary_ko()}")
                 if len(raw) == 0:
                     raise TransportError(f"영상 라인 수신(y={y}/{lh}) 데이터 없음 (0B)")
+                n_reads += 1
+                if first_read_len is None:
+                    first_read_len = len(raw)
+                    first_xfer_in = xfer_in
+                    if padded_line_bytes > line_bytes and len(raw) >= padded_line_bytes:
+                        first_pad_hex = raw[line_bytes : min(padded_line_bytes, line_bytes + 16)].hex(" ")
                 break
 
-            valid_raw = raw[:want_bytes]
-            if len(valid_raw) < want_bytes:
-                valid_raw = valid_raw + bytes(want_bytes - len(valid_raw))
+            if retry_with_smaller_chunk:
+                continue
+
+            if len(raw) < xfer_in and n_lines > 1:
+                got_lines = len(raw) // padded_line_bytes
+                if got_lines >= 1:
+                    n_lines = got_lines
+                    xfer_in = n_lines * padded_line_bytes
+                    if got_lines < lines_per_chunk:
+                        fallback_reason = f"short_read_{len(raw)}B_clamped_to_{got_lines}L"
+                        lines_per_chunk = got_lines
+                elif self.profile.model_key == "LS-5000":
+                    fallback_reason = f"short_read_{len(raw)}B_lt_1line"
+                    lines_per_chunk = 1
+                    continue
+
+            raw_chunk = raw[:xfer_in]
+            if len(raw_chunk) < xfer_in:
+                raw_chunk = raw_chunk + bytes(xfer_in - len(raw_chunk))
+
+            if padded_line_bytes != line_bytes:
+                valid_u8 = np.ascontiguousarray(
+                    np.frombuffer(raw_chunk, dtype=np.uint8)
+                    .reshape(n_lines, padded_line_bytes)[:, :line_bytes]
+                )
+            else:
+                valid_u8 = np.frombuffer(raw_chunk, dtype=np.uint8)
 
             if bytes_per_pixel == 2:
-                if self.profile.model_key == "LS-50":
-                    # 채널별(R -> G -> B[, IR]) 1라인 블록을 (n_colors, n_lines, lw)로 분리 후 정렬
-                    block = (
-                        np.frombuffer(valid_raw, dtype=">u2")
-                        .reshape(n_colors, n_lines, lw)
-                        .astype(np.uint16)
-                    )
-                    if shift_bits:
-                        block = block << shift_bits
-                    rgb[y : y + n_lines, :, :] = block[:3, :, ::-1].transpose(1, 2, 0)
-                    if ir is not None:
-                        ir[y : y + n_lines, :] = block[3, :, ::-1]
-                else:
-                    block = (
-                        np.frombuffer(valid_raw, dtype=">u2")
-                        .reshape(n_lines, n_colors, lw)
-                        .astype(np.uint16)
-                    )
-                    if shift_bits:
-                        block = block << shift_bits
-                    rgb[y : y + n_lines, :, :] = block[:, :3, ::-1].transpose(0, 2, 1)
-                    if ir is not None:
-                        ir[y : y + n_lines, :] = block[:, 3, ::-1]
+                block = valid_u8.view(">u2").reshape(n_lines, n_colors, lw)
+                if shift_bits:
+                    block = block.astype(np.uint16) << shift_bits
+                rgb[y : y + n_lines, :, :] = block[:, :3, ::-1].transpose(0, 2, 1)
+                if ir is not None:
+                    ir[y : y + n_lines, :] = block[:, 3, ::-1]
             else:
-                if self.profile.model_key == "LS-50":
-                    block = np.frombuffer(valid_raw, dtype=np.uint8).reshape(n_colors, n_lines, lw)
-                    rgb[y : y + n_lines, :, :] = block[:3, :, ::-1].transpose(1, 2, 0)
-                    if ir is not None:
-                        ir[y : y + n_lines, :] = block[3, :, ::-1]
-                else:
-                    block = np.frombuffer(valid_raw, dtype=np.uint8).reshape(n_lines, n_colors, lw)
-                    rgb[y : y + n_lines, :, :] = block[:, :3, ::-1].transpose(0, 2, 1)
-                    if ir is not None:
-                        ir[y : y + n_lines, :] = block[:, 3, ::-1]
+                block = valid_u8.reshape(n_lines, n_colors, lw)
+                rgb[y : y + n_lines, :, :] = block[:, :3, ::-1].transpose(0, 2, 1)
+                if ir is not None:
+                    ir[y : y + n_lines, :] = block[:, 3, ::-1]
 
             y += n_lines
             if progress_cb:
-                progress_cb(y / lh, f"라인 수신 중 ({y}/{lh})")
+                now_t = time.perf_counter()
+                if y >= lh or (now_t - last_cb_t) >= 0.08:
+                    last_cb_t = now_t
+                    progress_cb(y / lh, f"라인 수신 중 ({y}/{lh})")
+
+        read_s = time.perf_counter() - t_read_start
+        self._log_debug("scan_single_tile_perf", {
+            "model": self.profile.model_key,
+            "dpi": real_dpi,
+            "gw1": gw1_info,
+            "lh": lh,
+            "lw": lw,
+            "channels": n_colors,
+            "line_bytes": line_bytes,
+            "padded_line_bytes": padded_line_bytes,
+            "lines_per_chunk": lines_per_chunk,
+            "n_reads": n_reads,
+            "busy_retries": n_busy_retries,
+            "first_read_len": first_read_len,
+            "first_xfer_in": first_xfer_in,
+            "first_pad_hex": first_pad_hex,
+            "fallback": fallback_reason,
+            "read_s": f"{read_s:.2f}",
+            "ms_per_line": f"{(read_s * 1000.0 / max(1, lh)):.2f}",
+        })
 
         return rgb, ir
 
@@ -1935,7 +2092,7 @@ class CoolscanScanner:
         cancel_event: Optional[threading.Event] = None,
     ) -> list[int]:
         """Configure SA-21 slot boundaries (0x88) and frame table (0x8F) for a given hardware Y window."""
-        if self.profile.model_key == "LS-50":
+        if self.profile.model_key in ("LS-50", "LS-5000"):
             custom_ranges: Optional[list[tuple[int, int]]] = self._build_ls50_frame_table(
                 hw_y_start_mud,
                 self.profile.max_slots,
@@ -2143,14 +2300,11 @@ class CoolscanScanner:
         # 1. 사용자 지정 좌표에 모델별 Y 보정 적용 (선단 보강 병합 시 lead_mm 차감 후 오프셋 반영)
         eff_offset_mm = float(y_offset_mm) if y_offset_mm is not None else self.get_y_offset_mm()
         lead_mm = 0.0 if y_offset_mm is not None else float(self._overview_lead_mm)
-        if self.profile.model_key == "LS-50":
-            calibrated_y_mm = max(0.0, (y_mm - lead_mm) * self.LS50_Y_SCALE + eff_offset_mm)
-        else:
-            calibrated_y_mm = max(0.0, (y_mm - lead_mm) + eff_offset_mm)
+        calibrated_y_mm = max(0.0, (y_mm - lead_mm) * self.y_scale() + eff_offset_mm)
         target_y_mud = int(round(calibrated_y_mm * mud / 25.4))
 
-        # 2. LS-50/LS-4000 모두 요청 길이를 유지하며 7 MUD 단위로 정렬해 0x8F 이송 원점 공식과 일치
-        if self.profile.model_key == "LS-50":
+        # 2. LS-50/LS-5000/LS-4000 모두 요청 길이를 유지하며 7 MUD 단위로 정렬해 0x8F 이송 원점 공식과 일치
+        if self.profile.model_key in ("LS-50", "LS-5000"):
             max_span_mud = self.profile.max_slots * self.profile.slot_pitch_mud + self.LS50_MAX_BASE_MUD
         else:
             max_span_mud = self.profile.max_slots * self.profile.slot_pitch_mud
@@ -2161,7 +2315,7 @@ class CoolscanScanner:
 
         hw_lh = max(2, hw_h_mud // pitch)
 
-        if self.profile.model_key == "LS-50":
+        if self.profile.model_key in ("LS-50", "LS-5000"):
             planned_ranges = self._build_ls50_frame_table(
                 hw_y_start_mud,
                 self.profile.max_slots,
@@ -2221,10 +2375,11 @@ class CoolscanScanner:
                 focus_pos = af_res.get("focus_pos")
 
             if skip_ae:
+                base_exp = self._strip_overview_exposures or self._cached_exposures
                 exposures = (
-                    dict(self._cached_exposures)
-                    if self._cached_exposures
-                    else {1: 120000, 2: 140000, 3: 85000}
+                    dict(base_exp)
+                    if base_exp
+                    else {1: 72851, 2: 112781, 3: 126529}
                 )
             else:
                 if progress_cb:
@@ -2319,6 +2474,42 @@ class CoolscanScanner:
 
             actual_w_mm = full_rgb.shape[1] * 25.4 / real_dpi
             actual_h_mm = full_rgb.shape[0] * 25.4 / real_dpi
+            hw_y_mm = hw_y_start_mud * 25.4 / mud
+            if (
+                self.profile.model_key == "LS-5000"
+                and self._last_overview_result is not None
+                and real_dpi <= 600
+            ):
+                try:
+                    ov = self._last_overview_result
+                    y_sc = self.y_scale()
+                    imp_off, diag_conf = estimate_y_offset_from_probe(
+                        overview_rgb=ov.rgb,
+                        overview_h_mm=float(ov.h_mm),
+                        probe_rgb=full_rgb,
+                        probe_h_mm=float(actual_h_mm),
+                        probe_hw_y_mm=float(hw_y_mm),
+                        probe_req_y_mm=float(y_mm),
+                        y_scale=y_sc,
+                        overview_lead_mm=float(self._overview_lead_mm),
+                    )
+                    if imp_off is not None:
+                        m_y_mm = (float(hw_y_mm) - float(imp_off)) / max(1e-6, y_sc)
+                        d_mm = m_y_mm - float(y_mm)
+                    else:
+                        m_y_mm = None
+                        d_mm = None
+                    self._log_debug("ls5000_frame_ov_diag", {
+                        "req_y_mm": f"{y_mm:.2f}",
+                        "hw_y_mm": f"{hw_y_mm:.2f}",
+                        "eff_offset_mm": f"{eff_offset_mm:+.2f}",
+                        "implied_offset_mm": f"{imp_off:+.2f}" if imp_off is not None else "None",
+                        "matched_y_mm": f"{m_y_mm:.2f}" if m_y_mm is not None else "None",
+                        "delta_mm": f"{d_mm:+.2f}" if d_mm is not None else "None",
+                        "conf": f"{diag_conf:.4f}",
+                    })
+                except Exception:
+                    pass
             effective_bpp = self.profile.max_bits if bit_depth > 8 else 8
             return ScanResult(
                 rgb=full_rgb,
@@ -2328,7 +2519,7 @@ class CoolscanScanner:
                 width_px=int(full_rgb.shape[1]),
                 height_px=int(full_rgb.shape[0]),
                 x_mm=x_off_mud * 25.4 / mud,
-                y_mm=hw_y_start_mud * 25.4 / mud,
+                y_mm=hw_y_mm,
                 w_mm=actual_w_mm,
                 h_mm=actual_h_mm,
                 elapsed_s=time.perf_counter() - t0,
@@ -2392,27 +2583,19 @@ class CoolscanScanner:
         eff_offset_mm = float(y_offset_mm) if y_offset_mm is not None else self.get_y_offset_mm()
         lead_mm = 0.0 if y_offset_mm is not None else float(self._overview_lead_mm)
         y_scale = self.y_scale()
-        if self.profile.model_key == "LS-50":
+        if self.profile.model_key in ("LS-50", "LS-5000"):
             max_span_mud = self.profile.max_slots * self.profile.slot_pitch_mud + self.LS50_MAX_BASE_MUD
         else:
             max_span_mud = self.profile.max_slots * self.profile.slot_pitch_mud
 
         hw_tiles: list[dict] = []
         for plan in tile_plans:
-            if self.profile.model_key == "LS-50":
-                cal_y_mm = max(0.0, (plan.req_y_mm - lead_mm) * y_scale + eff_offset_mm)
-                raw_y_mud = min(
-                    max(0, int(round(cal_y_mm * mud / 25.4))),
-                    max(0, max_span_mud - pitch * 2),
-                )
-                hw_y_mud = (raw_y_mud // 7) * 7
-            else:
-                cal_y_mm = max(0.0, (plan.req_y_mm - lead_mm) + eff_offset_mm)
-                raw_y_mud = min(
-                    max(0, int(round(cal_y_mm * mud / 25.4))),
-                    max(0, max_span_mud - pitch * 2),
-                )
-                hw_y_mud = (raw_y_mud // 7) * 7
+            cal_y_mm = max(0.0, (plan.req_y_mm - lead_mm) * y_scale + eff_offset_mm)
+            raw_y_mud = min(
+                max(0, int(round(cal_y_mm * mud / 25.4))),
+                max(0, max_span_mud - pitch * 2),
+            )
+            hw_y_mud = (raw_y_mud // 7) * 7
 
             req_tile_h_mud = max(pitch * 2, (int(round(plan.req_h_mm * mud / 25.4)) // pitch) * pitch)
             avail_h_mud = max(pitch * 2, ((max_span_mud - hw_y_mud) // pitch) * pitch)
@@ -2488,7 +2671,7 @@ class CoolscanScanner:
                 af_target_mud = min(pano_center_hw_mud, af_max_y_mud)
                 af_win_h = min(max_tile_h_mud, pitch * 200)
                 af_win_y = max(0, min(af_target_mud - af_win_h // 2, af_max_y_mud - af_win_h))
-                if self.profile.model_key == "LS-50":
+                if self.profile.model_key in ("LS-50", "LS-5000"):
                     af_win_y = (af_win_y // 7) * 7
                 self._apply_tile_transport_boundaries(af_win_y, af_win_h, cancel_event=cancel_event)
                 af_y_mm = af_target_mud * 25.4 / mud
@@ -2496,10 +2679,11 @@ class CoolscanScanner:
                 focus_pos = af_res.get("focus_pos")
 
             if skip_ae:
+                base_exp = self._strip_overview_exposures or self._cached_exposures
                 exposures = (
-                    dict(self._cached_exposures)
-                    if self._cached_exposures
-                    else {1: 120000, 2: 140000, 3: 85000}
+                    dict(base_exp)
+                    if base_exp
+                    else {1: 72851, 2: 112781, 3: 126529}
                 )
             else:
                 if progress_cb:
@@ -2509,7 +2693,7 @@ class CoolscanScanner:
                 ae_h_mud = min(max_tile_h_mud, max(2 * pitch, (int(round(total_pano_h_mud * 0.30)) // pitch) * pitch))
                 ae_x_off = x_off_mud + max(0, (lw * pitch - ae_w_mud) // 2)
                 ae_y_off = min(max(0, pano_center_hw_mud - ae_h_mud // 2), max(0, max_span_mud - ae_h_mud))
-                if self.profile.model_key == "LS-50":
+                if self.profile.model_key in ("LS-50", "LS-5000"):
                     ae_y_off = (ae_y_off // 7) * 7
                 self._apply_tile_transport_boundaries(ae_y_off, ae_h_mud, cancel_event=cancel_event)
                 exposures = self.measure_auto_exposure(
@@ -2727,11 +2911,24 @@ class CoolscanScanner:
         self._prepare_and_wait_ready(cancel_event=cancel_event)
 
         lead_mm = float(getattr(overview_result, "lead_prepended_mm", 0.0) or 0.0)
-        candidates: list[tuple[int, float, float]] = [(1, 8.0, 26.0)]
-        if float(overview_result.h_mm) - lead_mm >= 76.0:
-            candidates.append((2, 46.0, 26.0))
+        is_ls5000 = self.profile.model_key == "LS-5000"
+        if is_ls5000:
+            # LS-5000: keep bd_starts[0] well inside [0..856] and match F1-F6 h_mud=5950
+            if float(overview_result.h_mm) - lead_mm >= 76.0:
+                candidates: list[tuple[int, float, float]] = [
+                    (2, 38.0, self.max_single_pass_mm),
+                    (1, 2.0, 26.0),
+                ]
+            else:
+                candidates = [(1, 2.0, 26.0)]
+            probe_offset = 1.0
+        else:
+            candidates = [(1, 8.0, 26.0)]
+            if float(overview_result.h_mm) - lead_mm >= 76.0:
+                candidates.append((2, 46.0, 26.0))
+            probe_offset = 3.0 if self.profile.model_key == "LS-50" else self.default_y_offset_mm()
 
-        # Check F1 central 70% contrast in overview; try F2 first if F1 looks blank
+        # Check primary candidate central 70% contrast in overview; swap if primary looks blank
         ov_gray = _rgb_to_luma_01(overview_result.rgb)
         h_ov, w_ov = ov_gray.shape[:2]
         mm_per_px = float(overview_result.h_mm) / max(1, h_ov)
@@ -2743,12 +2940,12 @@ class CoolscanScanner:
                 r1 = max(r0 + 1, min(h_ov, int(round((y0_mm + h_mm) / mm_per_px))))
                 return float(np.std(ov_gray[r0:r1, x0:x1]))
 
-            std1 = _slice_std(8.0 + lead_mm, 26.0)
-            std2 = _slice_std(46.0 + lead_mm, 26.0)
+            std1 = _slice_std(candidates[0][1] + lead_mm, candidates[0][2])
+            std2 = _slice_std(candidates[1][1] + lead_mm, candidates[1][2])
             if std1 < 0.008 and std2 > std1:
                 candidates = [candidates[1], candidates[0]]
 
-        probe_offset = 3.0 if self.profile.model_key == "LS-50" else self.default_y_offset_mm()
+        probe_dpi = 400 if is_ls5000 else 200
         best_conf = 0.0
         last_frame_idx = candidates[0][0]
 
@@ -2771,7 +2968,7 @@ class CoolscanScanner:
                     y_mm=probe_y_req,
                     w_mm=self.max_x_mm,
                     h_mm=probe_h_mm,
-                    dpi=200,
+                    dpi=probe_dpi,
                     bit_depth=14,
                     include_ir=False,
                     autofocus_first=False,
@@ -2782,6 +2979,8 @@ class CoolscanScanner:
                     y_offset_mm=probe_offset,
                 )
             except self.ScannerSenseError:
+                if probe_dpi == 400:
+                    raise
                 probe_res = self.scan_window(
                     x_mm=0.0,
                     y_mm=probe_y_req,
@@ -2798,6 +2997,7 @@ class CoolscanScanner:
                     y_offset_mm=probe_offset,
                 )
 
+            y_sc = self.y_scale()
             measured, conf = estimate_y_offset_from_probe(
                 overview_rgb=overview_result.rgb,
                 overview_h_mm=float(overview_result.h_mm),
@@ -2805,8 +3005,13 @@ class CoolscanScanner:
                 probe_h_mm=float(probe_res.h_mm),
                 probe_hw_y_mm=float(probe_res.y_mm),
                 probe_req_y_mm=probe_y_req,
-                y_scale=self.y_scale(),
+                y_scale=y_sc,
                 overview_lead_mm=lead_mm,
+            )
+            matched_y_mm = (
+                (float(probe_res.y_mm) - float(measured)) / max(1e-6, y_sc)
+                if measured is not None
+                else None
             )
             best_conf = max(best_conf, conf)
             self._log_debug("calibrate_strip_y_offset", {
@@ -2814,6 +3019,10 @@ class CoolscanScanner:
                 "probe_dpi": probe_res.dpi,
                 "probe_hw_y_mm": f"{probe_res.y_mm:.2f}",
                 "probe_req_y_mm": f"{probe_y_req:.2f}",
+                "probe_h_mm": f"{probe_res.h_mm:.2f}",
+                "ov_h_mm": f"{float(overview_result.h_mm):.2f}",
+                "ov_h_px": int(overview_result.rgb.shape[0]),
+                "matched_y_mm": f"{matched_y_mm:.2f}" if matched_y_mm is not None else "None",
                 "measured_offset_mm": f"{measured:+.2f}" if measured is not None else "None",
                 "confidence": f"{conf:.4f}",
             })
@@ -2852,13 +3061,14 @@ class CoolscanScanner:
                 if progress_cb:
                     progress_cb(0.86 + 0.12 * frac, f"선단 누락 영역 스캔 중... ({msg})")
 
+            probe_dpi = 400 if self.profile.model_key == "LS-5000" else 200
             try:
                 probe_res = self.scan_window(
                     x_mm=0.0,
                     y_mm=0.0,
                     w_mm=self.max_x_mm,
                     h_mm=22.0,
-                    dpi=200,
+                    dpi=probe_dpi,
                     bit_depth=14,
                     include_ir=False,
                     autofocus_first=False,
@@ -2869,6 +3079,8 @@ class CoolscanScanner:
                     y_offset_mm=0.0,
                 )
             except self.ScannerSenseError:
+                if probe_dpi == 400:
+                    raise
                 probe_res = self.scan_window(
                     x_mm=0.0,
                     y_mm=0.0,
@@ -2956,12 +3168,13 @@ class CoolscanScanner:
                 pass
 
             exposures = self._cached_exposures or {1: 72851, 2: 112781, 3: 126529}
+            self._strip_overview_exposures = dict(exposures)
 
             # Try continuous 97-DPI strip scan (0xE0/0xB4 -> 0xC1 -> scan_kind=0x02)
             cont_done = False
             b4_active = False
             try:
-                is_ved = self.profile.model_key == "LS-50"
+                is_ved = self.profile.model_key in ("LS-50", "LS-5000")
                 cont_dpi = _VED_OVERVIEW_DPI
                 cont_pitch = max(1, self.profile.mud // cont_dpi)
                 if is_ved:
@@ -2970,7 +3183,11 @@ class CoolscanScanner:
                     cont_h_mud = _VED_OVERVIEW_LENGTH_MUD
                     cont_line_bytes = _VED_OVERVIEW_LINE_BYTES
                     chunk_bytes = 131072
-                    line_pitch_mud = self.LS50_OVERVIEW_LINE_PITCH_MUD
+                    line_pitch_mud = (
+                        self.LS5000_OVERVIEW_LINE_PITCH_MUD
+                        if self.profile.model_key == "LS-5000"
+                        else self.LS50_OVERVIEW_LINE_PITCH_MUD
+                    )
                 else:
                     cont_lw = max(2, (self.profile.max_x_mud // cont_pitch) & ~1)
                     cont_w_mud = self.profile.max_x_mud
@@ -3165,7 +3382,9 @@ class CoolscanScanner:
                         n_lines = len(buf) // _VED_OVERVIEW_LINE_BYTES
                         if n_lines >= 10:
                             full_rgb = _decode_ved_overview_data(
-                                bytes(buf[: n_lines * _VED_OVERVIEW_LINE_BYTES]), n_lines
+                                bytes(buf[: n_lines * _VED_OVERVIEW_LINE_BYTES]),
+                                n_lines,
+                                max_bits=self.profile.max_bits,
                             )
                     else:
                         n_lines = len(buf) // (cont_lw * 6)
@@ -3278,7 +3497,7 @@ class CoolscanScanner:
 
                 actual_w_mm = full_rgb.shape[1] * 25.4 / real_dpi
                 actual_h_mm = full_rgb.shape[0] * 25.4 / real_dpi
-                return ScanResult(
+                final_res = ScanResult(
                     rgb=full_rgb,
                     ir=None,
                     dpi=real_dpi,
@@ -3291,6 +3510,8 @@ class CoolscanScanner:
                     h_mm=actual_h_mm,
                     elapsed_s=time.perf_counter() - t0,
                 )
+                self._last_overview_result = final_res
+                return final_res
         except BaseException as exc:
             self._log_debug("scan_window_error", {"error": repr(exc)})
             needs_rec = isinstance(exc, TransportError) or isinstance(exc.__cause__, TransportError)
@@ -3315,6 +3536,7 @@ class CoolscanScanner:
             cont_result.elapsed_s = time.perf_counter() - t0
         if progress_cb:
             progress_cb(1.0, "통스트립 프리뷰 완료")
+        self._last_overview_result = cont_result
         return cont_result
 
 

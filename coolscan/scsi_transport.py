@@ -3,9 +3,14 @@
 from __future__ import annotations
 
 import ctypes
-from ctypes import wintypes
+import sys
 import threading
 from typing import Optional
+
+if sys.platform == "win32":
+    from ctypes import wintypes
+else:
+    wintypes = None  # type: ignore[assignment]
 
 from .sense_codes import SenseInfo, decode_sense
 from .transport import DeviceSummary, ScannerTransport, TransportError
@@ -43,34 +48,34 @@ _DISCONNECT_WIN_ERRORS = {
 }
 
 
-class _OVERLAPPED(ctypes.Structure):
-    _fields_ = [
-        ("Internal", ctypes.c_size_t),
-        ("InternalHigh", ctypes.c_size_t),
-        ("Offset", wintypes.DWORD),
-        ("OffsetHigh", wintypes.DWORD),
-        ("hEvent", wintypes.HANDLE),
-    ]
-
 SUPPORTED_SCSI_MODELS = (
     ("LS-4000", "LS-4000", "Coolscan 4000 ED (LS-4000)"),
 )
 
+if sys.platform == "win32":
+    class _OVERLAPPED(ctypes.Structure):
+        _fields_ = [
+            ("Internal", ctypes.c_size_t),
+            ("InternalHigh", ctypes.c_size_t),
+            ("Offset", wintypes.DWORD),
+            ("OffsetHigh", wintypes.DWORD),
+            ("hEvent", wintypes.HANDLE),
+        ]
 
-class _SCSISCAN_CMD(ctypes.Structure):
-    _fields_ = [
-        ("Reserved1", wintypes.ULONG),
-        ("Size", wintypes.ULONG),
-        ("SrbFlags", wintypes.ULONG),
-        ("CdbLength", ctypes.c_ubyte),
-        ("SenseLength", ctypes.c_ubyte),
-        ("Reserved2", ctypes.c_ubyte),
-        ("Reserved3", ctypes.c_ubyte),
-        ("TransferLength", wintypes.ULONG),
-        ("Cdb", ctypes.c_ubyte * 16),
-        ("pSrbStatus", ctypes.POINTER(ctypes.c_ubyte)),
-        ("pSenseBuffer", ctypes.POINTER(ctypes.c_ubyte)),
-    ]
+    class _SCSISCAN_CMD(ctypes.Structure):
+        _fields_ = [
+            ("Reserved1", wintypes.ULONG),
+            ("Size", wintypes.ULONG),
+            ("SrbFlags", wintypes.ULONG),
+            ("CdbLength", ctypes.c_ubyte),
+            ("SenseLength", ctypes.c_ubyte),
+            ("Reserved2", ctypes.c_ubyte),
+            ("Reserved3", ctypes.c_ubyte),
+            ("TransferLength", wintypes.ULONG),
+            ("Cdb", ctypes.c_ubyte * 16),
+            ("pSrbStatus", ctypes.POINTER(ctypes.c_ubyte)),
+            ("pSenseBuffer", ctypes.POINTER(ctypes.c_ubyte)),
+        ]
 
 
 class ScsiTransportError(TransportError):
@@ -214,6 +219,8 @@ class ScsiScanTransport(ScannerTransport):
 
     def __init__(self, device_path: Optional[str] = None, read_timeout_s: int = 30, write_timeout_s: int = 15):
         super().__init__()
+        if sys.platform != "win32":
+            raise ScsiTransportError("ScsiScanTransport(scsiscan.sys FireWire)는 Windows 전용입니다.")
         self._k32 = ctypes.WinDLL("kernel32", use_last_error=True)
         self._k32.CreateFileW.restype = wintypes.HANDLE
         self._k32.CreateEventW.restype = wintypes.HANDLE
@@ -234,6 +241,8 @@ class ScsiScanTransport(ScannerTransport):
 
     @classmethod
     def discover(cls) -> list[DeviceSummary]:
+        if sys.platform != "win32":
+            return []
         k32 = ctypes.WinDLL("kernel32", use_last_error=True)
         k32.CreateFileW.restype = wintypes.HANDLE
         invalid = wintypes.HANDLE(-1).value
