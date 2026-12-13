@@ -52,15 +52,19 @@ Without requiring legacy Nikon Scan drivers, it sends standard SCSI CDB and vend
 
 ---
 
-## Downloads (No Python Installation Required on Windows)
+## Downloads (No Python Installation Required)
 
 - **Download:** [GitHub Releases (Latest)](https://github.com/presstheshutter/scan-studio-for-coolscan/releases/latest)
-  - **Portable ZIP (Recommended):** `ScanStudioForCoolscan_v1.1.1_win64_portable.zip` (extract and run — faster startup, fewer antivirus false positives, includes `USER_MANUAL.html`)
-  - **Single Executable:** `ScanStudioForCoolscan_v1.1.1.exe` (standalone `--onefile`)
+  - **Windows Portable ZIP (Recommended):** `ScanStudioForCoolscan_v1.1.1_win64_portable.zip` (extract and run — faster startup, fewer antivirus false positives, includes `USER_MANUAL.html`)
+  - **Windows Single Executable:** `ScanStudioForCoolscan_v1.1.1.exe` (standalone `--onefile`)
+  - **macOS Apple Silicon (M1–M4):** `ScanStudioForCoolscan_v1.1.1_macos_arm64.zip` (extract and run `ScanStudioForCoolscan.app`, bundles `libusb-1.0.dylib`; Intel Macs should run from source via `./run_scan_studio_macos.sh`)
 - **Integrity Check:** Verify hashes with the accompanying `.sha256` files.
-- **SmartScreen & Antivirus Notes:**
-  - Unsigned open-source binaries may trigger Windows SmartScreen (**More info → Run anyway**) or false positives in some antivirus tools (e.g., AhnLab V3, Windows Defender).
-  - If blocked, use the **Portable ZIP (`_win64_portable.zip`)**, add the extracted folder to your antivirus exclusion list, and check **Unblock** in file Properties if present.
+- **Windows SmartScreen / Antivirus & macOS Gatekeeper Notes:**
+  - **Windows:** Unsigned open-source binaries may trigger Windows SmartScreen (**More info → Run anyway**) or false positives in some antivirus tools (e.g., AhnLab V3, Windows Defender). If blocked, use the **Portable ZIP (`_win64_portable.zip`)**, add the extracted folder to your antivirus exclusion list, and check **Unblock** in file Properties if present.
+  - **macOS:** Because the `.app` is not Apple-notarized, Gatekeeper may warn on first launch. Move it to `/Applications` and run:
+    ```bash
+    xattr -cr /Applications/ScanStudioForCoolscan.app
+    ```
 - **Startup Diagnostics:** If the app fails to start, check `logs/startup_diag.log` next to the executable (or `%TEMP%\ScanStudioForCoolscan_logs\startup_diag.log`).
 
 ---

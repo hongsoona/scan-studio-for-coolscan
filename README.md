@@ -55,18 +55,22 @@
 
 ---
 
-## Windows 실행 파일 다운로드 (Python 설치 불필요)
+## 실행 파일 다운로드 (Windows / macOS · Python 설치 불필요)
 
-Python이나 개발 환경을 설치하지 않은 경우에도 **GitHub Releases**에서 단일 실행 파일(`.exe`)을 받아 바로 실행할 수 있습니다.
+Python이나 개발 환경을 설치하지 않은 경우에도 **GitHub Releases**에서 실행 패키지를 받아 바로 실행할 수 있습니다.
 
 - **다운로드:** [GitHub Releases 최신 버전](https://github.com/presstheshutter/scan-studio-for-coolscan/releases/latest)
-  - **포터블 ZIP (권장):** `ScanStudioForCoolscan_v1.1.1_win64_portable.zip` (압축 해제 후 실행 — 빠른 기동 및 백신 오탐 최소화, `USER_MANUAL.html` 포함)
-  - **단일 실행 파일:** `ScanStudioForCoolscan_v1.1.1.exe` (파일 1개 실행용)
-- **파일 버전 확인:** 실행 파일 우클릭 → **속성 → 자세히** 탭에서 제품 버전(`1.1.1.0`) 및 저작권 정보를 확인할 수 있습니다.
+  - **Windows 포터블 ZIP (권장):** `ScanStudioForCoolscan_v1.1.1_win64_portable.zip` (압축 해제 후 실행 — 빠른 기동 및 백신 오탐 최소화, `USER_MANUAL.html` 포함)
+  - **Windows 단일 실행 파일:** `ScanStudioForCoolscan_v1.1.1.exe` (파일 1개 실행용)
+  - **macOS Apple Silicon (M1~M4):** `ScanStudioForCoolscan_v1.1.1_macos_arm64.zip` (압축 해제 후 `ScanStudioForCoolscan.app` 실행 · `libusb-1.0.dylib` 번들 포함, Intel Mac은 소스 실행 권장)
+- **파일 버전 확인 (Windows):** 실행 파일 우클릭 → **속성 → 자세히** 탭에서 제품 버전(`1.1.1.0`) 및 저작권 정보를 확인할 수 있습니다.
 - **무결성 검증:** 함께 제공되는 `.sha256` 파일로 파일 해시를 대조할 수 있습니다.
-- **SmartScreen · 백신(AhnLab V3 등) 차단 안내:**
-  - 코드 서명 없는 오픈소스 배포본은 Windows SmartScreen 경고(**추가 정보 → 실행**)가 뜨거나, 일부 백신(**AhnLab V3**, Windows Defender 등)에서 오탐으로 실행을 차단할 수 있습니다.
-  - 실행이 무응답으로 막히는 경우 **포터블 ZIP(`_win64_portable.zip`)**을 사용하거나, 백신 설정에서 실행 파일/폴더를 **검사 예외(허용)**에 등록하고 파일 속성 하단의 **차단 해제**를 체크해 주세요.
+- **SmartScreen · 백신(AhnLab V3 등) · macOS Gatekeeper 차단 안내:**
+  - **Windows:** 코드 서명 없는 오픈소스 배포본은 Windows SmartScreen 경고(**추가 정보 → 실행**)가 뜨거나, 일부 백신(**AhnLab V3**, Windows Defender 등)에서 오탐으로 실행을 차단할 수 있습니다. 실행이 막히는 경우 **포터블 ZIP(`_win64_portable.zip`)**을 사용하거나 백신 **검사 예외(허용)**에 등록하고 파일 속성 하단의 **차단 해제**를 체크해 주세요.
+  - **macOS:** Apple 공증 전 오픈소스 앱이므로 처음 열 때 경고가 표시될 수 있습니다. 앱을 응용 프로그램(`/Applications`) 폴더로 옮긴 뒤 터미널에서 아래 명령으로 격리 속성을 해제하고 실행해 주세요.
+    ```bash
+    xattr -cr /Applications/ScanStudioForCoolscan.app
+    ```
 - **시작 오류 진단 로그:** 실행에 문제가 있을 경우 실행 파일과 같은 폴더의 `logs\startup_diag.log`(또는 `%TEMP%\ScanStudioForCoolscan_logs\startup_diag.log`)가 자동 생성됩니다.
 
 ---
@@ -108,7 +112,7 @@ scan-studio-for-coolscan/
 │   ├── FUNDING.yml              # GitHub Sponsor (Ko-fi) 링크 설정
 │   ├── ISSUE_TEMPLATE/          # 스캐너 모델·OS·로그 포함 버그 제보 양식
 │   └── workflows/
-│       └── release.yml          # 태그(v*) 푸시 시 Windows EXE 자동 빌드·릴리즈 워크플로우
+│       └── release.yml          # 태그(v*) 푸시 시 Windows / macOS 자동 빌드·릴리즈 워크플로우
 ├── main.py                      # 애플리케이션 진입점 (PyQt5)
 ├── README.md                    # 한국어 프로젝트 안내 문서
 ├── README_EN.md                 # 영문 프로젝트 안내 문서 (English README)
