@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Main PyQt5 Studio window for Scan Studio for coolscan (V ED / 4000 ED / SA-21)."""
+"""Main PyQt5 Studio window for Scan Studio for coolscan (V ED / 5000 ED / 4000 ED / SA-21)."""
 from __future__ import annotations
 
 from collections import OrderedDict
@@ -14,7 +14,7 @@ from typing import Any, Optional
 
 import cv2
 import numpy as np
-from PyQt5.QtCore import QSettings, Qt, QThread, QTimer, QUrl, pyqtSignal
+from PyQt5.QtCore import QSettings, QSignalBlocker, Qt, QThread, QTimer, QUrl, pyqtSignal
 from PyQt5.QtGui import QDesktopServices, QFont, QImage, QPixmap
 from PyQt5.QtWidgets import (
     QApplication,
@@ -25,6 +25,7 @@ from PyQt5.QtWidgets import (
     QFileDialog,
     QFormLayout,
     QFrame,
+    QGridLayout,
     QGroupBox,
     QHBoxLayout,
     QLabel,
@@ -56,6 +57,7 @@ from ..processing import (
     compute_raw_ir_stats,
     develop_film_frame,
     develop_film_frame_pair,
+    extract_strip_calibration,
     prepare_ir_analysis,
     remove_dust_ir,
     remove_dust_ir_density,
@@ -70,13 +72,25 @@ from .histogram_widget import HistogramWidget
 from .strip_canvas import FrameBox, StripCanvasWidget
 
 
-DARK_STYLESHEET = """
+_UI_FONT = "Apple SD Gothic Neo" if sys.platform == "darwin" else "Malgun Gothic"
+_MONO_FONT = "Menlo" if sys.platform == "darwin" else "Consolas"
+_CSS_UI_FONT = (
+    '"Apple SD Gothic Neo"'
+    if sys.platform == "darwin"
+    else '"Malgun Gothic", "Segoe UI", sans-serif'
+)
+
+DARK_STYLESHEET = (
+    """
 QMainWindow, QWidget {
     background-color: #161920;
     color: #e6ebf2;
-    font-family: "Malgun Gothic", "Segoe UI", sans-serif;
+    font-family: """
+    + _CSS_UI_FONT
+    + """;
     font-size: 12px;
-}
+}"""
+    + """
 QGroupBox {
     border: 1px solid #2b3240;
     border-radius: 6px;
@@ -182,6 +196,7 @@ QSlider::handle:horizontal {
     border-radius: 7px;
 }
 """
+)
 
 
 def _np_to_pixmap(rgb_u8: np.ndarray) -> QPixmap:
@@ -417,6 +432,7 @@ class ScanWorker(QThread):
 
             elif self.action == "preview_frame":
                 box = self.frames[0]
+                lock_exposure = bool(self.scan_cfg.get("lock_exposure", False))
                 res = self.scanner.scan_window(
                     x_mm=box.x_mm,
                     y_mm=box.y_mm,
@@ -429,7 +445,7 @@ class ScanWorker(QThread):
                     multisampling=1,
                     cancel_event=self.cancel_event,
                     progress_cb=self._emit_prog,
-                    skip_ae=True,
+                    skip_ae=lock_exposure,
                 )
                 self.framePreviewed.emit(box.index, res, float(box.length_mm))
                 self._emit_prog(1.0, "빠른 프리뷰 완료")
@@ -447,6 +463,7 @@ class ScanWorker(QThread):
                 include_ir = bool(self.scan_cfg.get("include_ir", True))
                 af = bool(self.scan_cfg.get("autofocus", False))
                 multisampling = int(self.scan_cfg.get("multisampling", 1))
+                lock_exposure = bool(self.scan_cfg.get("lock_exposure", False))
 
                 for i, box in enumerate(self.frames):
                     if self.cancel_event.is_set():
@@ -466,6 +483,7 @@ class ScanWorker(QThread):
                         include_ir=include_ir,
                         autofocus_first=af,
                         multisampling=multisampling,
+                        skip_ae=lock_exposure,
                         cancel_event=self.cancel_event,
                         progress_cb=sub_cb,
                     )
@@ -930,7 +948,7 @@ class CoolscanMainWindow(QMainWindow):
         parent: Optional[QWidget] = None,
     ):
         super().__init__(parent)
-        self.setWindowTitle(f"Scan Studio for coolscan v{__version__} (V ED · 4000 ED · SA-21)")
+        self.setWindowTitle(f"Scan Studio for coolscan v{__version__} (V ED · 5000 ED · 4000 ED · SA-21)")
         self.resize(1340, 840)
         self.setStyleSheet(DARK_STYLESHEET)
 
@@ -964,6 +982,13 @@ class CoolscanMainWindow(QMainWindow):
         self._frame_start_nums: dict[int, int] = {}
 
         self._raw_strip_result: Optional[ScanResult] = None
+        self._strip_landscape_raw: Optional[np.ndarray] = None
+        self._strip_base_disp_u8: Optional[np.ndarray] = None
+        self._strip_overlays_active: bool = False
+        self._strip_locked_cal: Optional[dict[str, Any]] = None
+        self._strip_cut_raw_cache: dict[int, tuple[int, int, int, np.ndarray]] = {}
+        self._frame_scanned_geom: dict[int, tuple[float, float, float, float]] = {}
+        self._pending_scan_geom: dict[int, tuple[float, float, float, float]] = {}
         self._strip_show_positive = True
         self._strip_len_mm = 232.0
         self._strip_height_mm = 25.06
@@ -987,11 +1012,18 @@ class CoolscanMainWindow(QMainWindow):
         self._last_film_type = self._default_params.film_type
         self._last_dev_pixmap: Optional[QPixmap] = None
         self._updating_controls = False
+        self._cmy_c: int = 0
+        self._cmy_m: int = 0
+        self._cmy_y: int = 0
+        self._cmy_d: int = 0
         self._saved_multisampling: int = 1
         self._is_busy: bool = False
 
         if getattr(sys, "frozen", False):
-            default_out = str(Path(sys.executable).resolve().parent / "scans")
+            if sys.platform == "darwin":
+                default_out = str(Path.home() / "Pictures" / "ScanStudioForCoolscan")
+            else:
+                default_out = str(Path(sys.executable).resolve().parent / "scans")
         else:
             default_out = str(Path.cwd() / "scans")
         self._output_dir = default_out
@@ -1039,7 +1071,7 @@ class CoolscanMainWindow(QMainWindow):
         tb_lay.setSpacing(4)
 
         title_lbl = QLabel("Scan Studio for coolscan")
-        title_lbl.setFont(QFont("Malgun Gothic", 11, QFont.Bold))
+        title_lbl.setFont(QFont(_UI_FONT, 11, QFont.Bold))
         title_lbl.setStyleSheet("color: #f8fafc; border: none;")
         tb_lay.addWidget(title_lbl)
 
@@ -1054,7 +1086,7 @@ class CoolscanMainWindow(QMainWindow):
         self._combo_scanner = QComboBox()
         self._combo_scanner.setMinimumWidth(140)
         self._combo_scanner.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
-        self._combo_scanner.setToolTip("연결된 Coolscan 스캐너(USB V ED / FireWire 4000 ED)를 선택합니다.")
+        self._combo_scanner.setToolTip("연결된 Coolscan 스캐너(USB V ED · 5000 ED / FireWire 4000 ED)를 선택합니다.")
         self._combo_scanner.currentIndexChanged.connect(self._on_scanner_selected)
         tb_lay.addWidget(self._combo_scanner, stretch=1)
 
@@ -1128,10 +1160,10 @@ class CoolscanMainWindow(QMainWindow):
         row1a.addWidget(self._btn_auto_align)
 
         self._chk_auto_y_cal = QCheckBox("프리뷰 시 자동 Y보정")
-        self._chk_auto_y_cal.setChecked(False)
+        self._chk_auto_y_cal.setChecked(True)
         self._chk_auto_y_cal.setToolTip(
-            "해제 시 현재와 동일하게 통스트립 프리뷰만 실행합니다. "
-            "선택 시 프리뷰 직후 저해상도 1패스 프로브로 현재 스트립의 실제 Y 오프셋(mm)을 자동 측정·적용합니다."
+            "선택 시(기본값) 통스트립 프리뷰 직후 저해상도 1패스 프로브로 현재 스트립의 실제 Y 오프셋(mm)을 자동 측정·적용합니다. "
+            "해제 시 수동 Y 보정값만 사용하며 통스트립 프리뷰만 실행합니다."
         )
         row1a.addWidget(self._chk_auto_y_cal)
 
@@ -1142,6 +1174,17 @@ class CoolscanMainWindow(QMainWindow):
             "누락된 앞쪽 영역(약 1.3~3 mm)을 프리뷰 왼쪽에 자동 병합합니다. (약 15~18초 추가 소요)"
         )
         row1a.addWidget(self._chk_prepend_lead)
+
+        self._chk_lock_strip_color = QCheckBox("스트립 컬러,노출 잠금")
+        self._chk_lock_strip_color.setChecked(False)
+        self._chk_lock_strip_color.setToolTip(
+            "선택 시 통스트립 전체 기준으로 필름 베이스·농도·화이트밸런스와 스캐너 노출(AE)을 "
+            "개별 컷 프리뷰·스캔·보정·저장 전체에 동일하게 고정합니다. "
+            "해제 시 각 컷마다 자동 노출 및 개별 색보정을 적용합니다. "
+            "(개별 컷 CMY·D 및 슬라이더 보정은 항상 추가 적용됩니다.)"
+        )
+        self._chk_lock_strip_color.toggled.connect(self._on_lock_strip_color_toggled)
+        row1a.addWidget(self._chk_lock_strip_color)
 
         row1a.addStretch(1)
         for z_txt, z_tip, z_w, z_arg in [
@@ -1275,6 +1318,7 @@ class CoolscanMainWindow(QMainWindow):
         # Strip Canvas inside horizontal scroll area
         self._strip_canvas = StripCanvasWidget()
         self._strip_canvas.frameSelected.connect(self._on_canvas_frame_selected)
+        self._strip_canvas.frameDoubleClicked.connect(self._on_canvas_frame_double_clicked)
         self._strip_canvas.framesChanged.connect(self._refresh_frame_list)
         self._strip_canvas.deleteRequested.connect(self._on_del_frame_clicked)
         self._strip_canvas.zoomChanged.connect(self._on_strip_zoom_changed)
@@ -1288,12 +1332,17 @@ class CoolscanMainWindow(QMainWindow):
         self._strip_scroll.setWidget(self._strip_canvas)
         lay.addWidget(self._strip_scroll, stretch=3)
 
+        # Compact per-frame Noritsu CMY·D & Rotation bar for selected strip cut
+        self._strip_grade_bar = self._build_strip_grade_bar()
+        lay.addWidget(self._strip_grade_bar)
+
         # Bottom Guide + Frame Checklist
-        bottom_box = QGroupBox("프레임 목록 (클릭하여 선택 · 우클릭 또는 체크박스로 스캔 포함/제외)")
+        bottom_box = QGroupBox("프레임 목록 (클릭 선택 · 더블클릭 보정 탭 이동 · 우클릭/체크박스 스캔 포함/제외)")
         b_lay = QVBoxLayout(bottom_box)
         self._frame_list = QListWidget()
         self._frame_list.setMaximumHeight(160)
         self._frame_list.itemClicked.connect(self._on_list_item_clicked)
+        self._frame_list.itemDoubleClicked.connect(self._on_list_item_double_clicked)
         self._frame_list.currentRowChanged.connect(self._on_list_row_changed)
         self._frame_list.itemChanged.connect(self._on_list_item_changed)
         b_lay.addWidget(self._frame_list)
@@ -1341,16 +1390,25 @@ class CoolscanMainWindow(QMainWindow):
         self._lbl_dev_cursor.setMinimumWidth(105)
         self._lbl_dev_cursor.setAlignment(Qt.AlignCenter)
         self._lbl_dev_cursor.setStyleSheet(
-            "color: #38bdf8; font-family: Consolas, monospace; padding: 2px 8px; "
+            f"color: #38bdf8; font-family: '{_MONO_FONT}'; padding: 2px 8px; "
             "background-color: #101318; border: 1px solid #2b3240; border-radius: 4px;"
         )
         top_bar.addWidget(self._lbl_dev_cursor)
         left_col.addLayout(top_bar)
 
+        meta_bar = QHBoxLayout()
+        meta_bar.setSpacing(8)
+        self._chk_lock_strip_color_dev = QCheckBox("스트립 컬러,노출 잠금")
+        self._chk_lock_strip_color_dev.setChecked(self._chk_lock_strip_color.isChecked())
+        self._chk_lock_strip_color_dev.setToolTip(self._chk_lock_strip_color.toolTip())
+        self._chk_lock_strip_color_dev.toggled.connect(self._on_lock_strip_color_toggled)
+        meta_bar.addWidget(self._chk_lock_strip_color_dev)
+
         self._lbl_dev_meta = QLabel("스캔된 프레임이 없습니다.")
         self._lbl_dev_meta.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
         self._lbl_dev_meta.setStyleSheet("color: #94a3b8; padding: 1px 4px;")
-        left_col.addWidget(self._lbl_dev_meta)
+        meta_bar.addWidget(self._lbl_dev_meta, stretch=1)
+        left_col.addLayout(meta_bar)
 
         self._preview_scroll = QScrollArea()
         self._preview_scroll.setWidgetResizable(True)
@@ -1367,7 +1425,7 @@ class CoolscanMainWindow(QMainWindow):
 
         # Right side: Develop Sliders (scrollable so Histogram stays unclipped)
         dev_box = QGroupBox("필름 현상 && IR 먼지 보정")
-        dev_box.setFixedWidth(275)
+        dev_box.setFixedWidth(286)
         box_lay = QVBoxLayout(dev_box)
         box_lay.setContentsMargins(4, 6, 4, 6)
 
@@ -1418,6 +1476,7 @@ class CoolscanMainWindow(QMainWindow):
         fl.addRow(self._chk_flip)
 
         form.addLayout(fl)
+        form.addWidget(self._build_noritsu_keypad_box())
 
         btn_apply_all = QPushButton("이 보정값을 모든 프레임에 적용")
         btn_apply_all.clicked.connect(self._on_apply_params_all)
@@ -1475,6 +1534,64 @@ class CoolscanMainWindow(QMainWindow):
         form.addRow(title, row)
         return sld, lbl
 
+    def _build_noritsu_keypad_box(self) -> QGroupBox:
+        box = QGroupBox("노리츠 컬러 키패드 (CMY · D)")
+        v = QVBoxLayout(box)
+        v.setContentsMargins(6, 6, 6, 6)
+        v.setSpacing(6)
+
+        readout_row = QHBoxLayout()
+        readout_row.setSpacing(4)
+        self._noritsu_readouts: dict[str, QLabel] = {}
+        for key, title in (("c", "C 0"), ("m", "M 0"), ("y", "Y 0"), ("d", "D 0")):
+            lbl = QLabel(title)
+            lbl.setAlignment(Qt.AlignCenter)
+            lbl.setFont(QFont(_MONO_FONT, 10, QFont.Bold))
+            lbl.setMinimumHeight(24)
+            readout_row.addWidget(lbl, stretch=1)
+            self._noritsu_readouts[key] = lbl
+        v.addLayout(readout_row)
+
+        grid = QGridLayout()
+        grid.setSpacing(4)
+        keys = [
+            # (row, col, text, bg, hover, fg, axis, delta, tooltip)
+            (0, 0, "-C\n7", "#dc2626", "#ef4444", "#ffffff", "c", -1, "Cyan 감소 / Red 증가 (-C · 키 7)"),
+            (0, 1, "-M\n8", "#16a34a", "#22c55e", "#ffffff", "m", -1, "Magenta 감소 / Green 증가 (-M · 키 8)"),
+            (0, 2, "-Y\n9", "#2563eb", "#3b82f6", "#ffffff", "y", -1, "Yellow 감소 / Blue 증가 (-Y · 키 9)"),
+            (1, 0, "+C\n4", "#0891b2", "#06b6d4", "#ffffff", "c", 1, "Cyan 증가 (+C · 키 4)"),
+            (1, 1, "+M\n5", "#db2777", "#ec4899", "#ffffff", "m", 1, "Magenta 증가 (+M · 키 5)"),
+            (1, 2, "+Y\n6", "#eab308", "#facc15", "#111827", "y", 1, "Yellow 증가 (+Y · 키 6)"),
+            (2, 0, "-D\n1", "#475569", "#64748b", "#f8fafc", "d", -1, "농도 감소 / 밝게 (-D · 키 1)"),
+            (2, 1, "N\n2", "#262d3b", "#384254", "#e2e8f0", "n", 0, "노리츠 CMY · D 초기화 (N · 키 2)"),
+            (2, 2, "+D\n3", "#1e293b", "#334155", "#cbd5e1", "d", 1, "농도 증가 / 어둡게 (+D · 키 3)"),
+        ]
+        for r, c, label, bg, hover, fg, axis, delta, tip in keys:
+            btn = QPushButton(label)
+            btn.setFixedHeight(40)
+            btn.setToolTip(tip)
+            btn.setStyleSheet(
+                f"QPushButton {{ background-color: {bg}; color: {fg}; "
+                f"border: 1px solid rgba(255,255,255,0.18); border-radius: 5px; "
+                f"font-weight: bold; font-size: 11px; padding: 2px; }}"
+                f"QPushButton:hover {{ background-color: {hover}; }}"
+                f"QPushButton:pressed {{ border: 2px solid #f8fafc; }}"
+            )
+            if axis == "n":
+                btn.clicked.connect(self._reset_noritsu)
+            else:
+                btn.clicked.connect(lambda _=False, ax=axis, dl=delta: self._on_noritsu_button_clicked(ax, dl))
+            grid.addWidget(btn, r, c)
+        v.addLayout(grid)
+
+        hint = QLabel("숫자키 1~9 보정 · Shift+클릭/키: 5스텝")
+        hint.setAlignment(Qt.AlignCenter)
+        hint.setStyleSheet("color: #94a3b8; font-size: 10px;")
+        v.addWidget(hint)
+
+        self._refresh_noritsu_readout()
+        return box
+
     def _build_right_panel(self) -> QWidget:
         panel = QWidget()
         panel.setMinimumWidth(268)
@@ -1504,7 +1621,7 @@ class CoolscanMainWindow(QMainWindow):
         f_scan.addRow("해상도:", self._combo_dpi)
 
         self._combo_depth = QComboBox()
-        self._combo_depth.addItem("14-bit (16-bit 출력 권장)", 14)
+        self._combo_depth.addItem("고비트 (14/16-bit · 16-bit 출력 권장)", 14)
         self._combo_depth.addItem("8-bit (빠른 저장)", 8)
         f_scan.addRow("색 깊이:", self._combo_depth)
 
@@ -1541,7 +1658,9 @@ class CoolscanMainWindow(QMainWindow):
         btn_browse.clicked.connect(self._on_browse_dir)
         dir_row.addWidget(btn_browse)
         btn_open_dir = QPushButton("열기")
-        btn_open_dir.setToolTip("저장 폴더를 Windows 탐색기로 엽니다.")
+        btn_open_dir.setToolTip(
+            "저장 폴더를 Finder에서 엽니다." if sys.platform == "darwin" else "저장 폴더를 Windows 탐색기로 엽니다."
+        )
         btn_open_dir.clicked.connect(self._on_open_output_dir)
         dir_row.addWidget(btn_open_dir)
         v_out.addLayout(dir_row)
@@ -1642,7 +1761,7 @@ class CoolscanMainWindow(QMainWindow):
         self._log_box = QPlainTextEdit()
         self._log_box.setReadOnly(True)
         self._log_box.setMinimumHeight(90)
-        self._log_box.setFont(QFont("Consolas", 9))
+        self._log_box.setFont(QFont(_MONO_FONT, 9))
         v_log.addWidget(self._log_box)
         lay.addWidget(g_log, stretch=1)
 
@@ -1676,6 +1795,8 @@ class CoolscanMainWindow(QMainWindow):
             self._btn_auto_align,
             self._chk_auto_y_cal,
             self._chk_prepend_lead,
+            self._chk_lock_strip_color,
+            self._chk_lock_strip_color_dev,
             self._spin_offset,
             self._spin_pitch,
             self._spin_flen,
@@ -1694,6 +1815,7 @@ class CoolscanMainWindow(QMainWindow):
             self._chk_panorama_mode,
             self._btn_preset_xpan,
             self._strip_canvas,
+            self._strip_grade_bar,
             self._frame_list,
             *self._preset_btns,
         ):
@@ -1720,7 +1842,7 @@ class CoolscanMainWindow(QMainWindow):
                 self._combo_multisampling.setCurrentIndex(idx if idx >= 0 else 0)
                 self._combo_multisampling.setEnabled(not self._is_busy)
                 self._combo_multisampling.setToolTip(
-                    "동일 영역을 여러 번 스캔해 평균화하여 암부 노이즈를 줄입니다 (LS-4000 ED 전용 · 프리뷰는 1x 유지)."
+                    "동일 영역을 여러 번 스캔해 평균화하여 암부 노이즈를 줄입니다 (LS-5000 ED / LS-4000 ED 지원 · 프리뷰는 1x 유지)."
                 )
             else:
                 idx_1x = self._combo_multisampling.findData(1)
@@ -1728,7 +1850,7 @@ class CoolscanMainWindow(QMainWindow):
                     self._combo_multisampling.setCurrentIndex(idx_1x)
                 self._combo_multisampling.setEnabled(False)
                 self._combo_multisampling.setToolTip(
-                    "LS-4000 ED 전용 기능입니다. 현재 장치에서는 1x로 고정됩니다."
+                    "LS-5000 ED / LS-4000 ED 지원 기능입니다. 현재 장치에서는 1x로 고정됩니다."
                 )
         finally:
             self._combo_multisampling.blockSignals(False)
@@ -1793,6 +1915,12 @@ class CoolscanMainWindow(QMainWindow):
             self._batch_scanned_indices = []
         if frames is not None:
             frames = [replace(f) for f in frames]
+            self._pending_scan_geom = {
+                f.index: (float(f.x_mm), float(f.y_mm), float(f.height_mm), float(f.length_mm))
+                for f in frames
+            }
+        else:
+            self._pending_scan_geom.clear()
         self._task_start_t = time.monotonic()
         self._set_busy(True)
         self._progress.setValue(0)
@@ -1938,6 +2066,13 @@ class CoolscanMainWindow(QMainWindow):
 
     def _clear_film_session_state(self) -> None:
         self._raw_strip_result = None
+        self._strip_landscape_raw = None
+        self._strip_base_disp_u8 = None
+        self._strip_overlays_active = False
+        self._strip_locked_cal = None
+        self._strip_cut_raw_cache.clear()
+        self._frame_scanned_geom.clear()
+        self._pending_scan_geom.clear()
         self._strip_len_mm = 232.0
         self._strip_height_mm = round(float(getattr(self._active_scanner(), "max_x_mm", 25.06)), 2)
         self._strip_canvas.set_strip_image(
@@ -1945,6 +2080,7 @@ class CoolscanMainWindow(QMainWindow):
             length_mm=self._strip_len_mm,
             height_mm=self._strip_height_mm,
         )
+        self._strip_canvas.set_frame_annotations({})
         self._scanned_frames.clear()
         self._preview_only_frames.clear()
         self._frame_scan_gen.clear()
@@ -2054,6 +2190,35 @@ class CoolscanMainWindow(QMainWindow):
 
     # --- Strip Framing Controls ---
 
+    def _detect_strip_film_end_mm(self) -> float:
+        """통스트립 프리뷰에서 실제 필름이 끝나는 위치(mm)를 추정합니다(오른쪽 빈 여백 제외)."""
+        strip_len = float(self._strip_len_mm)
+        if self._raw_strip_result is None or strip_len <= 20.0:
+            return strip_len
+        landscape_rgb, _ = _orient_scan_landscape(self._raw_strip_result)
+        arr = (
+            (landscape_rgb >> 8).astype(np.float32)
+            if landscape_rgb.dtype == np.uint16
+            else landscape_rgb.astype(np.float32)
+        )
+        gray = (0.299 * arr[..., 0] + 0.587 * arr[..., 1] + 0.114 * arr[..., 2]) / 255.0
+        h, w = gray.shape
+        if w < 10 or h < 4:
+            return strip_len
+        y0, y1 = int(h * 0.15), max(int(h * 0.15) + 1, int(h * 0.85))
+        band = gray[y0:y1, :]
+        col_mean = band.mean(axis=0)
+        col_std = band.std(axis=0)
+        empty_col = ((col_mean < 0.03) | (col_mean > 0.97)) & (col_std < 0.02)
+        px_per_mm = w / max(1.0, strip_len)
+        last_film_px = w - 1
+        while last_film_px > 0 and empty_col[last_film_px]:
+            last_film_px -= 1
+        trailing_empty_mm = (w - 1 - last_film_px) / max(1e-6, px_per_mm)
+        if trailing_empty_mm < 5.0 or last_film_px < int(round(20.0 * px_per_mm)):
+            return strip_len
+        return round(min(strip_len, (last_film_px + 1) / px_per_mm + 1.0), 2)
+
     def _apply_preset(self, count: int, reset_offset: bool = False) -> None:
         if hasattr(self, "_chk_panorama_mode") and self._chk_panorama_mode.isChecked():
             self._chk_panorama_mode.blockSignals(True)
@@ -2061,18 +2226,23 @@ class CoolscanMainWindow(QMainWindow):
             self._chk_panorama_mode.blockSignals(False)
         self._sync_panorama_limits()
 
-        if reset_offset:
-            start = 2.5 if count <= 6 else 2.0
-            self._spin_offset.setValue(start)
-        else:
-            start = self._spin_offset.value()
-
         if count == 6:
             pitch, flen = 38.0, 37.84
         elif count == 4:
             pitch, flen = 38.0, 37.84
         else:
             pitch, flen = 19.0, 17.5
+
+        default_start = 2.5 if count <= 6 else 2.0
+        film_end_mm = self._detect_strip_film_end_mm()
+        total_span = (count - 1) * pitch + flen
+        max_fit_start = max(0.0, round(film_end_mm - total_span, 2))
+        cur_start = float(self._spin_offset.value())
+        if reset_offset or cur_start > max_fit_start + 2.0 or cur_start > 15.0:
+            start = round(min(default_start, max_fit_start), 2)
+            self._spin_offset.setValue(start)
+        else:
+            start = cur_start
 
         self._spin_pitch.setValue(pitch)
         self._spin_flen.setValue(flen)
@@ -2127,12 +2297,20 @@ class CoolscanMainWindow(QMainWindow):
             self._chk_panorama_mode.blockSignals(False)
         self._sync_panorama_limits()
 
-        start = min(self._spin_offset.value(), max(0.0, self._strip_len_mm - 65.0))
-        if abs(start - self._spin_offset.value()) > 1e-3:
+        pitch, flen = 66.5, 65.0
+        default_start = 2.5
+        film_end_mm = self._detect_strip_film_end_mm()
+        total_span = 2 * pitch + flen
+        max_fit_start = max(0.0, round(film_end_mm - total_span, 2))
+        cur_start = float(self._spin_offset.value())
+        if cur_start > max_fit_start + 2.0 or cur_start > 15.0:
+            start = round(min(default_start, max_fit_start), 2)
+        else:
+            start = min(cur_start, max(0.0, self._strip_len_mm - flen))
+        if abs(start - cur_start) > 1e-3:
             self._spin_offset.blockSignals(True)
             self._spin_offset.setValue(round(start, 2))
             self._spin_offset.blockSignals(False)
-        pitch, flen = 68.0, 65.0
         self._spin_pitch.blockSignals(True)
         self._spin_pitch.setValue(pitch)
         self._spin_pitch.blockSignals(False)
@@ -2255,6 +2433,14 @@ class CoolscanMainWindow(QMainWindow):
             nk: v for k, v in self._preview_proxies.items()
             if (nk := _remap_key(k)) is not None
         }
+        self._strip_cut_raw_cache = {
+            nk: v for k, v in self._strip_cut_raw_cache.items()
+            if (nk := _remap_key(k)) is not None
+        }
+        self._frame_scanned_geom = {
+            nk: v for k, v in self._frame_scanned_geom.items()
+            if (nk := _remap_key(k)) is not None
+        }
         new_ir_proxy: OrderedDict = OrderedDict()
         for (k_idx, s_gen, ft, sens), val in self._ir_proxy_cache.items():
             nk = _remap_key(k_idx)
@@ -2306,48 +2492,121 @@ class CoolscanMainWindow(QMainWindow):
             QMessageBox.information(self, "프리뷰 필요", "먼저 '통스트립 프리뷰 스캔'을 실행해 주세요.")
             return
         landscape_rgb, _ = _orient_scan_landscape(self._raw_strip_result)
-        arr = (landscape_rgb >> 8).astype(np.float32) if landscape_rgb.dtype == np.uint16 else landscape_rgb.astype(np.float32)
-        gray = (0.299 * arr[..., 0] + 0.587 * arr[..., 1] + 0.114 * arr[..., 2]) / 255.0
+        raw_arr = (
+            (landscape_rgb >> 8).astype(np.float32)
+            if landscape_rgb.dtype == np.uint16
+            else landscape_rgb.astype(np.float32)
+        )
+        raw_gray = (0.299 * raw_arr[..., 0] + 0.587 * raw_arr[..., 1] + 0.114 * raw_arr[..., 2]) / 255.0
         film_type = str(self._combo_film_type.currentData())
-        signal = gray if film_type == "slide_positive" else (1.0 - gray)
-        h, w = signal.shape
-        y0, y1 = int(h * 0.15), max(int(h * 0.15) + 1, int(h * 0.85))
-        prof = signal[y0:y1, :].mean(axis=0)
+
+        # 포지티브 현상 영상 기준으로 컷 간 검은 프레임 경계(어둡고 균일한 세로 띠) 검출
+        if self._strip_show_positive and self._strip_base_disp_u8 is not None:
+            pos_u8 = self._strip_base_disp_u8
+        else:
+            base_params = RenderParams(
+                film_type=film_type,
+                ir_dust_removal=False,
+                locked_calibration=self._strip_locked_cal,
+            )
+            pos_u8 = develop_film_frame(landscape_rgb, base_params, output_16bit=False)
+        pos_f = pos_u8.astype(np.float32) / 255.0
+        pos_gray = 0.299 * pos_f[..., 0] + 0.587 * pos_f[..., 1] + 0.114 * pos_f[..., 2]
+
+        h, w = pos_gray.shape
+        y0, y1 = int(h * 0.12), max(int(h * 0.12) + 1, int(h * 0.88))
+        band_raw = raw_gray[y0:y1, :]
+        raw_mean = band_raw.mean(axis=0)
+        raw_std = band_raw.std(axis=0)
         px_per_mm = w / max(1.0, float(self._strip_len_mm))
+        film_end_mm = self._detect_strip_film_end_mm()
+        film_end_px = max(0, min(w, int(round(film_end_mm * px_per_mm))))
+        if _is_positive_film(film_type):
+            # 슬라이드(포지티브) 필름의 컷 간 경계는 raw에서도 Dmax(완전 흑색)이므로
+            # 필름 내부의 어두운 띠는 빈 여백으로 제외하지 않고,
+            # 광원 직투과(백색) 또는 film_end_mm 이후의 후단 여백만 빈 영역으로 취급한다.
+            empty_col = (raw_mean > 0.97) & (raw_std < 0.02)
+            if film_end_px < w:
+                trailing_dark = (raw_mean < 0.03) & (raw_std < 0.02)
+                empty_col[film_end_px:] |= trailing_dark[film_end_px:]
+        else:
+            empty_col = ((raw_mean < 0.03) | (raw_mean > 0.97)) & (raw_std < 0.02)
+
+        band_pos = pos_gray[y0:y1, :]
+        pos_mean = band_pos.mean(axis=0)
+        pos_p85 = np.percentile(band_pos, 85, axis=0).astype(np.float32)
+        # 위아래 전체가 어두운 컷 간 검은 경계선일수록 gap_score가 1에 가까움
+        darkness = 1.0 - np.clip(0.5 * pos_mean + 0.5 * pos_p85, 0.0, 1.0)
+        gap_score = np.where(empty_col, 0.0, darkness * darkness).astype(np.float32)
 
         count = max(1, len(self._strip_canvas.frames))
         flen = float(self._spin_flen.value())
         base_pitch = float(self._spin_pitch.value())
         max_pitch_lim = float(self._spin_pitch.maximum())
-        pitch_candidates = [round(base_pitch + dp, 2) for dp in np.arange(-1.0, 1.01, 0.25) if 15.0 <= base_pitch + dp <= max_pitch_lim]
+        pitch_span = 2.5 if base_pitch >= 50.0 else 1.5
+        pitch_candidates = [
+            round(base_pitch + dp, 2)
+            for dp in np.arange(-pitch_span, pitch_span + 0.01, 0.1)
+            if 15.0 <= base_pitch + dp <= max_pitch_lim
+        ]
         if not pitch_candidates:
             pitch_candidates = [base_pitch]
 
         best_score = -1e9
         best_start = float(self._spin_offset.value())
         best_pitch = base_pitch
-        max_start_search = min(max(12.0, base_pitch), max(0.0, self._strip_len_mm - flen))
+        gap_half_mm = 0.85 if base_pitch >= 28.0 else 0.5
+        margin_mm = 2.5 if base_pitch >= 28.0 else 1.5
+        min_span = (count - 1) * min(pitch_candidates) + min(flen, min(pitch_candidates))
+        max_start_search = min(
+            min(15.0, base_pitch * 0.5),
+            max(4.0, film_end_mm - min_span + 4.0),
+            max(0.0, film_end_mm - min(flen, base_pitch)),
+        )
 
         for pitch in pitch_candidates:
-            for start in np.arange(0.0, max_start_search + 0.01, 0.25):
-                in_vals: list[float] = []
-                gap_vals: list[float] = []
+            for start in np.arange(0.0, max_start_search + 0.01, 0.2):
+                boundary_vals: list[float] = []
+                interior_vals: list[float] = []
+                empty_penalty = 0.0
+                valid_frames = 0
+
                 for i in range(count):
                     fy0 = start + i * pitch
-                    fy1 = fy0 + flen
-                    if fy1 > self._strip_len_mm:
+                    fy1 = fy0 + pitch
+                    if fy0 >= film_end_mm - 5.0:
+                        empty_penalty += 1.0
                         break
-                    p0 = max(0, min(w - 1, int(round((fy0 + 1.0) * px_per_mm))))
-                    p1 = max(p0 + 1, min(w, int(round((fy1 - 1.0) * px_per_mm))))
-                    in_vals.append(float(prof[p0:p1].mean()))
-                    next_start = fy0 + pitch
-                    if next_start > fy1 + 0.4 and next_start <= self._strip_len_mm:
-                        g0 = max(0, min(w - 1, int(round(fy1 * px_per_mm))))
-                        g1 = max(g0 + 1, min(w, int(round(next_start * px_per_mm))))
-                        gap_vals.append(float(prof[g0:g1].mean()))
-                if len(in_vals) < max(1, min(count, 2)) or not gap_vals:
+                    valid_frames += 1
+                    # 프레임 내부(경계 제외) 콘텐츠 점수 및 빈 여백 페널티
+                    i0 = max(0, min(w - 1, int(round((fy0 + margin_mm) * px_per_mm))))
+                    i1 = max(i0 + 1, min(w, int(round((min(fy1, film_end_mm) - margin_mm) * px_per_mm))))
+                    if i1 > i0:
+                        empty_frac = float(empty_col[i0:i1].mean())
+                        if empty_frac > 0.15:
+                            empty_penalty += empty_frac * 2.0
+                        interior_vals.append(float(1.0 - gap_score[i0:i1].mean()))
+                    if fy1 > film_end_mm + 2.5:
+                        empty_penalty += 0.35 * ((fy1 - film_end_mm) / max(1.0, pitch))
+
+                    # 컷 간 검은 경계선(start + (i+1)*pitch 중심 ±gap_half_mm)
+                    if i < count - 1 or fy1 <= film_end_mm + 1.5:
+                        b_mm = fy1
+                        g0 = max(0, min(w - 1, int(round((b_mm - gap_half_mm) * px_per_mm))))
+                        g1 = max(g0 + 1, min(w, int(round((b_mm + gap_half_mm) * px_per_mm))))
+                        if g1 > g0:
+                            boundary_vals.append(float(gap_score[g0:g1].mean()))
+
+                # 선두 왼쪽 검은 경계(start >= 0.4mm일 때 소폭 가산)
+                if start >= 0.4:
+                    g0 = max(0, min(w - 1, int(round((start - gap_half_mm) * px_per_mm))))
+                    g1 = max(g0 + 1, min(w, int(round((start + gap_half_mm) * px_per_mm))))
+                    if g1 > g0:
+                        boundary_vals.append(float(gap_score[g0:g1].mean()) * 0.8)
+
+                if valid_frames < max(1, min(count, 2)) or not boundary_vals or not interior_vals:
                     continue
-                score = float(np.mean(in_vals)) - float(np.mean(gap_vals))
+                score = 1.6 * float(np.mean(boundary_vals)) + 0.6 * float(np.mean(interior_vals)) - empty_penalty
                 if score > best_score:
                     best_score = score
                     best_start = float(start)
@@ -2357,22 +2616,343 @@ class CoolscanMainWindow(QMainWindow):
             self._log("[자동 위치 맞춤] 유효한 프레임 경계를 찾지 못했습니다. 피치/길이를 확인해 주세요.")
             return
 
-        self._spin_offset.setValue(round(best_start, 2))
+        eff_flen = float(self._spin_flen.value())
+        if eff_flen > best_pitch - 0.15:
+            eff_flen = round(max(14.0, best_pitch - 0.2), 2)
+            self._spin_flen.blockSignals(True)
+            self._spin_flen.setValue(eff_flen)
+            self._spin_flen.blockSignals(False)
+        # 검출된 best_start는 컷 간 경계선 중심이므로, 프레임 길이(eff_flen)를 피치 구간 중앙에 대칭 배치
+        box_start = best_start + max(0.0, 0.5 * (best_pitch - eff_flen))
+        box_start = min(box_start, max(0.0, float(self._strip_len_mm) - eff_flen))
+        self._spin_offset.setValue(round(box_start, 2))
         self._spin_pitch.setValue(round(best_pitch, 2))
         self._on_relayout_clicked()
-        self._log(f"[자동 위치 맞춤] 시작 오프셋 {best_start:.2f} mm · 간격 피치 {best_pitch:.2f} mm 적용")
+        self._log(
+            f"[자동 위치 맞춤] 컷 간 경계 검출 완료 — 시작 {box_start:.2f} mm · 피치 {best_pitch:.2f} mm · 길이 {self._spin_flen.value():.2f} mm"
+        )
+
+    def _build_strip_grade_bar(self) -> QFrame:
+        bar = QFrame()
+        bar.setStyleSheet(
+            "QFrame { background-color: #1c2029; border: 1px solid #2b3240; border-radius: 6px; }"
+        )
+        lay = QHBoxLayout(bar)
+        lay.setContentsMargins(6, 4, 6, 4)
+        lay.setSpacing(4)
+
+        self._lbl_strip_sel_frame = QLabel("F1")
+        self._lbl_strip_sel_frame.setMinimumWidth(34)
+        self._lbl_strip_sel_frame.setAlignment(Qt.AlignCenter)
+        self._lbl_strip_sel_frame.setFont(QFont(_MONO_FONT, 10, QFont.Bold))
+        self._lbl_strip_sel_frame.setStyleSheet(
+            "background-color: #ffb703; color: #0b0f14; border: none; "
+            "border-radius: 4px; padding: 2px 6px; font-weight: bold;"
+        )
+        lay.addWidget(self._lbl_strip_sel_frame)
+
+        self._strip_cmy_readouts: dict[str, QLabel] = {}
+        for key, title in (("c", "C 0"), ("m", "M 0"), ("y", "Y 0"), ("d", "D 0")):
+            lbl = QLabel(title)
+            lbl.setAlignment(Qt.AlignCenter)
+            lbl.setMinimumWidth(38)
+            lbl.setFont(QFont(_MONO_FONT, 9, QFont.Bold))
+            lay.addWidget(lbl)
+            self._strip_cmy_readouts[key] = lbl
+
+        lay.addSpacing(2)
+        btn_specs = [
+            ("-C", "#dc2626", "#ef4444", "#ffffff", "c", -1, "Cyan 감소 / Red 증가 (-C · 키 7 · Shift: 5스텝)"),
+            ("+C", "#0891b2", "#06b6d4", "#ffffff", "c", 1, "Cyan 증가 (+C · 키 4 · Shift: 5스텝)"),
+            ("-M", "#16a34a", "#22c55e", "#ffffff", "m", -1, "Magenta 감소 / Green 증가 (-M · 키 8 · Shift: 5스텝)"),
+            ("+M", "#db2777", "#ec4899", "#ffffff", "m", 1, "Magenta 증가 (+M · 키 5 · Shift: 5스텝)"),
+            ("-Y", "#2563eb", "#3b82f6", "#ffffff", "y", -1, "Yellow 감소 / Blue 증가 (-Y · 키 9 · Shift: 5스텝)"),
+            ("+Y", "#eab308", "#facc15", "#111827", "y", 1, "Yellow 증가 (+Y · 키 6 · Shift: 5스텝)"),
+            ("-D", "#475569", "#64748b", "#f8fafc", "d", -1, "농도 감소 / 밝게 (-D · 키 1 · Shift: 5스텝)"),
+            ("+D", "#1e293b", "#334155", "#cbd5e1", "d", 1, "농도 증가 / 어둡게 (+D · 키 3 · Shift: 5스텝)"),
+            ("N", "#262d3b", "#384254", "#e2e8f0", "n", 0, "선택 컷 CMY·D 초기화 (N · 키 2)"),
+        ]
+        for txt, bg, hover, fg, axis, delta, tip in btn_specs:
+            btn = QPushButton(txt)
+            btn.setToolTip(tip)
+            btn.setStyleSheet(
+                f"QPushButton {{ background-color: {bg}; color: {fg}; "
+                f"border: 1px solid rgba(255,255,255,0.16); border-radius: 4px; "
+                f"font-weight: bold; font-size: 11px; padding: 3px 6px; min-width: 22px; }}"
+                f"QPushButton:hover {{ background-color: {hover}; }}"
+                f"QPushButton:pressed {{ border: 1px solid #f8fafc; }}"
+            )
+            if axis == "n":
+                btn.clicked.connect(self._reset_strip_frame_cmyd)
+            else:
+                btn.clicked.connect(lambda _=False, ax=axis, dl=delta: self._on_strip_cmyd_btn_clicked(ax, dl))
+            lay.addWidget(btn)
+
+        lay.addSpacing(4)
+        for r_txt, r_deg, r_tip in (
+            ("⟲ CCW", -90, "선택 컷 반시계 방향 90° 회전 (-90°)"),
+            ("⟳ CW", 90, "선택 컷 시계 방향 90° 회전 (+90°)"),
+            ("180°", 180, "선택 컷 180° 회전"),
+        ):
+            rbtn = QPushButton(r_txt)
+            rbtn.setToolTip(r_tip)
+            rbtn.setStyleSheet("padding: 3px 6px; font-size: 11px; font-weight: bold;")
+            rbtn.clicked.connect(lambda _=False, dg=r_deg: self._rotate_strip_frame(dg))
+            lay.addWidget(rbtn)
+
+        self._lbl_strip_rot = QLabel("0°")
+        self._lbl_strip_rot.setAlignment(Qt.AlignCenter)
+        self._lbl_strip_rot.setMinimumWidth(42)
+        self._lbl_strip_rot.setFont(QFont(_MONO_FONT, 9, QFont.Bold))
+        lay.addWidget(self._lbl_strip_rot)
+
+        self._lbl_strip_slider_badge = QLabel("SLD")
+        self._lbl_strip_slider_badge.setAlignment(Qt.AlignCenter)
+        self._lbl_strip_slider_badge.setMinimumWidth(36)
+        self._lbl_strip_slider_badge.setFont(QFont(_MONO_FONT, 9, QFont.Bold))
+        self._lbl_strip_slider_badge.setToolTip("Tab 2 슬라이더 보정 여부")
+        lay.addWidget(self._lbl_strip_slider_badge)
+
+        lay.addStretch(1)
+        return bar
+
+    @staticmethod
+    def _format_cmyd_compact(p: RenderParams, include_zeros: bool = True) -> str:
+        parts: list[str] = []
+        for label, val in (("C", int(p.cmy_c)), ("M", int(p.cmy_m)), ("Y", int(p.cmy_y)), ("D", int(p.cmy_d))):
+            if val != 0:
+                parts.append(f"{label}{val:+d}")
+            elif include_zeros:
+                parts.append(f"{label}0")
+        return " ".join(parts)
+
+    @staticmethod
+    def _has_slider_adjustments(p: RenderParams) -> bool:
+        base = RenderParams(film_type=p.film_type)
+        return (
+            abs(float(p.exposure_ev) - base.exposure_ev) > 1e-3
+            or abs(float(p.contrast) - base.contrast) > 1e-3
+            or abs(float(p.temperature) - base.temperature) > 1e-2
+            or abs(float(p.tint) - base.tint) > 1e-2
+            or abs(float(p.black_clip_pct) - base.black_clip_pct) > 1e-2
+            or abs(float(p.white_clip_pct) - base.white_clip_pct) > 1e-2
+            or abs(float(p.saturation) - base.saturation) > 1e-3
+            or abs(float(p.sharpness) - base.sharpness) > 1e-3
+            or bool(p.flip_horizontal)
+        )
+
+    @staticmethod
+    def _slider_summary_tooltip(p: RenderParams) -> str:
+        base = RenderParams(film_type=p.film_type)
+        items: list[str] = []
+        if abs(p.exposure_ev - base.exposure_ev) > 1e-3:
+            items.append(f"노출 {p.exposure_ev:+.2f} EV")
+        if abs(p.contrast - base.contrast) > 1e-3:
+            items.append(f"대비 {p.contrast:.2f}")
+        if abs(p.temperature - base.temperature) > 1e-2:
+            items.append(f"색온도 {p.temperature:+.1f}")
+        if abs(p.tint - base.tint) > 1e-2:
+            items.append(f"틴트 {p.tint:+.1f}")
+        if abs(p.black_clip_pct - base.black_clip_pct) > 1e-2:
+            items.append(f"암부 {p.black_clip_pct:.1f}%")
+        if abs(p.white_clip_pct - base.white_clip_pct) > 1e-2:
+            items.append(f"명부 {p.white_clip_pct:.1f}%")
+        if abs(p.saturation - base.saturation) > 1e-3:
+            items.append(f"채도 {p.saturation:.2f}")
+        if abs(p.sharpness - base.sharpness) > 1e-3:
+            items.append(f"선명도 {p.sharpness:.2f}")
+        if p.flip_horizontal:
+            items.append("좌우반전")
+        if not items:
+            return "슬라이더 보정 없음 (기본값)"
+        return "슬라이더 보정 적용됨: " + " · ".join(items)
+
+    def _selected_strip_frame(self) -> Optional[FrameBox]:
+        idx = self._strip_canvas.selected_idx
+        if 0 <= idx < len(self._strip_canvas.frames):
+            return self._strip_canvas.frames[idx]
+        return None
+
+    def _ensure_strip_frame_params(self, fidx: int) -> RenderParams:
+        if fidx not in self._frame_params:
+            self._frame_params[fidx] = replace(self._default_params)
+        return self._frame_params[fidx]
+
+    def _sync_strip_annotations(self) -> None:
+        ann: dict[int, tuple[int, str, bool]] = {}
+        for box in self._strip_canvas.frames:
+            p = self._frame_params.get(box.index, self._default_params)
+            ann[box.index] = (
+                int(p.rotation_deg) % 360,
+                self._format_cmyd_compact(p, include_zeros=False),
+                self._has_slider_adjustments(p),
+            )
+        self._strip_canvas.set_frame_annotations(ann)
+
+    def _refresh_strip_grade_bar(self) -> None:
+        if not hasattr(self, "_strip_cmy_readouts"):
+            return
+        box = self._selected_strip_frame()
+        if box is None:
+            self._lbl_strip_sel_frame.setText("미선택")
+            self._lbl_strip_sel_frame.setStyleSheet(
+                "background-color: #334155; color: #94a3b8; border: none; "
+                "border-radius: 4px; padding: 2px 6px; font-weight: bold;"
+            )
+            for key, lbl in self._strip_cmy_readouts.items():
+                lbl.setText(f"{key.upper()} 0")
+                lbl.setStyleSheet(
+                    "background-color: #111419; border: 1px solid #2e3645; color: #64748b; "
+                    "border-radius: 4px; padding: 2px 3px; font-weight: bold;"
+                )
+            self._lbl_strip_rot.setText("0°")
+            self._lbl_strip_rot.setStyleSheet(
+                "background-color: #111419; border: 1px solid #2e3645; color: #64748b; "
+                "border-radius: 4px; padding: 2px 4px; font-weight: bold;"
+            )
+            self._lbl_strip_slider_badge.setText("SLD")
+            self._lbl_strip_slider_badge.setToolTip("슬라이더 보정 없음")
+            self._lbl_strip_slider_badge.setStyleSheet(
+                "background-color: #111419; border: 1px solid #2e3645; color: #475569; "
+                "border-radius: 4px; padding: 2px 4px; font-weight: bold;"
+            )
+            return
+
+        self._lbl_strip_sel_frame.setText(box.label())
+        self._lbl_strip_sel_frame.setStyleSheet(
+            "background-color: #ffb703; color: #0b0f14; border: none; "
+            "border-radius: 4px; padding: 2px 6px; font-weight: bold;"
+        )
+        p = self._frame_params.get(box.index, self._default_params)
+        styles = {
+            "c": (int(p.cmy_c), ("#083344", "#06b6d4", "#67e8f9"), ("#450a0a", "#ef4444", "#fca5a5")),
+            "m": (int(p.cmy_m), ("#500724", "#ec4899", "#f9a8d4"), ("#052e16", "#22c55e", "#86efac")),
+            "y": (int(p.cmy_y), ("#422006", "#eab308", "#fde047"), ("#172554", "#3b82f6", "#93c5fd")),
+            "d": (int(p.cmy_d), ("#090b10", "#64748b", "#cbd5e1"), ("#334155", "#cbd5e1", "#f8fafc")),
+        }
+        for axis, (val, pos_pal, neg_pal) in styles.items():
+            lbl = self._strip_cmy_readouts[axis]
+            prefix = axis.upper()
+            lbl.setText(f"{prefix} {val:+d}" if val != 0 else f"{prefix} 0")
+            if val > 0:
+                bg, bd, fg = pos_pal
+            elif val < 0:
+                bg, bd, fg = neg_pal
+            else:
+                bg, bd, fg = "#111419", "#2e3645", "#94a3b8"
+            lbl.setStyleSheet(
+                f"background-color: {bg}; border: 1px solid {bd}; color: {fg}; "
+                f"border-radius: 4px; padding: 2px 3px; font-weight: bold;"
+            )
+        rot = int(p.rotation_deg) % 360
+        self._lbl_strip_rot.setText(f"{rot}°")
+        if rot != 0:
+            self._lbl_strip_rot.setStyleSheet(
+                "background-color: #0c4a6e; border: 1px solid #38bdf8; color: #e0f2fe; "
+                "border-radius: 4px; padding: 2px 4px; font-weight: bold;"
+            )
+        else:
+            self._lbl_strip_rot.setStyleSheet(
+                "background-color: #111419; border: 1px solid #2e3645; color: #94a3b8; "
+                "border-radius: 4px; padding: 2px 4px; font-weight: bold;"
+            )
+        has_sld = self._has_slider_adjustments(p)
+        self._lbl_strip_slider_badge.setText("SLD●" if has_sld else "SLD")
+        self._lbl_strip_slider_badge.setToolTip(self._slider_summary_tooltip(p))
+        if has_sld:
+            self._lbl_strip_slider_badge.setStyleSheet(
+                "background-color: #0284c7; border: 1px solid #38bdf8; color: #f0f9ff; "
+                "border-radius: 4px; padding: 2px 5px; font-weight: bold;"
+            )
+        else:
+            self._lbl_strip_slider_badge.setStyleSheet(
+                "background-color: #111419; border: 1px solid #2e3645; color: #475569; "
+                "border-radius: 4px; padding: 2px 5px; font-weight: bold;"
+            )
+
+    def _on_strip_cmyd_btn_clicked(self, axis: str, delta: int) -> None:
+        step = 5 if (QApplication.keyboardModifiers() & Qt.ShiftModifier) else 1
+        self._adjust_strip_frame_cmyd(axis, delta * step)
+
+    def _adjust_strip_frame_cmyd(self, axis: str, delta: int) -> None:
+        box = self._selected_strip_frame()
+        if box is None:
+            return
+        p = self._ensure_strip_frame_params(box.index)
+        field = f"cmy_{axis}"
+        cur = int(getattr(p, field, 0))
+        nxt = max(-50, min(50, cur + int(delta)))
+        if nxt == cur:
+            return
+        updated = replace(p, **{field: nxt})
+        self._frame_params[box.index] = updated
+        if self._combo_dev_frame.currentData() == box.index:
+            self._sync_dev_controls_from_params(updated)
+            self._preview_debounce_timer.start()
+        self._refresh_frame_list(update_overlays=True)
+
+    def _reset_strip_frame_cmyd(self) -> None:
+        box = self._selected_strip_frame()
+        if box is None:
+            return
+        p = self._ensure_strip_frame_params(box.index)
+        if p.cmy_c == 0 and p.cmy_m == 0 and p.cmy_y == 0 and p.cmy_d == 0:
+            return
+        updated = replace(p, cmy_c=0, cmy_m=0, cmy_y=0, cmy_d=0)
+        self._frame_params[box.index] = updated
+        if self._combo_dev_frame.currentData() == box.index:
+            self._sync_dev_controls_from_params(updated)
+            self._update_develop_preview()
+        self._refresh_frame_list(update_overlays=True)
+
+    def _rotate_strip_frame(self, delta_deg: int) -> None:
+        box = self._selected_strip_frame()
+        if box is None:
+            return
+        p = self._ensure_strip_frame_params(box.index)
+        new_rot = (int(p.rotation_deg) + int(delta_deg)) % 360
+        updated = replace(p, rotation_deg=new_rot)
+        self._frame_params[box.index] = updated
+        if self._combo_dev_frame.currentData() == box.index:
+            self._sync_dev_controls_from_params(updated)
+            self._update_develop_preview()
+        self._refresh_frame_list(update_overlays=False)
+
+    def _open_frame_in_develop_tab(self, idx: int) -> None:
+        if not (0 <= idx < len(self._strip_canvas.frames)):
+            return
+        fidx = self._strip_canvas.frames[idx].index
+        if fidx not in self._scanned_frames:
+            return
+        pos = self._combo_dev_frame.findData(fidx)
+        if pos < 0:
+            self._refresh_dev_frame_combo(select_frame_index=fidx)
+        elif self._combo_dev_frame.currentIndex() != pos:
+            self._combo_dev_frame.setCurrentIndex(pos)
+        else:
+            self._on_dev_frame_changed()
+        self._tabs.setCurrentIndex(1)
 
     def _on_canvas_frame_selected(self, idx: int) -> None:
         if 0 <= idx < self._frame_list.count():
             self._frame_list.setCurrentRow(idx)
+        self._refresh_strip_grade_bar()
+
+    def _on_canvas_frame_double_clicked(self, idx: int) -> None:
+        self._open_frame_in_develop_tab(idx)
 
     def _on_list_item_clicked(self, item: QListWidgetItem) -> None:
         row = self._frame_list.row(item)
         self._strip_canvas.select_frame(row)
 
+    def _on_list_item_double_clicked(self, item: QListWidgetItem) -> None:
+        row = self._frame_list.row(item)
+        self._open_frame_in_develop_tab(row)
+
     def _on_list_row_changed(self, row: int) -> None:
         if 0 <= row < len(self._strip_canvas.frames) and row != self._strip_canvas.selected_idx:
             self._strip_canvas.select_frame(row)
+        self._refresh_strip_grade_bar()
 
     def _on_list_item_changed(self, item: QListWidgetItem) -> None:
         row = self._frame_list.row(item)
@@ -2380,11 +2960,12 @@ class CoolscanMainWindow(QMainWindow):
             self._strip_canvas.frames[row].enabled = item.checkState() == Qt.Checked
             self._strip_canvas.update()
 
-    def _refresh_frame_list(self) -> None:
+    def _refresh_frame_list(self, *, update_overlays: Optional[bool] = None) -> None:
         self._frame_list.blockSignals(True)
         cur = self._strip_canvas.selected_idx
         self._frame_list.clear()
         single_max = self._max_single_pass_mm()
+        has_any_grade = False
         for box in self._strip_canvas.frames:
             if box.index in self._preview_only_frames:
                 status = "프리뷰"
@@ -2396,17 +2977,38 @@ class CoolscanMainWindow(QMainWindow):
             if box.length_mm > single_max + 1e-6:
                 n_tiles = estimate_panorama_tile_count(box.length_mm, single_max)
                 pano_suffix = f" · 파노라마 {n_tiles}타일"
+            p = self._frame_params.get(box.index, self._default_params)
+            has_sld = self._has_slider_adjustments(p)
+            if p.cmy_c or p.cmy_m or p.cmy_y or p.cmy_d or has_sld:
+                has_any_grade = True
+            cmyd_txt = self._format_cmyd_compact(p, include_zeros=True)
+            sld_tag = " · 슬라이더" if has_sld else ""
+            rot_deg = int(p.rotation_deg) % 360
+            rot_txt = {0: "0°", 90: "90°(CW)", 180: "180°", 270: "270°(CCW)"}.get(rot_deg, f"{rot_deg}°")
             txt = (
-                f"{box.label()}  |  위치 {box.y_mm:.1f} ~ {box.end_mm():.1f} mm  "
-                f"({box.length_mm:.1f} x {box.height_mm:.1f} mm{pano_suffix})  [{status}]"
+                f"{box.label()}  |  {box.y_mm:.1f}~{box.end_mm():.1f}mm "
+                f"({box.length_mm:.1f}x{box.height_mm:.1f}{pano_suffix})  |  "
+                f"{cmyd_txt}{sld_tag}  |  회전 {rot_txt}  [{status}]"
             )
             item = QListWidgetItem(txt)
+            item.setToolTip(self._slider_summary_tooltip(p))
             item.setFlags(item.flags() | Qt.ItemIsUserCheckable)
             item.setCheckState(Qt.Checked if box.enabled else Qt.Unchecked)
             self._frame_list.addItem(item)
         if 0 <= cur < self._frame_list.count():
             self._frame_list.setCurrentRow(cur)
         self._frame_list.blockSignals(False)
+        self._refresh_strip_grade_bar()
+        per_cut_auto_active = (not self._is_strip_color_locked()) and self._strip_show_positive
+        should_apply = (
+            bool(update_overlays)
+            if update_overlays is not None
+            else (((has_any_grade or per_cut_auto_active) and self._strip_show_positive) or self._strip_overlays_active)
+        )
+        if should_apply and self._strip_base_disp_u8 is not None:
+            self._apply_strip_frame_overlays()
+        else:
+            self._sync_strip_annotations()
 
     # --- Strip Overview Render ---
 
@@ -2456,7 +3058,7 @@ class CoolscanMainWindow(QMainWindow):
         self._log(f"[자동 Y보정] {val:+.2f} mm 적용 (신뢰도 {conf:.2f}, F{used_frame} 기준)")
 
     def _on_scan_strip_clicked(self) -> None:
-        auto_cal = self._chk_auto_y_cal.isChecked() if hasattr(self, "_chk_auto_y_cal") else False
+        auto_cal = self._chk_auto_y_cal.isChecked() if hasattr(self, "_chk_auto_y_cal") else True
         prepend_lead = self._chk_prepend_lead.isChecked() if hasattr(self, "_chk_prepend_lead") else False
         if auto_cal and prepend_lead:
             self._log("통스트립 전체 프리뷰 + 선단 보강 + 자동 Y보정 시작 (100 DPI)...")
@@ -2480,8 +3082,57 @@ class CoolscanMainWindow(QMainWindow):
             },
         )
 
+    @staticmethod
+    def _trim_strip_trailing_empty(res: ScanResult, pad_mm: float = 4.0) -> tuple[ScanResult, float]:
+        """통스트립 프리뷰 오른쪽 끝의 긴 빈 여백(필름 없음 구간)을 잘라내어 표시 영역을 최적화합니다."""
+        rgb = res.rgb
+        if rgb is None or rgb.ndim < 2 or rgb.shape[0] < 20 or float(res.h_mm) <= 30.0:
+            return res, 0.0
+        n_y, n_x = rgb.shape[0], rgb.shape[1]
+        arr = (rgb >> 8).astype(np.float32) if rgb.dtype == np.uint16 else rgb.astype(np.float32)
+        gray = (
+            (0.299 * arr[..., 0] + 0.587 * arr[..., 1] + 0.114 * arr[..., 2]) / 255.0
+            if arr.ndim == 3
+            else arr / 255.0
+        )
+        x0, x1 = int(n_x * 0.15), max(int(n_x * 0.15) + 1, int(n_x * 0.85))
+        band = gray[:, x0:x1]
+        row_mean = band.mean(axis=1)
+        row_std = band.std(axis=1)
+        empty_row = ((row_mean < 0.03) | (row_mean > 0.97)) & (row_std < 0.02)
+
+        px_per_mm = n_y / max(1.0, float(res.h_mm))
+        last_film_row = n_y - 1
+        while last_film_row > 0 and empty_row[last_film_row]:
+            last_film_row -= 1
+        trailing_empty_mm = (n_y - 1 - last_film_row) / max(1e-6, px_per_mm)
+        if trailing_empty_mm < 10.0 or last_film_row < int(round(30.0 * px_per_mm)):
+            return res, 0.0
+        keep_rows = min(n_y, last_film_row + 1 + int(round(pad_mm * px_per_mm)))
+        if keep_rows >= n_y - 2:
+            return res, 0.0
+        new_h_mm = float(res.h_mm) * (keep_rows / float(n_y))
+        trimmed_mm = float(res.h_mm) - new_h_mm
+        new_rgb = np.ascontiguousarray(rgb[:keep_rows])
+        new_ir = np.ascontiguousarray(res.ir[:keep_rows]) if res.ir is not None else None
+        return (
+            replace(
+                res,
+                rgb=new_rgb,
+                ir=new_ir,
+                height_px=int(keep_rows),
+                h_mm=round(new_h_mm, 3),
+            ),
+            trimmed_mm,
+        )
+
     def _on_strip_ready(self, res: ScanResult) -> None:
+        res, trimmed_mm = self._trim_strip_trailing_empty(res, pad_mm=4.0)
         self._raw_strip_result = res
+        self._strip_landscape_raw = None
+        self._strip_base_disp_u8 = None
+        if trimmed_mm > 0.5:
+            self._log(f"[스트립 정리] 오른쪽 빈 여백 {trimmed_mm:.1f} mm 자동 정리 (표시 길이 {res.h_mm:.1f} mm)")
         lead_mm = float(getattr(res, "lead_prepended_mm", 0.0) or 0.0)
         if lead_mm > 0.0:
             self._log(f"[선단 보강] 프리뷰 앞쪽 +{lead_mm:.1f} mm 자동 병합 완료")
@@ -2528,20 +3179,243 @@ class CoolscanMainWindow(QMainWindow):
         )
         self._render_strip_overview()
 
+    def _is_strip_color_locked(self) -> bool:
+        return bool(hasattr(self, "_chk_lock_strip_color") and self._chk_lock_strip_color.isChecked())
+
+    def _set_lock_strip_color_checked(self, checked: bool) -> None:
+        """Tab 1 / Tab 2의 '스트립 컬러,노출 잠금' 체크박스를 재귀 신호 없이 동기화합니다."""
+        val = bool(checked)
+        for chk in (
+            getattr(self, "_chk_lock_strip_color", None),
+            getattr(self, "_chk_lock_strip_color_dev", None),
+        ):
+            if chk is not None and chk.isChecked() != val:
+                with QSignalBlocker(chk):
+                    chk.setChecked(val)
+
+    def _effective_frame_params(self, params: RenderParams) -> RenderParams:
+        """스트립 컬러,노출 잠금이 활성화되어 있고 스트립 기준값이 있으면 잠금 기준을 주입합니다."""
+        if (
+            self._is_strip_color_locked()
+            and self._strip_locked_cal is not None
+            and self._strip_locked_cal.get("film_type") == params.film_type
+        ):
+            return replace(params, locked_calibration=self._strip_locked_cal)
+        if params.locked_calibration is not None:
+            return replace(params, locked_calibration=None)
+        return params
+
+    def _on_lock_strip_color_toggled(self, checked: bool) -> None:
+        self._set_lock_strip_color_checked(checked)
+        if self._raw_strip_result is not None and self._strip_locked_cal is None:
+            landscape_rgb = self._strip_landscape_raw
+            if landscape_rgb is None:
+                landscape_rgb, _ = _orient_scan_landscape(self._raw_strip_result)
+                self._strip_landscape_raw = landscape_rgb
+            self._strip_locked_cal = extract_strip_calibration(
+                landscape_rgb,
+                film_type=self._default_params.film_type,
+            )
+        if self._raw_strip_result is not None and self._strip_base_disp_u8 is not None:
+            self._apply_strip_frame_overlays()
+        if self._scanned_frames:
+            self._update_develop_preview()
+        msg = (
+            "스트립 컬러,노출 잠금 ON — 통스트립 프리뷰의 색·노출 기준을 개별 컷에 동일 적용합니다."
+            if checked
+            else "스트립 컬러,노출 잠금 OFF — 각 컷별로 자동 노출 및 개별 색보정을 계산합니다."
+        )
+        self._lbl_progress.setText(msg)
+        self._log(f"[스트립 컬러,노출 잠금] {msg}")
+
     def _render_strip_overview(self) -> None:
         if self._raw_strip_result is None:
             return
         landscape_rgb, _ = _orient_scan_landscape(self._raw_strip_result)
+        self._strip_landscape_raw = landscape_rgb
+        self._strip_locked_cal = extract_strip_calibration(
+            landscape_rgb,
+            film_type=self._default_params.film_type,
+        )
         if self._strip_show_positive:
-            strip_params = replace(self._default_params, rotation_deg=0, flip_horizontal=False)
-            disp = develop_film_frame(landscape_rgb, strip_params, output_16bit=False)
+            base_params = RenderParams(
+                film_type=self._default_params.film_type,
+                ir_dust_removal=False,
+                locked_calibration=self._strip_locked_cal,
+            )
+            self._strip_base_disp_u8 = develop_film_frame(landscape_rgb, base_params, output_16bit=False)
         else:
-            disp = (landscape_rgb >> 8).astype(np.uint8) if landscape_rgb.dtype == np.uint16 else landscape_rgb
+            self._strip_base_disp_u8 = (
+                (landscape_rgb >> 8).astype(np.uint8) if landscape_rgb.dtype == np.uint16 else landscape_rgb.copy()
+            )
+        self._apply_strip_frame_overlays()
+        if self._is_strip_color_locked() and self._scanned_frames:
+            self._update_develop_preview()
+
+    def _record_frame_scanned_geom(self, frame_index: int) -> None:
+        """스캔/프리뷰 완료 시 오버뷰 좌표계 기준 프레임 박스 기하 정보를 기록합니다."""
+        geom = self._pending_scan_geom.pop(frame_index, None)
+        if geom is None:
+            for b in self._strip_canvas.frames:
+                if b.index == frame_index:
+                    geom = (float(b.x_mm), float(b.y_mm), float(b.height_mm), float(b.length_mm))
+                    break
+        if geom is not None:
+            self._frame_scanned_geom[frame_index] = geom
+        else:
+            self._frame_scanned_geom.pop(frame_index, None)
+
+    def _get_strip_cut_raw_patch(
+        self,
+        box: FrameBox,
+        landscape_rgb: np.ndarray,
+        r0: int,
+        r1: int,
+        c0: int,
+        c1: int,
+    ) -> np.ndarray:
+        """컷 박스에 대응하는 무회전 스트립 방향 원본 패치를 반환합니다."""
+        box_h = r1 - r0
+        box_w = c1 - c0
+        res = self._scanned_frames.get(box.index)
+        if res is not None and res.rgb is not None and res.rgb.size > 0:
+            geom = self._frame_scanned_geom.get(box.index)
+            if geom is not None:
+                gx, gy, gw, gh = geom
+                geom_ok = (
+                    abs(gx - float(box.x_mm)) <= 2.0
+                    and abs(gy - float(box.y_mm)) <= 2.5
+                    and abs(gw - float(box.height_mm)) <= 2.5
+                    and abs(gh - float(box.length_mm)) <= 3.0
+                )
+            else:
+                geom_ok = (
+                    abs(float(res.x_mm) - float(box.x_mm)) <= 2.0
+                    and abs(float(res.y_mm) - float(box.y_mm)) <= 2.5
+                )
+            size_ok = (
+                abs(float(res.w_mm) - float(box.height_mm)) <= 2.5
+                and abs(float(res.h_mm) - float(box.length_mm)) <= 3.0
+            )
+            if geom_ok and size_ok:
+                scan_gen = int(self._frame_scan_gen.get(box.index, 0))
+                cached = self._strip_cut_raw_cache.get(box.index)
+                if cached is not None and cached[0] == scan_gen and cached[1] == box_w and cached[2] == box_h:
+                    return cached[3]
+                frame_landscape, _ = _orient_scan_landscape(res)
+                src = frame_landscape
+                sh, sw = src.shape[:2]
+                stride_y = max(1, sh // max(1, box_h * 4))
+                stride_x = max(1, sw // max(1, box_w * 4))
+                if stride_y > 1 or stride_x > 1:
+                    src = src[::stride_y, ::stride_x]
+                resized = cv2.resize(
+                    np.ascontiguousarray(src),
+                    (box_w, box_h),
+                    interpolation=cv2.INTER_AREA,
+                )
+                self._strip_cut_raw_cache[box.index] = (scan_gen, box_w, box_h, resized)
+                return resized
+        return landscape_rgb[r0:r1, c0:c1]
+
+    def _apply_strip_frame_overlays(self) -> None:
+        if self._raw_strip_result is None or self._strip_base_disp_u8 is None:
+            self._strip_overlays_active = False
+            self._sync_strip_annotations()
+            return
+        disp = self._strip_base_disp_u8.copy()
+        applied_any = False
+        if self._strip_show_positive:
+            h_px, w_px = disp.shape[:2]
+            strip_len = max(1.0, float(self._raw_strip_result.h_mm))
+            strip_h = max(1.0, float(self._strip_height_mm))
+            base_sat = RenderParams().saturation
+            lock_active = self._is_strip_color_locked()
+            landscape_rgb: Optional[np.ndarray] = None
+            if not lock_active:
+                landscape_rgb = self._strip_landscape_raw
+                if landscape_rgb is None or landscape_rgb.shape[:2] != (h_px, w_px):
+                    landscape_rgb, _ = _orient_scan_landscape(self._raw_strip_result)
+                    self._strip_landscape_raw = landscape_rgb
+            for box in self._strip_canvas.frames:
+                p = self._frame_params.get(box.index, self._default_params)
+                cmy_c, cmy_m, cmy_y, cmy_d = int(p.cmy_c), int(p.cmy_m), int(p.cmy_y), int(p.cmy_d)
+                has_sld = self._has_slider_adjustments(p)
+                has_grade = bool(cmy_c or cmy_m or cmy_y or cmy_d or has_sld)
+                if has_grade:
+                    applied_any = True
+                if lock_active and not has_grade:
+                    continue
+                c0 = max(0, min(w_px - 1, int(round(box.y_mm / strip_len * w_px))))
+                c1 = max(c0 + 1, min(w_px, int(round(box.end_mm() / strip_len * w_px))))
+                r0 = max(0, min(h_px - 1, int(round(box.x_mm / strip_h * h_px))))
+                r1 = max(r0 + 1, min(h_px, int(round((box.x_mm + box.height_mm) / strip_h * h_px))))
+                if not lock_active and landscape_rgb is not None and (r1 - r0) >= 4 and (c1 - c0) >= 4:
+                    cut_raw = self._get_strip_cut_raw_patch(box, landscape_rgb, r0, r1, c0, c1)
+                    cut_params = replace(
+                        p,
+                        film_type=self._default_params.film_type,
+                        ir_dust_removal=False,
+                        locked_calibration=None,
+                        rotation_deg=0,
+                        flip_horizontal=False,
+                        sharpness=0.0,
+                    )
+                    dev_patch = develop_film_frame(cut_raw, cut_params, output_16bit=False)
+                    if dev_patch.shape[:2] == (r1 - r0, c1 - c0):
+                        disp[r0:r1, c0:c1] = dev_patch
+                    continue
+                patch = disp[r0:r1, c0:c1].astype(np.float32) / np.float32(255.0)
+                if abs(p.black_clip_pct - 0.1) > 1e-2 or abs(p.white_clip_pct - 0.1) > 1e-2:
+                    lo_p = float(np.clip(p.black_clip_pct, 0.0, 10.0))
+                    hi_p = float(np.clip(100.0 - p.white_clip_pct, 90.0, 100.0))
+                    lo_v, hi_v = np.percentile(patch.reshape(-1, 3), [lo_p, hi_p], axis=0).astype(np.float32)
+                    span = np.maximum(hi_v - lo_v, np.float32(0.05))
+                    patch = np.clip((patch - lo_v[None, None, :]) / span[None, None, :], np.float32(0.0), np.float32(1.0))
+                eff_ev = float(p.exposure_ev) - cmy_d * 0.05
+                if abs(eff_ev) > 1e-3:
+                    patch = np.clip(patch * np.float32(2.0 ** eff_ev), np.float32(0.0), np.float32(1.0))
+                temp, tint = float(p.temperature), float(p.tint)
+                if abs(temp) > 1e-2 or abs(tint) > 1e-2 or cmy_c or cmy_m or cmy_y:
+                    wb = np.array(
+                        [1.0 + temp * 0.004, 1.0 - tint * 0.003, 1.0 - temp * 0.004],
+                        dtype=np.float32,
+                    )
+                    if cmy_c or cmy_m or cmy_y:
+                        wb = wb * np.array(
+                            [2.0 ** (-cmy_c * 0.03), 2.0 ** (-cmy_m * 0.03), 2.0 ** (-cmy_y * 0.03)],
+                            dtype=np.float32,
+                        )
+                    patch = np.clip(patch * wb[None, None, :], np.float32(0.0), np.float32(1.0))
+                con = float(p.contrast)
+                if abs(con - 1.0) > 1e-3:
+                    centered = patch - np.float32(0.5)
+                    patch = np.clip(
+                        np.float32(0.5)
+                        + np.sign(centered) * np.power(np.abs(centered) * np.float32(2.0), np.float32(con)) * np.float32(0.5),
+                        np.float32(0.0),
+                        np.float32(1.0),
+                    )
+                if abs(float(p.saturation) - base_sat) > 1e-3 and p.film_type != "bw_negative":
+                    s = float(p.saturation) / max(0.01, float(base_sat))
+                    inv_s = 1.0 - s
+                    m_sat = np.array(
+                        [
+                            [inv_s * 0.2126 + s, inv_s * 0.7152, inv_s * 0.0722],
+                            [inv_s * 0.2126, inv_s * 0.7152 + s, inv_s * 0.0722],
+                            [inv_s * 0.2126, inv_s * 0.7152, inv_s * 0.0722 + s],
+                        ],
+                        dtype=np.float32,
+                    )
+                    patch = np.clip(cv2.transform(patch, m_sat), np.float32(0.0), np.float32(1.0))
+                disp[r0:r1, c0:c1] = np.clip(patch * np.float32(255.0) + np.float32(0.5), 0.0, 255.0).astype(np.uint8)
+        self._strip_overlays_active = applied_any
         self._strip_canvas.set_strip_image(
             disp,
             length_mm=self._raw_strip_result.h_mm,
             height_mm=self._strip_height_mm,
         )
+        self._sync_strip_annotations()
 
     # --- High-Res Frame Scanning ---
 
@@ -2553,6 +3427,7 @@ class CoolscanMainWindow(QMainWindow):
             "include_ir": self._chk_ir_scan.isChecked(),
             "autofocus": self._chk_af.isChecked(),
             "multisampling": ms_val,
+            "lock_exposure": bool(self._is_strip_color_locked() and self._raw_strip_result is not None),
         }
 
     def _validate_frame_lengths(self, targets: list[FrameBox]) -> bool:
@@ -2581,7 +3456,11 @@ class CoolscanMainWindow(QMainWindow):
             return
         self._last_task_is_batch = False
         self._log(f"선택 프레임 F{box.index} 빠른 프리뷰 시작 (미저장 · {box.y_mm:.1f}~{box.end_mm():.1f}mm)...")
-        self._start_worker("preview_frame", frames=[box], cfg={})
+        self._start_worker(
+            "preview_frame",
+            frames=[box],
+            cfg={"lock_exposure": bool(self._is_strip_color_locked() and self._raw_strip_result is not None)},
+        )
 
     def _on_scan_single_clicked(self) -> None:
         idx = self._strip_canvas.selected_idx
@@ -2614,9 +3493,11 @@ class CoolscanMainWindow(QMainWindow):
 
     def _on_frame_previewed(self, frame_index: int, res: ScanResult, req_length_mm: float = 0.0) -> None:
         self._scanned_frames[frame_index] = res
+        self._record_frame_scanned_geom(frame_index)
         self._preview_only_frames.add(frame_index)
         self._frame_scan_gen[frame_index] = self._frame_scan_gen.get(frame_index, 0) + 1
         self._preview_proxies.pop(frame_index, None)
+        self._strip_cut_raw_cache.pop(frame_index, None)
         for k in [k for k in self._ir_proxy_cache if k[0] == frame_index]:
             self._ir_proxy_cache.pop(k, None)
         for k in [k for k in self._ir_analysis_cache if k[0] == frame_index]:
@@ -2631,13 +3512,15 @@ class CoolscanMainWindow(QMainWindow):
             )
 
         self._refresh_dev_frame_combo(select_frame_index=frame_index)
-        self._refresh_frame_list()
+        self._refresh_frame_list(update_overlays=not self._is_strip_color_locked())
 
     def _on_frame_scanned(self, frame_index: int, res: ScanResult, req_length_mm: float = 0.0) -> None:
         self._preview_only_frames.discard(frame_index)
         self._scanned_frames[frame_index] = res
+        self._record_frame_scanned_geom(frame_index)
         self._frame_scan_gen[frame_index] = self._frame_scan_gen.get(frame_index, 0) + 1
         self._preview_proxies.pop(frame_index, None)
+        self._strip_cut_raw_cache.pop(frame_index, None)
         for k in [k for k in self._ir_proxy_cache if k[0] == frame_index]:
             self._ir_proxy_cache.pop(k, None)
         for k in [k for k in self._ir_analysis_cache if k[0] == frame_index]:
@@ -2650,7 +3533,7 @@ class CoolscanMainWindow(QMainWindow):
 
         if not (self._last_task_is_batch and self._tabs.currentIndex() == 0):
             self._refresh_dev_frame_combo(select_frame_index=frame_index)
-        self._refresh_frame_list()
+        self._refresh_frame_list(update_overlays=not self._is_strip_color_locked())
 
         if res.focus_pos is not None:
             self._log(f"F{frame_index} 오토포커스 위치: {res.focus_pos}")
@@ -2672,7 +3555,7 @@ class CoolscanMainWindow(QMainWindow):
         if self._chk_auto_save.isChecked() and not self._close_pending:
             if not self._export_worker.isRunning():
                 self._export_worker.start()
-            params = replace(self._frame_params.get(frame_index, self._default_params))
+            params = self._effective_frame_params(self._frame_params.get(frame_index, self._default_params))
             self._pending_export_count += 1
             self._export_worker.enqueue({
                 "frame_index": frame_index,
@@ -2813,8 +3696,8 @@ class CoolscanMainWindow(QMainWindow):
             self._sld_con.setValue(int(round(p.contrast * 100)))
             self._sld_bclip.setValue(int(round(p.black_clip_pct * 10)))
             self._sld_wclip.setValue(int(round(p.white_clip_pct * 10)))
-            self._sld_temp.setValue(int(round(p.temperature * 100)))
-            self._sld_tint.setValue(int(round(p.tint * 100)))
+            self._sld_temp.setValue(int(round(p.temperature * 2.0)))
+            self._sld_tint.setValue(int(round(p.tint * 2.0)))
             self._sld_sat.setValue(int(round(p.saturation * 100)))
             self._sld_sharp.setValue(int(round(p.sharpness * 100)))
             self._chk_ir_remove.setChecked(p.ir_dust_removal)
@@ -2823,18 +3706,75 @@ class CoolscanMainWindow(QMainWindow):
             if ri >= 0:
                 self._combo_rot.setCurrentIndex(ri)
             self._chk_flip.setChecked(p.flip_horizontal)
+            self._cmy_c = int(p.cmy_c)
+            self._cmy_m = int(p.cmy_m)
+            self._cmy_y = int(p.cmy_y)
+            self._cmy_d = int(p.cmy_d)
             self._last_film_type = p.film_type
             self._refresh_slider_labels()
+            self._refresh_noritsu_readout()
         finally:
             self._updating_controls = False
+
+    def _refresh_noritsu_readout(self) -> None:
+        if not hasattr(self, "_noritsu_readouts"):
+            return
+        styles = {
+            "c": (self._cmy_c, ("#083344", "#06b6d4", "#67e8f9"), ("#450a0a", "#ef4444", "#fca5a5")),
+            "m": (self._cmy_m, ("#500724", "#ec4899", "#f9a8d4"), ("#052e16", "#22c55e", "#86efac")),
+            "y": (self._cmy_y, ("#422006", "#eab308", "#fde047"), ("#172554", "#3b82f6", "#93c5fd")),
+            "d": (self._cmy_d, ("#090b10", "#64748b", "#cbd5e1"), ("#334155", "#cbd5e1", "#f8fafc")),
+        }
+        for axis, (val, pos_pal, neg_pal) in styles.items():
+            lbl = self._noritsu_readouts[axis]
+            prefix = axis.upper()
+            lbl.setText(f"{prefix} {val:+d}" if val != 0 else f"{prefix} 0")
+            if val > 0:
+                bg, bd, fg = pos_pal
+            elif val < 0:
+                bg, bd, fg = neg_pal
+            else:
+                bg, bd, fg = "#111419", "#2e3645", "#94a3b8"
+            lbl.setStyleSheet(
+                f"background-color: {bg}; border: 1px solid {bd}; color: {fg}; "
+                f"border-radius: 4px; padding: 2px 3px; font-weight: bold;"
+            )
+
+    def _on_noritsu_button_clicked(self, axis: str, delta: int) -> None:
+        step = 5 if (QApplication.keyboardModifiers() & Qt.ShiftModifier) else 1
+        self._adjust_noritsu(axis, delta * step)
+
+    def _adjust_noritsu(self, axis: str, delta: int) -> None:
+        if self._updating_controls:
+            return
+        attr = f"_cmy_{axis}"
+        cur = int(getattr(self, attr, 0))
+        nxt = max(-50, min(50, cur + int(delta)))
+        if nxt == cur:
+            return
+        setattr(self, attr, nxt)
+        self._refresh_noritsu_readout()
+        self._on_dev_slider_moved()
+
+    def _reset_noritsu(self) -> None:
+        if self._updating_controls:
+            return
+        if self._cmy_c == 0 and self._cmy_m == 0 and self._cmy_y == 0 and self._cmy_d == 0:
+            return
+        self._cmy_c = 0
+        self._cmy_m = 0
+        self._cmy_y = 0
+        self._cmy_d = 0
+        self._refresh_noritsu_readout()
+        self._on_dev_param_changed()
 
     def _refresh_slider_labels(self) -> None:
         self._lbl_ev.setText(f"{self._sld_ev.value() / 100.0:+.2f}")
         self._lbl_con.setText(f"{self._sld_con.value() / 100.0:.2f}")
         self._lbl_bclip.setText(f"{self._sld_bclip.value() / 10.0:.1f}%")
         self._lbl_wclip.setText(f"{self._sld_wclip.value() / 10.0:.1f}%")
-        self._lbl_temp.setText(f"{self._sld_temp.value() / 100.0:+.2f}")
-        self._lbl_tint.setText(f"{self._sld_tint.value() / 100.0:+.2f}")
+        self._lbl_temp.setText(f"{self._sld_temp.value() / 2.0:+.1f}")
+        self._lbl_tint.setText(f"{self._sld_tint.value() / 2.0:+.1f}")
         self._lbl_sat.setText(f"{self._sld_sat.value() / 100.0:.2f}")
         self._lbl_sharp.setText(f"{self._sld_sharp.value() / 100.0:.2f}")
         self._lbl_ir_sens.setText(f"{self._sld_ir_sens.value() / 100.0:.2f}")
@@ -2846,14 +3786,18 @@ class CoolscanMainWindow(QMainWindow):
             contrast=self._sld_con.value() / 100.0,
             black_clip_pct=self._sld_bclip.value() / 10.0,
             white_clip_pct=self._sld_wclip.value() / 10.0,
-            temperature=self._sld_temp.value() / 100.0,
-            tint=self._sld_tint.value() / 100.0,
+            temperature=self._sld_temp.value() / 2.0,
+            tint=self._sld_tint.value() / 2.0,
             saturation=self._sld_sat.value() / 100.0,
             sharpness=self._sld_sharp.value() / 100.0,
             ir_dust_removal=self._chk_ir_remove.isChecked(),
             ir_sensitivity=self._sld_ir_sens.value() / 100.0,
             rotation_deg=int(self._combo_rot.currentData()),
             flip_horizontal=self._chk_flip.isChecked(),
+            cmy_c=self._cmy_c,
+            cmy_m=self._cmy_m,
+            cmy_y=self._cmy_y,
+            cmy_d=self._cmy_d,
         )
 
     def _on_film_type_changed(self, source_combo: Optional[QComboBox] = None) -> None:
@@ -2892,7 +3836,15 @@ class CoolscanMainWindow(QMainWindow):
         fidx = self._combo_dev_frame.currentData()
         if fidx is not None:
             self._frame_params[fidx] = params
-        self._default_params = params
+            self._default_params = replace(
+                self._default_params,
+                film_type=params.film_type,
+                ir_dust_removal=params.ir_dust_removal,
+                ir_sensitivity=params.ir_sensitivity,
+            )
+        else:
+            self._default_params = params
+        self._refresh_frame_list(update_overlays=True)
 
     def _on_dev_slider_moved(self) -> None:
         if self._updating_controls:
@@ -2967,9 +3919,10 @@ class CoolscanMainWindow(QMainWindow):
         self._apply_dev_preview_pixmap()
         ms_tag = f" · {res.multisampling}x" if getattr(res, "multisampling", 1) > 1 else ""
         pano_tag = f" · 파노라마 {res.tile_count}타일" if getattr(res, "tile_count", 1) > 1 else ""
+        lock_tag = " · 스트립 컬러,노출 잠금" if params.locked_calibration is not None else ""
         preview_tag = " · [빠른 프리뷰 · 미저장]" if fidx in self._preview_only_frames else ""
         self._lbl_dev_meta.setText(
-            f"F{fidx} · {orig_w}x{orig_h} px · {res.dpi} DPI · {res.bit_depth}-bit{ms_tag}{pano_tag} · {ir_state_label}{preview_tag}"
+            f"F{fidx} · {orig_w}x{orig_h} px · {res.dpi} DPI · {res.bit_depth}-bit{ms_tag}{pano_tag} · {ir_state_label}{lock_tag}{preview_tag}"
         )
         self._lbl_dev_meta.setToolTip(self._lbl_dev_meta.text())
 
@@ -3038,7 +3991,7 @@ class CoolscanMainWindow(QMainWindow):
             self._histogram.set_image(None)
             return
         res = self._scanned_frames[fidx]
-        params = self._frame_params.get(fidx, self._default_params)
+        params = self._effective_frame_params(self._frame_params.get(fidx, self._default_params))
         proxy_rgb, proxy_ir, proxy_dpi = self._get_preview_proxy(fidx, res)
         scan_gen = self._frame_scan_gen.get(fidx, 0)
         analysis_key = (fidx, scan_gen, params.film_type)
@@ -3198,10 +4151,12 @@ class CoolscanMainWindow(QMainWindow):
 
     def _on_apply_params_all(self) -> None:
         cur = self._read_params_from_controls()
-        for fidx in list(self._scanned_frames):
+        all_indices = set(self._scanned_frames.keys()) | {f.index for f in self._strip_canvas.frames}
+        for fidx in all_indices:
             self._frame_params[fidx] = replace(cur)
         self._default_params = cur
-        self._log("현재 보정 파라미터를 모든 스캔 프레임에 일괄 적용했습니다.")
+        self._refresh_frame_list(update_overlays=True)
+        self._log("현재 보정 파라미터를 모든 프레임에 일괄 적용했습니다.")
 
     def _on_reset_params(self) -> None:
         fresh = RenderParams()
@@ -3212,6 +4167,7 @@ class CoolscanMainWindow(QMainWindow):
         self._chk_ir_scan.setChecked(True)
         self._sync_dev_controls_from_params(fresh)
         self._update_develop_preview()
+        self._refresh_frame_list(update_overlays=False)
         self._render_strip_overview()
 
     def _on_browse_dir(self) -> None:
@@ -3243,7 +4199,7 @@ class CoolscanMainWindow(QMainWindow):
         return new_val
 
     def _export_frame(self, frame_index: int, res: ScanResult) -> list[str]:
-        params = self._frame_params.get(frame_index, self._default_params)
+        params = self._effective_frame_params(self._frame_params.get(frame_index, self._default_params))
         start_num = self._frame_start_nums.get(frame_index, int(self._spin_start_num.value()))
         return _export_scan_result(
             res=res,
@@ -3346,10 +4302,16 @@ class CoolscanMainWindow(QMainWindow):
             ir_rm = s.value("develop/ir_dust_removal", default_ir_rm, type=bool)
             self._default_params = replace(self._default_params, film_type=film_type, ir_dust_removal=ir_rm)
 
-        if s.contains("strip/auto_y_calibrate"):
-            self._chk_auto_y_cal.setChecked(s.value("strip/auto_y_calibrate", False, type=bool))
+        if not s.value("app/auto_y_cal_default_v2", False, type=bool):
+            self._chk_auto_y_cal.setChecked(True)
+            s.setValue("app/auto_y_cal_default_v2", True)
+            s.setValue("strip/auto_y_calibrate", True)
+        elif s.contains("strip/auto_y_calibrate"):
+            self._chk_auto_y_cal.setChecked(s.value("strip/auto_y_calibrate", True, type=bool))
         if s.contains("strip/prepend_lead"):
             self._chk_prepend_lead.setChecked(s.value("strip/prepend_lead", False, type=bool))
+        if s.contains("develop/lock_strip_color"):
+            self._set_lock_strip_color_checked(s.value("develop/lock_strip_color", False, type=bool))
         for key in s.allKeys():
             if key == self._Y_OFFSET_SCHEMA_KEY:
                 continue
@@ -3424,6 +4386,7 @@ class CoolscanMainWindow(QMainWindow):
 
         s.setValue("develop/film_type", str(self._combo_film_type.currentData()))
         s.setValue("develop/ir_dust_removal", self._chk_ir_remove.isChecked())
+        s.setValue("develop/lock_strip_color", self._chk_lock_strip_color.isChecked())
 
         s.setValue("strip/panorama_mode", self._is_panorama_mode_enabled())
         s.setValue("strip/frame_count", len(self._strip_canvas.frames))
@@ -3437,6 +4400,58 @@ class CoolscanMainWindow(QMainWindow):
             s.setValue(f"strip/y_offset_{model_key}", float(val))
         s.setValue("window/geometry", self.saveGeometry())
         s.sync()
+
+    def keyPressEvent(self, event) -> None:
+        tab_idx = self._tabs.currentIndex()
+        if tab_idx in (0, 1):
+            fw = QApplication.focusWidget()
+            mods = event.modifiers()
+            has_cmd = bool(mods & (Qt.ControlModifier | Qt.AltModifier | Qt.MetaModifier))
+            if not has_cmd and not isinstance(fw, (QLineEdit, QSpinBox, QDoubleSpinBox, QPlainTextEdit, QComboBox)):
+                key_map = {
+                    Qt.Key_7: ("c", -1),
+                    Qt.Key_8: ("m", -1),
+                    Qt.Key_9: ("y", -1),
+                    Qt.Key_4: ("c", 1),
+                    Qt.Key_5: ("m", 1),
+                    Qt.Key_6: ("y", 1),
+                    Qt.Key_1: ("d", -1),
+                    Qt.Key_2: ("n", 0),
+                    Qt.Key_3: ("d", 1),
+                }
+                shifted_key_map = {
+                    Qt.Key_Ampersand: ("c", -1),     # Shift+7
+                    Qt.Key_Asterisk: ("m", -1),      # Shift+8
+                    Qt.Key_ParenLeft: ("y", -1),     # Shift+9
+                    Qt.Key_Dollar: ("c", 1),         # Shift+4
+                    Qt.Key_Percent: ("m", 1),        # Shift+5
+                    Qt.Key_AsciiCircum: ("y", 1),    # Shift+6
+                    Qt.Key_Exclam: ("d", -1),        # Shift+1
+                    Qt.Key_At: ("n", 0),             # Shift+2
+                    Qt.Key_NumberSign: ("d", 1),     # Shift+3
+                }
+                key = event.key()
+                is_shift = bool(mods & Qt.ShiftModifier)
+                is_keypad = bool(mods & Qt.KeypadModifier)
+                hit = key_map.get(key)
+                if hit is None and is_shift and not is_keypad:
+                    hit = shifted_key_map.get(key)
+                if hit is not None:
+                    axis, delta = hit
+                    step = 5 if is_shift else 1
+                    if tab_idx == 0:
+                        if axis == "n":
+                            self._reset_strip_frame_cmyd()
+                        else:
+                            self._adjust_strip_frame_cmyd(axis, delta * step)
+                    else:
+                        if axis == "n":
+                            self._reset_noritsu()
+                        else:
+                            self._adjust_noritsu(axis, delta * step)
+                    event.accept()
+                    return
+        super().keyPressEvent(event)
 
     def resizeEvent(self, event) -> None:
         super().resizeEvent(event)
@@ -3532,6 +4547,7 @@ class CoolscanMainWindow(QMainWindow):
             <h2 style="margin-top:0; color:#93c5fd;">Scan Studio for coolscan <span style="font-size:13px; color:#9ca7b8;">v{__version__}</span></h2>
             <p><b>Supported Verified Scanners:</b><br>
             • Coolscan V ED (LS-50 · USB)<br>
+            • Super Coolscan 5000 ED (LS-5000 · USB)<br>
             • Coolscan 4000 ED (LS-4000 · FireWire)<br>
             • SA-21 35mm Strip Film Adapter</p>
 
@@ -3553,6 +4569,7 @@ class CoolscanMainWindow(QMainWindow):
               <li><b>NumPy</b> — BSD-3-Clause</li>
               <li><b>OpenCV (opencv-python)</b> — Apache 2.0</li>
               <li><b>Pillow</b> — MIT-CMU</li>
+              <li><b>PyUSB / libusb</b> — BSD-3-Clause / LGPL-2.1 (macOS / Linux USB transport)</li>
               <li><b>SANE Project</b> — Protocol reference acknowledgement (GPL v2+ / SANE exception)</li>
             </ul>
             <p style="color:#9ca7b8;">전체 라이선스 및 고지 문서는 배포 패키지의 <code>LICENSE</code>, <code>NOTICE</code>, <code>THIRD_PARTY_LICENSES.md</code> 파일을 참고하세요.</p>

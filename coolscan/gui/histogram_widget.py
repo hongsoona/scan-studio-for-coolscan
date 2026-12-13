@@ -2,12 +2,15 @@
 """Real-time RGB / Luminance Histogram widget for Scan Studio for coolscan."""
 from __future__ import annotations
 
+import sys
 from typing import Optional
 
 import numpy as np
 from PyQt5.QtCore import QPointF, QRectF, Qt
 from PyQt5.QtGui import QColor, QFont, QPainter, QPainterPath, QPen
 from PyQt5.QtWidgets import QSizePolicy, QWidget
+
+_UI_FONT = "Apple SD Gothic Neo" if sys.platform == "darwin" else "Malgun Gothic"
 
 
 class HistogramWidget(QWidget):
@@ -118,7 +121,7 @@ class HistogramWidget(QWidget):
 
         if not self._has_data or self._hist_luma is None:
             p.setPen(QColor("#64748b"))
-            p.setFont(QFont("Malgun Gothic", 9))
+            p.setFont(QFont(_UI_FONT, 9))
             p.drawText(plot, Qt.AlignCenter, "히스토그램 데이터 없음")
             return
 
@@ -153,6 +156,6 @@ class HistogramWidget(QWidget):
 
         footer = QRectF(outer.left() + 6.0, outer.bottom() - footer_h - 1.0, outer.width() - 12.0, footer_h)
         p.setPen(QColor("#94a3b8"))
-        p.setFont(QFont("Malgun Gothic", 8))
+        p.setFont(QFont(_UI_FONT, 8))
         stats_txt = f"평균 {self._mean_val:.0f}  ·  암부 {self._shadow_pct:.1f}%  ·  명부 {self._high_pct:.1f}%"
         p.drawText(footer, Qt.AlignCenter, stats_txt)
