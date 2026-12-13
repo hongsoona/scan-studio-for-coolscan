@@ -155,7 +155,7 @@ scan-studio-for-coolscan/
   - 먼저 본인의 스캐너와 OS 환경에서 정상 동작을 충분히 확인해 보세요. 작업에 큰 도움이 되었다면 [Ko-fi (`ko-fi.com/presstheshutter`)](https://ko-fi.com/presstheshutter)를 통해 필름 한 롤 정도의 자발적 후원으로 응원해 주실 수 있습니다.
 - **무보증(AS-IS) · 여가 시간 유지보수 원칙:**
   - 본 프로젝트는 본업이 있는 1인 개발자가 여가 시간에 유지보수하는 취미 오픈소스 프로젝트이며, 법적 보증(Warranty), 기능 추가 일정(ETA) 약속, 1:1 유선/이메일 기술 지원(SLA)은 제공하지 않습니다.
-  - 버그 제보는 개인 메시지/이메일 대신 **스캐너 모델, OS, `logs/startup_diag.log` 또는 `logs/scan_debug.log`**를 포함하여 [GitHub Issues](https://github.com/presstheshutter/scan-studio-for-coolscan/issues)에 남겨 주세요.
+  - 버그 제보는 개인 메시지/이메일 대신 **스캐너 모델**, **OS**, `logs/startup_diag.log` 또는 `logs/scan_debug.log`를 포함하여 [GitHub Issues](https://github.com/presstheshutter/scan-studio-for-coolscan/issues)에 남겨 주세요.
 
 ---
 
