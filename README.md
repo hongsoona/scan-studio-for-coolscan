@@ -1,27 +1,33 @@
 # Scan Studio for coolscan
 
-실기기 검증을 마친 **Coolscan V ED (LS-50 · USB)** 및 **Coolscan 4000 ED (LS-4000 · FireWire)** 필름 스캐너와 **SA-21** 35mm 자동 필름 스트립 어댑터를 직접 제어하기 위해 Python(PyQt5)으로 제작한 독립 오픈소스 스캔·현상 워크플로우 애플리케이션입니다.
+실기기 검증을 마친 **Coolscan V ED (LS-50 · USB)**, **Coolscan 4000 ED (LS-4000 · FireWire)** 및 **Super Coolscan 5000 ED (LS-5000 · USB)** 필름 스캐너와 **SA-21** 35mm 자동 필름 스트립 어댑터를 직접 제어하기 위해 Python(PyQt5)으로 제작한 독립 오픈소스 스캔·현상 워크플로우 애플리케이션입니다.
 
-레거시 드라이버 의존성 없이 SANE `coolscan3` 프로토콜 참조를 바탕으로 Windows 네이티브 `usbscan.sys` / `scsiscan.sys`를 통해 표준 SCSI CDB 및 스캐너 제어 커맨드를 직접 전송합니다.
+레거시 드라이버 의존성 없이 SANE `coolscan3` 프로토콜 참조를 바탕으로 Windows 네이티브 `usbscan.sys` / `scsiscan.sys` 및 macOS `PyUSB` + `libusb-1.0` Raw SCSI over USB 경로를 통해 표준 SCSI CDB 및 스캐너 제어 커맨드를 직접 전송합니다.
 
 ---
 
 ## 주요 기능
 
-- **통스트립 연속 프리뷰 (97 DPI 고속 스캔):**
-  - SA-21에 필름 삽입 시 자동 감지(TUR 폴링) 후 6컷 전체 파노라마를 한 번에 연속 스캔(`scan_kind=0x02`)합니다. (`LS-50` 전용 97 DPI 패딩 디코더 및 슬롯별 순차 프리뷰 자동 폴백 지원)
+- **통스트립 연속 프리뷰 (97 DPI 고속 스캔) 및 자동 프레임 정렬:**
+  - SA-21에 필름 삽입 시 자동 감지(TUR 폴링) 후 6컷 전체 파노라마를 한 번에 연속 스캔(`scan_kind=0x02`)합니다. (`LS-50` / `LS-5000` 전용 97 DPI 패딩 디코더 및 슬롯별 순차 프리뷰 자동 폴백 지원)
+  - 스트립 오른쪽 끝의 긴 빈 여백을 자동 정리(`y_mm=0` 및 `px/mm` 불변 유지)하며, 컷 간 어두운 경계선을 분석해 프레임 박스를 피치 중앙에 대칭 정렬하는 **`자동 위치 맞춤`**(35mm 6컷 `38.0 mm` 및 XPan 3컷 `66.5 mm` 피치, 네거티브·슬라이드 포지티브 Dmax 경계 지원)을 제공합니다.
   - 스트립 캔버스 확대/축소율 표시, 컷 추가/삭제, 단일 패스 최대 길이(`37.84 mm`) 가드 및 TX-1 등 선단 여백이 짧은 필름을 위한 선택형 **`선단 보강`** 옵션(`hw_y=0` 선단 추가 스캔 병합)을 제공합니다.
-- **단일 패스 · 무이음새 파노라마 고해상도 스캔 (최대 4000 DPI · 14-bit):**
-  - `400 / 500 / 666 / 800 / 1000 / 1333 / 2000 / 4000 DPI` 하드웨어 네이티브 해상도와 최대 원샷 스캔 영역(`5959 × 3946 px` / `37.84 × 25.06 mm`)을 단일 패스로 스캔합니다.
-  - **`파노라마 모드` (`XPan 65mm` 프리셋 등 최대 `100 mm`):** `37.84 mm`를 넘는 와이드 포맷은 자동 오버랩 타일 분할 스캔 후 2D 상호상관 정합·이음새 블렌딩(`coolscan/panorama.py`) 및 정지 스캔라인 감지기(`detect_frozen_scanlines`)로 무이음새 합성합니다.
-  - 멀티라인 청크 `READ(0x28)` 전송 및 **USB `IOCTL_CANCEL_IO` / FireWire `FILE_FLAG_OVERLAPPED` + `CancelIoEx`** 기반 즉시 작업 중단 및 `0x05/2C/00` 자동 복구를 지원합니다.
+- **단일 패스 · 무이음새 파노라마 고해상도 스캔 (최대 4000 DPI · 14-bit / 16-bit):**
+  - `400 / 500 / 666 / 800 / 1000 / 1333 / 2000 / 4000 DPI` 하드웨어 네이티브 해상도와 최대 원샷 스캔 영역(`5959 × 3946 px` / `37.84 × 25.06 mm`)을 단일 패스로 스캔합니다. (**`LS-5000` 네이티브 16-bit** 출력, `LS-50` / `LS-4000` 14-bit 출력 지원)
+  - **`파노라마 모드` (`XPan 65mm` 프리셋 · `66.5 mm` 피치 등 최대 `100 mm`):** `37.84 mm`를 넘는 와이드 포맷은 자동 오버랩 타일 분할 스캔 후 2D 상호상관 정합·이음새 블렌딩(`coolscan/panorama.py`) 및 정지 스캔라인 감지기(`detect_frozen_scanlines`)로 무이음새 합성합니다.
+  - 멀티라인 청크 `READ(0x28)` 전송 및 **Windows USB `IOCTL_CANCEL_IO` / FireWire `FILE_FLAG_OVERLAPPED` + `CancelIoEx` / macOS `libusb` 협조적 취소** 기반 즉시 작업 중단 및 `0x05/2C/00` 자동 복구를 지원합니다.
 - **SA-21 슬롯 경계 안전 제어 및 Y 오프셋 보정:**
-  - `SET BOUNDARY (0x2A/0x88)` 6슬롯 구조(`6000 MUD` 단위) 및 `0x8F` 프레임 이송 테이블을 일원화해, `LS-50`·`LS-4000` 양 기종에서 단일·파노라마·자동 Y보정 좌표 정합과 `0x02/04/02` 초기화·배출 자동 복구를 제공합니다.
-  - **토글형 자동 Y 오프셋 보정 (`프리뷰 시 자동 Y보정`):** 저해상도 프로브 교차상관으로 스트립 Y 오프셋(mm)을 자동 측정·적용합니다.
+  - `SET BOUNDARY (0x2A/0x88)` 6슬롯 구조(`6000 MUD` 단위) 및 `0x8F` 프레임 이송 테이블을 일원화해, `LS-50`·`LS-4000`·`LS-5000` 전 기종에서 단일·파노라마·자동 Y보정 좌표 정합과 `0x02/04/02` 초기화·배출 자동 복구를 제공합니다.
+  - **기본 활성 자동 Y 오프셋 보정 (`프리뷰 시 자동 Y보정`):** 통스트립 프리뷰 직후 저해상도 프로브(`LS-5000` 400 DPI / `LS-50`·`LS-4000` 200 DPI) 교차상관과 모델별 오버뷰 라인 피치(`LS-5000` 전용 `LS5000_OVERVIEW_LINE_PITCH_MUD`)로 현재 스트립 삽입 오프셋(mm)을 자동 측정·적용합니다.
   - **수동 미세조정 & 빠른 프레임 프리뷰(미저장):** 모델별 `Y보정(mm)` UI 설정(구버전 `LS-4000` 설정 스키마 v2 자동 마이그레이션 포함)과 400 DPI 1패스 미저장 구도 확인 프리뷰(`선택 프레임 빠른 프리뷰`)를 지원합니다.
 - **하드웨어 오토포커스(AF) · 자동 노출(AE) · 멀티샘플링:**
   - 프레임 중심 좌표 기반 광학 오토포커스(`0xE0/0xA0` + `0xC1`)와 중앙 30% 영역 측광 기반 RGB 채널별 자동 노출(`scan_kind=0x40`)을 지원합니다.
-  - **Coolscan 4000 ED (`LS-4000`)**에서 `1x / 2x / 4x / 8x / 16x` 반복 스캔 평균화(메모리 절감형 `uint32` 누적)로 암부 노이즈를 저감합니다.
+  - **Coolscan 4000 ED (`LS-4000`)** 및 **Super Coolscan 5000 ED (`LS-5000`)**에서 `1x / 2x / 4x / 8x / 16x` 반복 스캔 평균화(메모리 절감형 `uint32` 누적)로 암부 노이즈를 저감합니다.
+- **노리츠(Noritsu) 스타일 컷별 CMY·D · 회전 워크플로우 & `스트립 컬러,노출 잠금`:**
+  - **컷별 CMY·D 색·농도 및 회전 보정:** Tab 2의 3×3 노리츠 CMY·D 키패드·실시간 상태 배지 및 키보드 단축키(`1~9`: 1스텝, `Shift+1~9`: 5스텝, `2`: CMY·D 초기화)와 Tab 1 스트립 캔버스 하단의 컴팩트 컷별 CMY·D·회전 바를 양방향 연동합니다. Tab 1 스트립 썸네일 위에 컷별 보정 오버레이·`SLD`·회전 배지가 실시간 표시되며, 프리뷰/스캔 완료 컷을 더블클릭하면 즉시 Tab 2로 이동합니다.
+  - **Tab 1 / Tab 2 양방향 동기화 `스트립 컬러,노출 잠금`:**
+    - **ON:** 통스트립 프리뷰에서 추출한 필름 베이스·농도·화이트밸런스 기준(`locked_calibration`)과 하드웨어 RGB 노출(AE)을 빠른 프리뷰, 개별 스캔, IR 먼지 복원 농도 경로(`density_f32`) 및 일괄 자동 저장 전체에 동일하게 고정합니다.
+    - **OFF:** 각 컷별 자동 노출 및 개별 자동 현상을 적용하며, Tab 1 통스트립 썸네일에서도 각 컷의 개별 자동 보정 결과를 실시간으로 확인할 수 있습니다.
 - **IR v3 적외선 먼지·스크래치 자동 복원:**
   - 컬러 필름 스캔 시 적외선 채널(Window ID 9)을 동시 수신하며, 다중 각도 방향성 릿지(Directional Ridge) 검출 + 이중 경로 히스테리시스 + C-41 크로스토크 보정 + `64×64` 서브타일 Telea 인페인팅 및 국소 상관 그레인 합성으로 먼지와 미세·장거리 스크래치를 자동 복원합니다(은염 흑백 필름 자동 우회).
   - 민감도 무관 IR 분석 캐시와 `진단용 Raw RGB+IR 16-bit 덤프(raw_ir_dump)` 옵션을 제공합니다.
@@ -37,10 +43,13 @@
 ## 지원 기기 및 어댑터 (실기 검증 대상)
 
 - **검증된 스캐너 모델:**
-  - **Coolscan V ED** (`LS-50`, USB)
-  - **Coolscan 4000 ED** (`LS-4000`, FireWire / IEEE 1394)
-- **인터페이스:** FireWire / IEEE 1394 (`scsiscan.sys` SBP-2 Raw SCSI) 및 USB (`usbscan.sys` 벌크/패킷 Raw SCSI)
-- **필름 어댑터:** **SA-21** (35mm 스트립 자동 급지, 2~6컷)
+  - **Coolscan V ED** (`LS-50`, USB — Windows / macOS)
+  - **Coolscan 4000 ED** (`LS-4000`, FireWire / IEEE 1394 — Windows)
+  - **Super Coolscan 5000 ED** (`LS-5000`, USB — macOS / Windows)
+- **인터페이스:**
+  - **Windows:** FireWire / IEEE 1394 (`scsiscan.sys` SBP-2 Raw SCSI) 및 USB (`usbscan.sys` 벌크/패킷 Raw SCSI)
+  - **macOS:** USB (`PyUSB` + `libusb-1.0` Raw SCSI over USB)
+- **필름 어댑터:** **SA-21** (35mm 스트립 자동 급지, 2~6컷 / XPan 2~3컷)
 
 ---
 
@@ -62,6 +71,8 @@ Python이나 개발 환경을 설치하지 않은 경우에도 **GitHub Releases
 
 ## 설치, 실행 및 빌드 (소스 실행)
 
+### Windows
+
 ```bash
 pip install -r requirements.txt
 python main.py
@@ -69,6 +80,19 @@ python main.py
 
 - **Windows 간편 실행:** `run_scan_studio.bat`
 - **단일 실행 파일(`.exe`) 빌드:** `build_exe.bat` (PyInstaller 기반 경량 빌드 → `dist\ScanStudioForCoolscan_v1.1.0.exe`, PE 버전 정보 및 VC++ 런타임 DLL 자동 삽입)
+
+### macOS (USB 스캐너: LS-5000 / LS-50)
+
+```bash
+brew install libusb
+pip install -r requirements.txt
+./run_scan_studio_macos.sh
+```
+
+- **macOS 단독 앱 번들(`.app`) 빌드:** `./build_macos.sh` (PyInstaller 기반 빌드 → `dist/ScanStudioForCoolscan.app`, `libusb-1.0.dylib` 및 사용자 매뉴얼 자동 번들링)
+
+### 문서 및 변경 이력
+
 - **인터랙티브 사용자 매뉴얼:** [USER_MANUAL.html](USER_MANUAL.html) (브라우저에서 바로 여는 오프라인 UI·Y보정·IR·Tab 2 가이드)
 - **변경 이력:** 버전별 업데이트 내역은 [ChangeLog.txt](ChangeLog.txt)를 참고하세요.
 
@@ -82,10 +106,12 @@ scan-studio-for-coolscan/
 │   └── release.yml              # 태그(v*) 푸시 시 Windows EXE 자동 빌드·릴리즈 워크플로우
 ├── main.py                      # 애플리케이션 진입점 (PyQt5)
 ├── run_scan_studio.bat          # Windows 간편 실행 스크립트
-├── build_exe.bat                # PyInstaller 단일 실행 파일 빌드 스크립트
+├── run_scan_studio_macos.sh     # macOS 간편 실행 스크립트 (libusb 경로 자동 탐색)
+├── build_exe.bat                # Windows PyInstaller 단일 실행 파일 빌드 스크립트
+├── build_macos.sh               # macOS PyInstaller .app 번들 빌드 스크립트
 ├── build_version_info.py        # Windows PE 버전 메타데이터(VSVersionInfo) 생성기
-├── requirements.txt             # Python 의존성 패키지 목록 (PyQt5, numpy, opencv-python-headless, Pillow)
-├── AGENTS.md                    # LS-50 / LS-4000 양 기종 호환 및 회귀 검증 개발 지침
+├── requirements.txt             # Python 의존성 패키지 목록 (PyQt5, numpy, opencv-python-headless, Pillow, 비Windows용 pyusb)
+├── AGENTS.md                    # LS-50 / LS-4000 / LS-5000 전 기종 및 Windows/macOS 호환·회귀 검증 개발 지침
 ├── LICENSE                      # GNU General Public License v3.0 (GPL-3.0-or-later)
 ├── NOTICE                       # 프로젝트 저작권 및 독립 프로젝트 고지
 ├── THIRD_PARTY_LICENSES.md      # 서드파티 오픈소스 라이선스 고지
@@ -95,11 +121,12 @@ scan-studio-for-coolscan/
 │   ├── __init__.py              # 공개 API 내보내기
 │   ├── scanner.py               # CoolscanScanner 고수준 SCSI/Vendor 제어, Y 보정 및 스캔 엔진
 │   ├── panorama.py              # 다중 타일 파노라마 플래너, 2D 스티칭 및 정지 스캔라인 감지기
-│   ├── transport.py             # 전송 계층 추상화 및 자동 기기 탐색
+│   ├── transport.py             # 전송 계층 추상화 및 플랫폼별 자동 기기 탐색
 │   ├── scsi_transport.py        # Windows scsiscan.sys FireWire/SBP-2 OVERLAPPED SCSI CDB 전송
 │   ├── usb_transport.py         # Windows usbscan.sys USB 벌크/패킷 전송 및 512B 패딩 처리
+│   ├── libusb_transport.py      # macOS/비Windows PyUSB + libusb-1.0 Raw SCSI over USB 전송
 │   ├── sense_codes.py           # SCSI Sense Key / ASC / ASCQ 디코더
-│   ├── processing.py            # 필름 현상, IR v3 방향성 릿지 먼지/스크래치 복원 및 Raw IR 덤프
+│   ├── processing.py            # 필름 현상, 스트립 잠금 보정, IR v3 방향성 릿지 먼지/스크래치 복원 및 Raw IR 덤프
 │   ├── simulator.py             # 실기기 없는 환경용 스캐너 시뮬레이터
 │   └── gui/
 │       ├── __init__.py          # GUI 패키지 초기화
@@ -107,7 +134,7 @@ scan-studio-for-coolscan/
 │       ├── strip_canvas.py      # 통스트립 파노라마 캔버스 및 프레임 영역 편집기
 │       └── histogram_widget.py  # 실시간 히스토그램 위젯
 ├── tests/
-│   └── test_panorama.py         # LS-50 / LS-4000 모의 하드웨어 프로토콜, 파노라마 및 GUI 회귀 테스트
+│   └── test_panorama.py         # LS-50 / LS-4000 / LS-5000 모의 하드웨어 프로토콜, 파노라마 및 GUI 회귀 테스트
 └── logs/
     └── scan_debug.log           # SET WINDOW / SCAN / 모터 좌표 / IR 진단 텔레메트리 로그
 ```
@@ -124,4 +151,4 @@ scan-studio-for-coolscan/
 
 ## 상표권 및 비공식 프로젝트 고지 (Disclaimer)
 
-본 소프트웨어는 독립적으로 개발된 오픈소스 프로젝트이며, 어떠한 스캐너 제조사와도 제휴, 후원 또는 보증 관계가 없습니다. 본 문서 및 소프트웨어에 언급된 제품명 및 모델명(`Coolscan V ED`, `LS-50`, `Coolscan 4000 ED`, `LS-4000`, `SA-21` 등)은 각 소유자의 상표 또는 제품 식별 명칭이며, 오직 하드웨어 호환성 식별 목적으로만 사용됩니다.
+본 소프트웨어는 독립적으로 개발된 오픈소스 프로젝트이며, 어떠한 스캐너 제조사와도 제휴, 후원 또는 보증 관계가 없습니다. 본 문서 및 소프트웨어에 언급된 제품명 및 모델명(`Coolscan V ED`, `LS-50`, `Coolscan 4000 ED`, `LS-4000`, `Super Coolscan 5000 ED`, `LS-5000`, `SA-21` 등)은 각 소유자의 상표 또는 제품 식별 명칭이며, 오직 하드웨어 호환성 식별 목적으로만 사용됩니다.
