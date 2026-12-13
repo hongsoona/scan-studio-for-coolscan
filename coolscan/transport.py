@@ -159,7 +159,7 @@ def create_transport(
     devices = discover_all_scanners()
     if not devices:
         raise TransportError(
-            "연결된 Coolscan 스캐너(V ED / 5000 ED USB / 4000 ED FireWire)를 찾지 못했습니다. 전원 및 케이블 연결을 확인해 주세요.",
+            "연결된 Coolscan 스캐너(V ED / 5000 ED USB / 4000 ED · 9000 ED FireWire)를 찾지 못했습니다. 전원 및 케이블 연결을 확인해 주세요.",
             disconnected=True,
         )
     return create_transport(summary=devices[0])

@@ -14,7 +14,7 @@ SENSE_KEYS = {
     0x0B: ("ABORTED COMMAND", "명령 중단됨"),
 }
 
-# Known SCSI + Coolscan (LS-50 / LS-4000) ASC/ASCQ table
+# Known SCSI + Coolscan (LS-50 / LS-4000 / LS-5000 / LS-9000) ASC/ASCQ table
 ASC_TABLE: dict[tuple[int, int], tuple[str, str]] = {
     (0x00, 0x00): ("No additional sense information", "정상 대기 중"),
     (0x04, 0x00): ("Logical unit not ready, cause not reportable", "스캐너 준비 안 됨"),
@@ -35,6 +35,8 @@ ASC_TABLE: dict[tuple[int, int], tuple[str, str]] = {
     (0x3B, 0x00): ("Sequential positioning error", "필름 이송(피드) 위치 오류"),
     (0x3B, 0x0D): ("Medium destination element full", "필름 이송 경로 막힘"),
     (0x3B, 0x0E): ("Medium source element empty", "급지할 필름이 감지되지 않음"),
+    (0x3F, 0x03): ("Inquiry data has changed", "스캐너 구성/홀더 정보 변경됨 (VPD 갱신 필요)"),
+    (0x3F, 0x04): ("Component device attached", "필름 홀더 또는 어댑터가 장착됨"),
     (0x53, 0x00): ("Media load or eject failed", "SA-21 필름 급지(Load) 또는 배출(Eject) 실패 — 롤러 미끄러짐/광학센서 미감지/필름 끝단 말림 가능성 높음"),
     (0x53, 0x01): ("Unload tape failure", "필름 배출(Eject) 실패 — 내부에 필름이 걸려 있는지 확인 필요"),
     (0x53, 0x02): ("Medium removal prevented", "필름 배출 잠금 상태"),

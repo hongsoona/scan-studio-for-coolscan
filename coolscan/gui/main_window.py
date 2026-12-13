@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Main PyQt5 Studio window for Scan Studio for coolscan (V ED / 5000 ED / 4000 ED / SA-21)."""
+"""Main PyQt5 Studio window for Scan Studio for coolscan (V ED / 5000 ED / 4000 ED / 9000 ED)."""
 from __future__ import annotations
 
 from collections import OrderedDict
@@ -361,24 +361,28 @@ class ScanWorker(QThread):
 
     def _run_locked(self) -> None:
         try:
+            adapter_lbl = self.scanner.display_adapter_name()
             if self.action == "diagnostics":
-                self._emit_prog(0.1, "스캐너 & SA-21 연결 확인 중...")
+                self._emit_prog(0.1, f"스캐너 & {adapter_lbl} 연결 확인 중...")
                 snap = self.scanner.collect_diagnostics()
                 self.diagnosticsReady.emit(snap)
                 self._emit_prog(1.0, "진단 완료")
                 self.finishedTask.emit(self.action, True, "스캐너 연결 및 상태 확인 완료", None)
 
             elif self.action == "eject":
-                self._emit_prog(0.2, "SA-21 필름 배출 중...")
+                self._emit_prog(0.2, f"{adapter_lbl} 필름 배출 중...")
                 self.scanner.eject_film(cancel_event=self.cancel_event)
                 self._emit_prog(1.0, "배출 완료")
-                self.finishedTask.emit(self.action, True, "필름을 SA-21에서 배출했습니다.", None)
+                self.finishedTask.emit(self.action, True, f"필름을 {adapter_lbl}에서 배출했습니다.", None)
 
             elif self.action == "strip_overview":
                 dpi = int(self.scan_cfg.get("overview_dpi", 100))
                 length_mm = float(self.scan_cfg.get("strip_length_mm", 232.0))
                 height_mm = float(
-                    self.scan_cfg.get("strip_height_mm", getattr(self.scanner, "max_x_mm", 25.06))
+                    self.scan_cfg.get(
+                        "strip_height_mm",
+                        getattr(self.scanner, "strip_height_mm", getattr(self.scanner, "max_x_mm", 25.06)),
+                    )
                 )
                 auto_y_cal = bool(self.scan_cfg.get("auto_y_calibrate", False))
                 prepend_lead = bool(self.scan_cfg.get("prepend_lead", False))
@@ -433,20 +437,26 @@ class ScanWorker(QThread):
             elif self.action == "preview_frame":
                 box = self.frames[0]
                 lock_exposure = bool(self.scan_cfg.get("lock_exposure", False))
-                res = self.scanner.scan_window(
-                    x_mm=box.x_mm,
-                    y_mm=box.y_mm,
-                    w_mm=box.height_mm,
-                    h_mm=box.length_mm,
-                    dpi=400,
-                    bit_depth=14,
-                    include_ir=False,
-                    autofocus_first=False,
-                    multisampling=1,
-                    cancel_event=self.cancel_event,
-                    progress_cb=self._emit_prog,
-                    skip_ae=lock_exposure,
-                )
+                is_ls9000 = getattr(getattr(self.scanner, "profile", None), "model_key", "") == "LS-9000"
+                min_x_dpi = int(getattr(getattr(self.scanner, "profile", None), "min_x_dpi", 100) or 100)
+                preview_dpi = max(400, min_x_dpi)
+                scan_kwargs: dict[str, Any] = {
+                    "x_mm": box.x_mm,
+                    "y_mm": box.y_mm,
+                    "w_mm": box.height_mm,
+                    "h_mm": box.length_mm,
+                    "dpi": preview_dpi,
+                    "bit_depth": 14,
+                    "include_ir": False,
+                    "autofocus_first": False,
+                    "multisampling": 1,
+                    "cancel_event": self.cancel_event,
+                    "progress_cb": self._emit_prog,
+                    "skip_ae": lock_exposure,
+                }
+                if is_ls9000:
+                    scan_kwargs["fast_preview"] = True
+                res = self.scanner.scan_window(**scan_kwargs)
                 self.framePreviewed.emit(box.index, res, float(box.length_mm))
                 self._emit_prog(1.0, "빠른 프리뷰 완료")
                 self.finishedTask.emit(
@@ -948,7 +958,7 @@ class CoolscanMainWindow(QMainWindow):
         parent: Optional[QWidget] = None,
     ):
         super().__init__(parent)
-        self.setWindowTitle(f"Scan Studio for coolscan v{__version__} (V ED · 5000 ED · 4000 ED · SA-21)")
+        self.setWindowTitle(f"Scan Studio for coolscan v{__version__} (V ED · 5000 ED · 4000 ED · 9000 ED)")
         self.resize(1340, 840)
         self.setStyleSheet(DARK_STYLESHEET)
 
@@ -992,6 +1002,7 @@ class CoolscanMainWindow(QMainWindow):
         self._strip_show_positive = True
         self._strip_len_mm = 232.0
         self._strip_height_mm = 25.06
+        self._active_ls9000_preset: Optional[str] = None
 
         # Per-frame cached raw scans, lightweight Tab 2 proxies, and render parameters
         self._scanned_frames: dict[int, ScanResult] = {}
@@ -1044,6 +1055,7 @@ class CoolscanMainWindow(QMainWindow):
         self._sync_y_offset_ui_for_scanner()
         self._sync_dev_controls_from_params(self._default_params)
         self._update_multisampling_ui()
+        self._sync_ls9000_ui(auto_apply_holder_preset=False)
 
         if initial_simulation:
             self._chk_sim.setChecked(True)
@@ -1086,7 +1098,7 @@ class CoolscanMainWindow(QMainWindow):
         self._combo_scanner = QComboBox()
         self._combo_scanner.setMinimumWidth(140)
         self._combo_scanner.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
-        self._combo_scanner.setToolTip("연결된 Coolscan 스캐너(USB V ED · 5000 ED / FireWire 4000 ED)를 선택합니다.")
+        self._combo_scanner.setToolTip("연결된 Coolscan 스캐너(USB V ED · 5000 ED / FireWire 4000 ED · 9000 ED)를 선택합니다.")
         self._combo_scanner.currentIndexChanged.connect(self._on_scanner_selected)
         tb_lay.addWidget(self._combo_scanner, stretch=1)
 
@@ -1097,7 +1109,7 @@ class CoolscanMainWindow(QMainWindow):
 
         self._chk_auto_preview = QCheckBox("자동 프리뷰")
         self._chk_auto_preview.setChecked(True)
-        self._chk_auto_preview.setToolTip("SA-21에 필름 삽입이 감지되면 자동으로 100 DPI 통스트립 프리뷰를 실행합니다.")
+        self._chk_auto_preview.setToolTip("필름 또는 홀더 삽입이 감지되면 자동으로 전체 프리뷰를 실행합니다.")
         tb_lay.addWidget(self._chk_auto_preview)
 
         self._chk_sim = QCheckBox("시뮬레이션")
@@ -1271,6 +1283,42 @@ class CoolscanMainWindow(QMainWindow):
         self._btn_all_r.clicked.connect(lambda: self._nudge_all(0.5))
         row1b.addWidget(self._btn_all_r)
         lay.addLayout(row1b)
+
+        # Action row 1c: LS-9000 Medium-Format & Holder Layout Presets (visible when LS-9000 is active)
+        self._ls9000_preset_bar = QWidget()
+        row1c = QHBoxLayout(self._ls9000_preset_bar)
+        row1c.setContentsMargins(0, 0, 0, 0)
+        row1c.setSpacing(4)
+        self._lbl_ls9000_holder = QLabel("LS-9000 홀더: SL-1")
+        self._lbl_ls9000_holder.setStyleSheet(
+            "color: #93c5fd; font-weight: bold; padding: 2px 6px; "
+            "background-color: #162033; border: 1px solid #2b3d59; border-radius: 4px;"
+        )
+        row1c.addWidget(self._lbl_ls9000_holder)
+
+        self._ls9000_preset_btns: list[QPushButton] = []
+        ls9000_presets = [
+            ("6×4.5 (4컷)", "mf_645", "FH-869S/G/GR 중형 6×4.5 (43.5×56mm · 4컷)"),
+            ("6×6 (3컷)", "mf_66", "FH-869S/G/GR 중형 6×6 (58.5×56mm · 3컷)"),
+            ("6×7 (2컷)", "mf_67", "FH-869S/G/GR 중형 6×7 (71×56mm · 2컷)"),
+            ("6×8 (2컷)", "mf_68", "FH-869S/G/GR 중형 6×8 (78×56mm · 2컷)"),
+            ("6×9 (2컷)", "mf_69", "FH-869S/G/GR 중형 6×9 (83.6×56mm · 2컷)"),
+            ("P27 (56×24, 7컷)", "mf_p27", "핫셀블라드 P27 포맷 (FH-869S/G/GR · 56.9×24.0mm · 피치 25.7mm · 최대 7컷)"),
+            ("612 (2타일)", "mf_612", "FH-869 중형 6×12 파노라마 (56×114mm · 2타일 자동 병합, 겹침 ~22mm)"),
+            ("617 (3타일)", "mf_617", "FH-869 중형 6×17 파노라마 (56×170mm · 3타일 자동 병합, 겹침 ~20mm)"),
+            ("FH-835S (12컷)", "fh835s_12", "FH-835S 35mm 스트립 6컷×2줄 = 12컷 (25.4×37.5mm)"),
+            ("FH-835M (5컷)", "fh835m_5", "FH-835M 35mm 마운트 슬라이드 5컷"),
+        ]
+        for p_label, p_key, p_tip in ls9000_presets:
+            pbtn = QPushButton(p_label)
+            pbtn.setStyleSheet("padding: 4px 5px;")
+            pbtn.setToolTip(p_tip)
+            pbtn.clicked.connect(lambda _=False, k=p_key: self._apply_ls9000_preset(k))
+            row1c.addWidget(pbtn)
+            self._ls9000_preset_btns.append(pbtn)
+        row1c.addStretch(1)
+        self._ls9000_preset_bar.setVisible(False)
+        lay.addWidget(self._ls9000_preset_bar)
 
         # Action row 2: Start Offset, Pitch, Frame Length, Y-Offset & Relayout
         row2 = QHBoxLayout()
@@ -1824,6 +1872,7 @@ class CoolscanMainWindow(QMainWindow):
             self._strip_grade_bar,
             self._frame_list,
             *self._preset_btns,
+            *self._ls9000_preset_btns,
         ):
             w.setEnabled(not busy)
         self._btn_cancel.setEnabled(busy)
@@ -1848,7 +1897,7 @@ class CoolscanMainWindow(QMainWindow):
                 self._combo_multisampling.setCurrentIndex(idx if idx >= 0 else 0)
                 self._combo_multisampling.setEnabled(not self._is_busy)
                 self._combo_multisampling.setToolTip(
-                    "동일 영역을 여러 번 스캔해 평균화하여 암부 노이즈를 줄입니다 (LS-5000 ED / LS-4000 ED 지원 · 프리뷰는 1x 유지)."
+                    "동일 영역을 여러 번 스캔해 평균화하여 암부 노이즈를 줄입니다 (LS-9000 ED / LS-5000 ED / LS-4000 ED 지원 · 프리뷰는 1x 유지)."
                 )
             else:
                 idx_1x = self._combo_multisampling.findData(1)
@@ -1856,7 +1905,7 @@ class CoolscanMainWindow(QMainWindow):
                     self._combo_multisampling.setCurrentIndex(idx_1x)
                 self._combo_multisampling.setEnabled(False)
                 self._combo_multisampling.setToolTip(
-                    "LS-5000 ED / LS-4000 ED 지원 기능입니다. 현재 장치에서는 1x로 고정됩니다."
+                    "LS-9000 ED / LS-5000 ED / LS-4000 ED 지원 기능입니다. 현재 장치에서는 1x로 고정됩니다."
                 )
         finally:
             self._combo_multisampling.blockSignals(False)
@@ -1894,14 +1943,19 @@ class CoolscanMainWindow(QMainWindow):
                     f"파노라마 프레임 가로 길이 (단일 패스 {single_max:.2f} mm 초과 시 자동 멀티타일 병합 · 최대 {pano_max:.2f} mm)"
                 )
             else:
-                self._spin_flen.setRange(14.0, 50.0)
+                single_hi = max(50.0, single_max + 2.0) if single_max > 40.0 else 50.0
+                self._spin_flen.setRange(14.0, single_hi)
                 self._spin_flen.setToolTip(
                     f"프레임 가로 길이 (단일 패스 최대 {single_max:.2f} mm · 초과 지정은 '파노라마 모드' 체크)"
                 )
             self._spin_flen.blockSignals(False)
         if hasattr(self, "_spin_pitch"):
             self._spin_pitch.blockSignals(True)
-            self._spin_pitch.setRange(15.0, 110.0 if pano_on else 45.0)
+            if pano_on:
+                pitch_hi = max(110.0, pano_max + 10.0)
+            else:
+                pitch_hi = max(45.0, single_max + 12.0) if single_max > 40.0 else 45.0
+            self._spin_pitch.setRange(15.0, pitch_hi)
             self._spin_pitch.blockSignals(False)
 
     def _start_worker(self, action: str, frames: Optional[list[FrameBox]] = None, cfg: Optional[dict] = None) -> None:
@@ -1996,11 +2050,12 @@ class CoolscanMainWindow(QMainWindow):
         self._last_film_ready = None
         self._pending_auto_preview = False
         self._connected_product = ""
-        self._connected_adapter = "SA-21"
+        self._connected_adapter = self._active_scanner().display_adapter_name()
         self._clear_film_session_state()
         self._sync_panorama_limits()
         self._sync_y_offset_ui_for_scanner()
         self._update_multisampling_ui()
+        self._sync_ls9000_ui(auto_apply_holder_preset=False)
         if was_polling and self._enable_film_watch:
             self._poll_timer.start()
 
@@ -2023,12 +2078,13 @@ class CoolscanMainWindow(QMainWindow):
         self._last_film_ready = None
         self._pending_auto_preview = False
         self._connected_product = ""
-        self._connected_adapter = "SA-21"
+        self._connected_adapter = self._active_scanner().display_adapter_name()
         self._active_scanner().clear_exposure_cache()
         self._clear_film_session_state()
         self._sync_panorama_limits()
         self._sync_y_offset_ui_for_scanner()
         self._update_multisampling_ui()
+        self._sync_ls9000_ui(auto_apply_holder_preset=False)
         if checked:
             self._set_status_indicator("시뮬레이션", "#22c55e", "시뮬레이션 모드 준비됨 (6컷 C-41 가상 필름)")
             self._log("[모드 전환] 시뮬레이션 스캐너 활성화 (6컷 C-41 가상 필름)")
@@ -2050,13 +2106,35 @@ class CoolscanMainWindow(QMainWindow):
         self._log("스캐너 연결 및 상태 확인 시작...")
         self._start_worker("diagnostics")
 
+    def _active_adapter_label(self) -> str:
+        adapter = str(self._connected_adapter or "").strip()
+        if adapter:
+            return adapter
+        return self._active_scanner().display_adapter_name()
+
+    def _update_window_title(self) -> None:
+        base = f"Scan Studio for coolscan v{__version__}"
+        scanner = self._active_scanner()
+        model_key = self._scanner_model_key(scanner)
+        if self._simulation_mode:
+            self.setWindowTitle(f"{base} (시뮬레이션 · SA-21)")
+            return
+        if self._connected_product:
+            adapter = self._active_adapter_label()
+            self.setWindowTitle(f"{base} ({self._connected_product} · {adapter})")
+            return
+        if model_key == "LS-9000":
+            self.setWindowTitle(f"{base} (LS-9000 ED · {self._active_adapter_label()})")
+            return
+        self.setWindowTitle(f"{base} (V ED · 5000 ED · 4000 ED · 9000 ED)")
+
     def _on_diag_clicked(self) -> None:
         self._silent_diag_failure = False
-        self._log("SA-21 정밀 진단 실행...")
+        self._log(f"{self._active_adapter_label()} 정밀 진단 실행...")
         self._start_worker("diagnostics")
 
     def _on_eject_clicked(self) -> None:
-        self._log("SA-21 필름 배출 요청...")
+        self._log(f"{self._active_adapter_label()} 필름 배출 요청...")
         self._start_worker("eject")
 
     def _update_status_badge(self, product: str, adapter_model: str, ready_sense) -> None:
@@ -2079,8 +2157,11 @@ class CoolscanMainWindow(QMainWindow):
         self._strip_cut_raw_cache.clear()
         self._frame_scanned_geom.clear()
         self._pending_scan_geom.clear()
-        self._strip_len_mm = 232.0
-        self._strip_height_mm = round(float(getattr(self._active_scanner(), "max_x_mm", 25.06)), 2)
+        self._strip_len_mm = float(getattr(self._active_scanner(), "strip_length_mm", 232.0))
+        self._strip_height_mm = round(
+            float(getattr(self._active_scanner(), "strip_height_mm", getattr(self._active_scanner(), "max_x_mm", 25.06))),
+            2,
+        )
         self._strip_canvas.set_strip_image(
             None,
             length_mm=self._strip_len_mm,
@@ -2114,7 +2195,7 @@ class CoolscanMainWindow(QMainWindow):
         if prev_ready is True and not film_ready:
             self._active_scanner().clear_exposure_cache()
             self._last_film_ready = False
-            self._log("[상태 변경] SA-21 필름이 배출(제거)되었습니다.")
+            self._log(f"[상태 변경] {self._active_adapter_label()} 필름이 배출(제거)되었습니다.")
             return
 
         is_new_insert = film_ready and (
@@ -2133,7 +2214,9 @@ class CoolscanMainWindow(QMainWindow):
             if from_diagnostics:
                 self._pending_auto_preview = True
             elif not (self._worker and self._worker.isRunning()):
-                self._log("[자동 감지] SA-21 필름 인식 → 통스트립 자동 프리뷰 시작 (100 DPI)")
+                is_ls9000 = self._scanner_model_key(self._active_scanner()) == "LS-9000"
+                ov_desc = "홀더 전체 자동 프리뷰 시작" if is_ls9000 else "통스트립 자동 프리뷰 시작 (100 DPI)"
+                self._log(f"[자동 감지] {self._active_adapter_label()} 필름 인식 → {ov_desc}")
                 self._on_scan_strip_clicked()
 
     def _on_poll_timer_tick(self) -> None:
@@ -2179,20 +2262,217 @@ class CoolscanMainWindow(QMainWindow):
 
     def _on_diagnostics_ready(self, snap: DiagnosticSnapshot) -> None:
         self._silent_diag_failure = False
+        scanner = self._active_scanner()
         self._connected_product = snap.identity.product or snap.usb.product_code or snap.usb.model_name
-        self._connected_adapter = snap.adapter.model or "SA-21"
-        self._strip_height_mm = round(float(getattr(self._active_scanner(), "max_x_mm", 25.06)), 2)
+        self._connected_adapter = snap.adapter.model or scanner.display_adapter_name()
+        self._strip_height_mm = round(
+            float(getattr(scanner, "strip_height_mm", getattr(scanner, "max_x_mm", 25.06))),
+            2,
+        )
+        if self._raw_strip_result is None:
+            self._strip_len_mm = float(getattr(scanner, "strip_length_mm", 232.0))
+            self._strip_canvas.set_strip_image(
+                None,
+                length_mm=self._strip_len_mm,
+                height_mm=self._strip_height_mm,
+            )
         self._sync_panorama_limits()
         tur_txt = "필름 준비됨" if snap.ready_sense.is_ok else snap.ready_sense.summary_ko()
         self._update_status_badge(self._connected_product, self._connected_adapter, snap.ready_sense)
         self._sync_y_offset_ui_for_scanner()
         self._update_multisampling_ui()
+        self._sync_ls9000_ui(auto_apply_holder_preset=True)
         self._log(
             f"[진단 결과] 버스={snap.usb.bus_type.upper()} ({snap.usb.device_path}) | "
             f"기기={snap.identity.product} fw={snap.identity.revision} | "
             f"어댑터={snap.adapter.description_ko} | 상태={tur_txt}"
         )
         self._handle_film_state(film_ready=snap.ready_sense.is_ok, media_changed=False, from_diagnostics=True)
+
+    def _sync_ls9000_ui(self, auto_apply_holder_preset: bool = False) -> None:
+        """Toggle LS-9000 medium-format/holder preset UI and DPI guard without affecting 35mm scanners."""
+        scanner = self._active_scanner()
+        is_ls9000 = self._scanner_model_key(scanner) == "LS-9000"
+        if hasattr(self, "_ls9000_preset_bar"):
+            self._ls9000_preset_bar.setVisible(is_ls9000)
+        if hasattr(self, "_btn_scan_strip"):
+            self._btn_scan_strip.setText(
+                "홀더 전체 프리뷰 스캔 (LS-9000)" if is_ls9000 else "통스트립 프리뷰 스캔 (100 DPI)"
+            )
+        if hasattr(self, "_btn_diag"):
+            self._btn_diag.setText("홀더/장치 진단" if is_ls9000 else "SA-21 진단")
+        self._update_window_title()
+        if not is_ls9000:
+            return
+
+        holder = self._connected_adapter or scanner.display_adapter_name()
+        single_max = self._max_single_pass_mm()
+        max_w = round(float(getattr(scanner, "strip_height_mm", getattr(scanner, "max_x_mm", 56.92))), 1)
+        if hasattr(self, "_lbl_ls9000_holder"):
+            self._lbl_ls9000_holder.setText(f"LS-9000 · {holder} ({max_w:.1f}×{single_max:.1f}mm)")
+
+        min_dpi = int(getattr(getattr(scanner, "profile", None), "min_x_dpi", 666) or 666)
+        if hasattr(self, "_combo_dpi"):
+            cur_dpi = int(self._combo_dpi.currentData() or 2000)
+            if cur_dpi < min_dpi:
+                idx_min = self._combo_dpi.findData(min_dpi)
+                if idx_min >= 0:
+                    self._combo_dpi.setCurrentIndex(idx_min)
+            self._combo_dpi.setToolTip(
+                f"LS-9000 ED 광학 최소 X 해상도는 {min_dpi} DPI입니다 (666~4000 DPI, 16-bit 네이티브)."
+            )
+
+        if auto_apply_holder_preset and self._raw_strip_result is None:
+            cur_frames = self._strip_canvas.frames
+            looks_like_35mm = (not cur_frames) or all(f.height_mm <= 26.5 for f in cur_frames)
+            if holder in ("FH-869G", "FH-869S", "FH-869GR") and looks_like_35mm:
+                self._apply_ls9000_preset("mf_66")
+            elif holder == "FH-835S" and len(cur_frames) <= 6:
+                self._apply_ls9000_preset("fh835s_12")
+            elif holder == "FH-835M" and (not cur_frames or len(cur_frames) != 5):
+                self._apply_ls9000_preset("fh835m_5")
+
+    def _apply_ls9000_preset(self, preset_key: str) -> None:
+        """Apply LS-9000 holder-specific frame layout preset (FH-869* medium format, P27, 612/617 pano, FH-835S/M)."""
+        self._active_ls9000_preset = preset_key
+        max_h = round(float(self._strip_height_mm), 2)
+        strip_len = float(self._strip_len_mm)
+
+        if preset_key in ("mf_612", "mf_617"):
+            pano_specs = {
+                "mf_612": ("612 파노라마", 114.0, 2, "~22mm"),
+                "mf_617": ("617 파노라마", 170.0, 3, "~20mm"),
+            }
+            name, flen, n_tiles, ov_txt = pano_specs[preset_key]
+            pano_cap = round(min(self._max_panorama_mm(), strip_len), 2)
+            flen = min(flen, pano_cap)
+            if hasattr(self, "_chk_panorama_mode") and not self._chk_panorama_mode.isChecked():
+                self._chk_panorama_mode.blockSignals(True)
+                self._chk_panorama_mode.setChecked(True)
+                self._chk_panorama_mode.blockSignals(False)
+            self._sync_panorama_limits()
+
+            frame_h = min(56.0, max_h)
+            x_off = round(max(0.0, (max_h - frame_h) * 0.5), 2)
+            start = round(max(0.0, (strip_len - flen) * 0.5), 2)
+            pitch = round(min(float(self._spin_pitch.maximum()), flen + 4.0), 2)
+
+            self._spin_offset.setValue(start)
+            self._spin_pitch.setValue(pitch)
+            self._spin_flen.setValue(round(flen, 2))
+            box = FrameBox(
+                index=1,
+                y_mm=start,
+                length_mm=round(flen, 2),
+                x_mm=x_off,
+                height_mm=frame_h,
+                enabled=True,
+            )
+            self._strip_canvas.set_frames([box], select_idx=0)
+            self._log(
+                f"[LS-9000 중형 파노라마] {name} ({frame_h:.1f}×{flen:.1f}mm · "
+                f"{n_tiles}타일 자동 분할·병합, 겹침 {ov_txt}, 노출/색보정 고정) 배치 완료"
+            )
+            return
+
+        if hasattr(self, "_chk_panorama_mode") and self._chk_panorama_mode.isChecked():
+            self._chk_panorama_mode.blockSignals(True)
+            self._chk_panorama_mode.setChecked(False)
+            self._chk_panorama_mode.blockSignals(False)
+        self._sync_panorama_limits()
+
+        boxes: list[FrameBox] = []
+
+        if preset_key == "fh835s_12":
+            # FH-835S: 35mm strip dual-row (6 cuts x 2 rows = 12 cuts, 25.4 x 37.5 mm)
+            flen, pitch = 37.5, 38.0
+            row_h = min(25.4, round(max(10.0, (max_h - 4.0) * 0.5), 2))
+            row1_x = round(max(0.0, (max_h - 2.0 * row_h) / 3.0), 2)
+            row2_x = round(min(max(0.0, max_h - row_h), row1_x + row_h + row1_x), 2)
+            start = 2.0
+            for rx in (row1_x, row2_x):
+                for col in range(6):
+                    y0 = round(start + col * pitch, 2)
+                    if y0 + flen > strip_len + 0.5:
+                        break
+                    boxes.append(
+                        FrameBox(
+                            index=len(boxes) + 1,
+                            y_mm=y0,
+                            length_mm=flen,
+                            x_mm=rx,
+                            height_mm=row_h,
+                            enabled=True,
+                        )
+                    )
+            self._spin_offset.setValue(start)
+            self._spin_pitch.setValue(pitch)
+            self._spin_flen.setValue(flen)
+            self._strip_canvas.set_frames(boxes, select_idx=0 if boxes else -1)
+            self._log(f"[LS-9000 프리셋] FH-835S 35mm 2줄 스트립 {len(boxes)}컷 배치 완료")
+            return
+
+        if preset_key == "fh835m_5":
+            # FH-835M: 35mm mounted slides (5 slots, 36.0 x 24.5 mm)
+            flen, pitch = 24.5, 40.0
+            slide_h = min(36.0, max_h)
+            x_off = round(max(0.0, (max_h - slide_h) * 0.5), 2)
+            start = 3.0
+            for i in range(5):
+                y0 = round(start + i * pitch, 2)
+                if y0 + flen > strip_len + 0.5:
+                    break
+                boxes.append(
+                    FrameBox(
+                        index=len(boxes) + 1,
+                        y_mm=y0,
+                        length_mm=flen,
+                        x_mm=x_off,
+                        height_mm=slide_h,
+                        enabled=True,
+                    )
+                )
+            self._spin_offset.setValue(start)
+            self._spin_pitch.setValue(pitch)
+            self._spin_flen.setValue(flen)
+            self._strip_canvas.set_frames(boxes, select_idx=0 if boxes else -1)
+            self._log(f"[LS-9000 프리셋] FH-835M 35mm 슬라이드 {len(boxes)}컷 배치 완료")
+            return
+
+        mf_specs = {
+            "mf_645": ("6×4.5", 4, 43.5, 45.5),
+            "mf_66": ("6×6", 3, 58.5, 62.5),
+            "mf_67": ("6×7", 2, 71.0, 74.5),
+            "mf_68": ("6×8", 2, 78.0, 81.5),
+            "mf_69": ("6×9", 2, 83.6, 88.0),
+            "mf_p27": ("P27 (56×24)", 7, 24.0, 27.2),
+        }
+        name, count, flen, pitch = mf_specs.get(preset_key, ("6×6", 3, 58.5, 62.5))
+        flen = min(flen, self._max_single_pass_mm())
+        frame_h = min(56.9 if preset_key == "mf_p27" else 56.0, max_h)
+        x_off = round(max(0.0, (max_h - frame_h) * 0.5), 2)
+        total_span = (count - 1) * pitch + flen
+        start = round(max(0.0, min(12.0, (strip_len - total_span) * 0.5)), 2)
+
+        self._spin_offset.setValue(start)
+        self._spin_pitch.setValue(pitch)
+        self._spin_flen.setValue(round(flen, 2))
+        for i in range(count):
+            y0 = round(start + i * pitch, 2)
+            if y0 + flen > strip_len + 0.5:
+                break
+            boxes.append(
+                FrameBox(
+                    index=len(boxes) + 1,
+                    y_mm=y0,
+                    length_mm=round(flen, 2),
+                    x_mm=x_off,
+                    height_mm=frame_h,
+                    enabled=True,
+                )
+            )
+        self._strip_canvas.set_frames(boxes, select_idx=0 if boxes else -1)
+        self._log(f"[LS-9000 중형 프리셋] {name} ({flen:.1f}×{frame_h:.1f}mm) {len(boxes)}컷 배치 완료")
 
     # --- Strip Framing Controls ---
 
@@ -2350,19 +2630,26 @@ class CoolscanMainWindow(QMainWindow):
             self._on_max_frame_length_exceeded(max_mm)
 
     def _on_max_frame_length_exceeded(self, limit_mm: float) -> None:
+        is_ls9000 = self._scanner_model_key(self._active_scanner()) == "LS-9000"
+        adapter_lbl = self._active_adapter_label()
         if self._is_panorama_mode_enabled():
+            range_desc = f"{adapter_lbl} 홀더 범위 내" if is_ls9000 else "SA-21 6슬롯 범위 내"
             QMessageBox.warning(
                 self,
                 "파노라마 길이 제한",
-                f"파노라마 최대 스캔 길이는 {limit_mm:.2f} mm입니다 (SA-21 6슬롯 범위 내).\n"
+                f"파노라마 최대 스캔 길이는 {limit_mm:.2f} mm입니다 ({range_desc}).\n"
                 f"{limit_mm:.2f} mm 이하로 지정해 주세요.",
             )
             return
+        wide_hint = (
+            "612/617 등 중형 파노라마는 상단 '파노라마 모드' 또는 612/617 프리셋을 선택해 주세요."
+            if is_ls9000
+            else "65mm XPan 등 와이드 필름은 상단 '파노라마 모드' 또는 'XPan (65mm)'를 선택해 주세요."
+        )
         QMessageBox.warning(
             self,
             "스캔 길이 제한",
-            f"일반 35mm 단일 패스 최대 스캔 길이는 {limit_mm:.2f} mm입니다.\n"
-            f"65mm XPan 등 와이드 필름은 상단 '파노라마 모드' 또는 'XPan (65mm)'를 선택해 주세요.",
+            f"단일 패스 최대 스캔 길이는 {limit_mm:.2f} mm입니다.\n{wide_hint}",
         )
 
     def _on_relayout_clicked(self, count_override: Optional[int] = None) -> None:
@@ -2561,16 +2848,23 @@ class CoolscanMainWindow(QMainWindow):
         best_score = -1e9
         best_start = float(self._spin_offset.value())
         best_pitch = base_pitch
-        gap_half_mm = 0.85 if base_pitch >= 28.0 else 0.5
-        margin_mm = 2.5 if base_pitch >= 28.0 else 1.5
+        is_mf_pitch = base_pitch >= 45.0
+        margin_mm = 2.0 if is_mf_pitch else (2.5 if base_pitch >= 28.0 else 1.5)
         min_span = (count - 1) * min(pitch_candidates) + min(flen, min(pitch_candidates))
+        start_search_cap = 22.0 if base_pitch >= 40.0 else 15.0
         max_start_search = min(
-            min(15.0, base_pitch * 0.5),
+            min(start_search_cap, base_pitch * 0.5),
             max(4.0, film_end_mm - min_span + 4.0),
             max(0.0, film_end_mm - min(flen, base_pitch)),
         )
 
         for pitch in pitch_candidates:
+            gap_half_mm = (
+                max(0.85, min(2.8, (pitch - flen) * 0.44))
+                if is_mf_pitch
+                else (0.85 if base_pitch >= 28.0 else 0.5)
+            )
+            box_pad_mm = max(0.0, 0.5 * (pitch - flen))
             for start in np.arange(0.0, max_start_search + 0.01, 0.2):
                 boundary_vals: list[float] = []
                 interior_vals: list[float] = []
@@ -2585,13 +2879,26 @@ class CoolscanMainWindow(QMainWindow):
                         break
                     valid_frames += 1
                     # 프레임 내부(경계 제외) 콘텐츠 점수 및 빈 여백 페널티
-                    i0 = max(0, min(w - 1, int(round((fy0 + margin_mm) * px_per_mm))))
-                    i1 = max(i0 + 1, min(w, int(round((min(fy1, film_end_mm) - margin_mm) * px_per_mm))))
+                    box_y0 = fy0 + box_pad_mm
+                    box_y1 = min(fy1 - box_pad_mm, film_end_mm)
+                    i0 = max(0, min(w - 1, int(round((box_y0 + margin_mm) * px_per_mm))))
+                    i1 = max(i0 + 1, min(w, int(round((box_y1 - margin_mm) * px_per_mm))))
                     if i1 > i0:
                         empty_frac = float(empty_col[i0:i1].mean())
                         if empty_frac > 0.15:
                             empty_penalty += empty_frac * 2.0
                         interior_vals.append(float(1.0 - gap_score[i0:i1].mean()))
+                        if is_mf_pitch:
+                            # Penalize dark inter-frame border bleeding into either left or right box edge
+                            e_w = max(2, int(round(1.5 * px_per_mm)))
+                            b0 = max(0, min(w - 1, int(round(box_y0 * px_per_mm))))
+                            b1 = max(b0 + 1, min(w, int(round(box_y1 * px_per_mm))))
+                            if (b1 - b0) > 2 * e_w:
+                                edge_dark = 0.5 * (
+                                    float(gap_score[b0 : b0 + e_w].mean())
+                                    + float(gap_score[b1 - e_w : b1].mean())
+                                )
+                                empty_penalty += 0.45 * edge_dark
                     if fy1 > film_end_mm + 2.5:
                         empty_penalty += 0.35 * ((fy1 - film_end_mm) / max(1.0, pitch))
 
@@ -3143,7 +3450,16 @@ class CoolscanMainWindow(QMainWindow):
         if lead_mm > 0.0:
             self._log(f"[선단 보강] 프리뷰 앞쪽 +{lead_mm:.1f} mm 자동 병합 완료")
         self._strip_len_mm = max(30.0, float(res.h_mm))
-        self._strip_height_mm = round(float(getattr(self._active_scanner(), "max_x_mm", 25.06)), 2)
+        self._strip_height_mm = round(
+            float(
+                getattr(
+                    self._active_scanner(),
+                    "strip_height_mm",
+                    getattr(self._active_scanner(), "max_x_mm", 25.06),
+                )
+            ),
+            2,
+        )
         max_len_mm = self._active_max_frame_length_mm()
         clamped: list[FrameBox] = []
         changed = False
@@ -3176,6 +3492,12 @@ class CoolscanMainWindow(QMainWindow):
         if changed:
             sel = min(self._strip_canvas.selected_idx, len(clamped) - 1) if clamped else -1
             self._strip_canvas.set_frames(clamped, select_idx=sel)
+        if (
+            self._active_ls9000_preset == "mf_p27"
+            and self._scanner_model_key(self._active_scanner()) == "LS-9000"
+            and (changed or len(self._strip_canvas.frames) != 7)
+        ):
+            self._apply_ls9000_preset("mf_p27")
         self._render_strip_overview()
 
     def _on_toggle_strip_view(self) -> None:
@@ -3199,14 +3521,46 @@ class CoolscanMainWindow(QMainWindow):
                 with QSignalBlocker(chk):
                     chk.setChecked(val)
 
-    def _effective_frame_params(self, params: RenderParams) -> RenderParams:
-        """스트립 컬러,노출 잠금이 활성화되어 있고 스트립 기준값이 있으면 잠금 기준을 주입합니다."""
+    def _effective_frame_params(
+        self,
+        params: RenderParams,
+        res: Optional[ScanResult] = None,
+    ) -> RenderParams:
+        """스트립 컬러,노출 잠금이 활성화되어 있고 스트립 기준값이 있으면 잠금 기준(노출비 보정 포함)을 주입합니다."""
         if (
             self._is_strip_color_locked()
             and self._strip_locked_cal is not None
             and self._strip_locked_cal.get("film_type") == params.film_type
         ):
-            return replace(params, locked_calibration=self._strip_locked_cal)
+            cal = self._strip_locked_cal
+            # If the frame was scanned with different hardware exposures than the strip overview
+            # (e.g. toggling color/exposure lock ON after a per-frame AE scan on LS-9000),
+            # scale base_rgb_norm / pos bounds linearly by frame_exp / overview_exp so optical
+            # density D = -log10(raw / base) stays invariant instead of crushing or blowing out.
+            fr_exp = getattr(res, "exposures", None) if res is not None else None
+            ov_exp = (
+                getattr(self._raw_strip_result, "exposures", None)
+                if self._raw_strip_result is not None
+                else None
+            )
+            if isinstance(fr_exp, dict) and isinstance(ov_exp, dict):
+                ratios: list[float] = []
+                for wid in (1, 2, 3):
+                    fe = float(fr_exp.get(wid, 0) or 0)
+                    oe = float(ov_exp.get(wid, 0) or 0)
+                    ratios.append(fe / oe if (fe > 0.0 and oe > 0.0) else 1.0)
+                if any(abs(r - 1.0) > 1e-3 for r in ratios):
+                    cal = dict(cal)
+                    if "base_rgb_norm" in cal and len(cal["base_rgb_norm"]) == 3:
+                        cal["base_rgb_norm"] = [
+                            float(max(0.01, min(16.0, float(b) * ratios[i])))
+                            for i, b in enumerate(cal["base_rgb_norm"])
+                        ]
+                    elif "pos_lo" in cal and "pos_hi" in cal:
+                        mean_r = float(sum(ratios) / 3.0)
+                        cal["pos_lo"] = float(cal["pos_lo"]) * mean_r
+                        cal["pos_hi"] = float(cal["pos_hi"]) * mean_r
+            return replace(params, locked_calibration=cal)
         if params.locked_calibration is not None:
             return replace(params, locked_calibration=None)
         return params
@@ -3561,7 +3915,7 @@ class CoolscanMainWindow(QMainWindow):
         if self._chk_auto_save.isChecked() and not self._close_pending:
             if not self._export_worker.isRunning():
                 self._export_worker.start()
-            params = self._effective_frame_params(self._frame_params.get(frame_index, self._default_params))
+            params = self._effective_frame_params(self._frame_params.get(frame_index, self._default_params), res=res)
             self._pending_export_count += 1
             self._export_worker.enqueue({
                 "frame_index": frame_index,
@@ -3627,7 +3981,9 @@ class CoolscanMainWindow(QMainWindow):
 
         if action == "diagnostics" and ok and self._pending_auto_preview:
             self._pending_auto_preview = False
-            self._log("[자동 감지] SA-21 필름 인식 → 통스트립 자동 프리뷰 시작 (100 DPI)")
+            is_ls9000 = self._scanner_model_key(self._active_scanner()) == "LS-9000"
+            ov_desc = "홀더 전체 자동 프리뷰 시작" if is_ls9000 else "통스트립 자동 프리뷰 시작 (100 DPI)"
+            self._log(f"[자동 감지] {self._active_adapter_label()} 필름 인식 → {ov_desc}")
             self._on_scan_strip_clicked()
             return
 
@@ -3661,7 +4017,7 @@ class CoolscanMainWindow(QMainWindow):
                 self._refresh_dev_frame_combo()
             self._tabs.setCurrentIndex(1)
             if was_batch and self._chk_auto_eject.isChecked():
-                self._log("[자동 배출] 일괄 스캔 완료 → SA-21 필름 배출 시작")
+                self._log(f"[자동 배출] 일괄 스캔 완료 → {self._active_adapter_label()} 필름 배출 시작")
                 self._start_worker("eject")
 
     # --- Develop & Export Handlers ---
@@ -3997,7 +4353,7 @@ class CoolscanMainWindow(QMainWindow):
             self._histogram.set_image(None)
             return
         res = self._scanned_frames[fidx]
-        params = self._effective_frame_params(self._frame_params.get(fidx, self._default_params))
+        params = self._effective_frame_params(self._frame_params.get(fidx, self._default_params), res=res)
         proxy_rgb, proxy_ir, proxy_dpi = self._get_preview_proxy(fidx, res)
         scan_gen = self._frame_scan_gen.get(fidx, 0)
         analysis_key = (fidx, scan_gen, params.film_type)
@@ -4205,7 +4561,7 @@ class CoolscanMainWindow(QMainWindow):
         return new_val
 
     def _export_frame(self, frame_index: int, res: ScanResult) -> list[str]:
-        params = self._effective_frame_params(self._frame_params.get(frame_index, self._default_params))
+        params = self._effective_frame_params(self._frame_params.get(frame_index, self._default_params), res=res)
         start_num = self._frame_start_nums.get(frame_index, int(self._spin_start_num.value()))
         return _export_scan_result(
             res=res,
@@ -4555,7 +4911,8 @@ class CoolscanMainWindow(QMainWindow):
             • Coolscan V ED (LS-50 · USB)<br>
             • Super Coolscan 5000 ED (LS-5000 · USB)<br>
             • Coolscan 4000 ED (LS-4000 · FireWire)<br>
-            • SA-21 35mm Strip Film Adapter</p>
+            • Super Coolscan 9000 ED (LS-9000 · FireWire)<br>
+            • SA-21 / FH-869S · FH-869G · FH-869GR · FH-835S · FH-835M</p>
 
             <p><b>Copyright &amp; License:</b><br>
             Copyright (C) 2026 presstheshutter<br>

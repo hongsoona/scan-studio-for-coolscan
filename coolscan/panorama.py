@@ -17,6 +17,26 @@ except Exception:  # pragma: no cover
 DEFAULT_TARGET_OVERLAP_RATIO = 0.175
 DEFAULT_MIN_OVERLAP_RATIO = 0.15
 DEFAULT_MAX_PANORAMA_MM = 100.0
+MF_2TILE_TARGET_OVERLAP_RATIO = 0.32
+MF_3TILE_TARGET_OVERLAP_RATIO = 0.28
+MF_MIN_OVERLAP_RATIO = 0.22
+
+
+def choose_panorama_overlap_ratios(
+    h_mm: float,
+    max_tile_h_mm: float,
+) -> tuple[float, float]:
+    """Select (target_overlap_ratio, min_overlap_ratio) preserving 35mm defaults and optimizing LS-9000 612/617."""
+    if float(max_tile_h_mm) < 55.0:
+        return DEFAULT_TARGET_OVERLAP_RATIO, DEFAULT_MIN_OVERLAP_RATIO
+    n_tiles = estimate_panorama_tile_count(
+        h_mm,
+        max_single_pass_mm=max_tile_h_mm,
+        min_overlap_ratio=MF_MIN_OVERLAP_RATIO,
+    )
+    if n_tiles <= 2:
+        return MF_2TILE_TARGET_OVERLAP_RATIO, MF_MIN_OVERLAP_RATIO
+    return MF_3TILE_TARGET_OVERLAP_RATIO, MF_MIN_OVERLAP_RATIO
 
 
 @dataclass
@@ -492,7 +512,8 @@ def register_and_blend_seam(
     next_rgb_aligned = shift_ccd_axis(next_rgb, best_dx)
 
     if blend_h >= 2:
-        ramp_h = min(blend_h, max(32, int(round(1.5 * px_per_mm))))
+        ramp_mm = 3.0 if exp_ov > int(round(10.0 * px_per_mm)) else 1.5
+        ramp_h = min(blend_h, max(32, int(round(ramp_mm * px_per_mm))))
         if ramp_h >= blend_h:
             ramp_h = blend_h
             pre_h = 0

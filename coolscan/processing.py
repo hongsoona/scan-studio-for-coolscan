@@ -1749,8 +1749,8 @@ def extract_strip_calibration(
     """Extract roll/strip-wide film base, density bounds, and neutral WB gamma for color/exposure locking."""
     rgb_src = np.repeat(raw_rgb[..., None], 3, axis=2) if raw_rgb.ndim == 2 else raw_rgb
     H, W = rgb_src.shape[:2]
-    y0, y1 = int(H * 0.04), max(int(H * 0.04) + 1, int(H * 0.96))
-    x0, x1 = int(W * 0.04), max(int(W * 0.04) + 1, int(W * 0.96))
+    y0, y1 = int(H * 0.10), max(int(H * 0.10) + 1, int(H * 0.90))
+    x0, x1 = int(W * 0.08), max(int(W * 0.08) + 1, int(W * 0.92))
     stride = 4 if min(H, W) >= 1000 else 1
     is_u16 = rgb_src.dtype == np.uint16
     max_dn = 65535.0 if is_u16 else 255.0

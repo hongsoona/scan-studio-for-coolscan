@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Native Windows scsiscan.sys transport for Coolscan 4000 ED (LS-4000) FireWire/SBP-2 scanners."""
+"""Native Windows scsiscan.sys transport for Coolscan 4000 ED (LS-4000) & 9000 ED (LS-9000) FireWire/SBP-2 scanners."""
 from __future__ import annotations
 
 import ctypes
@@ -50,6 +50,7 @@ _DISCONNECT_WIN_ERRORS = {
 
 SUPPORTED_SCSI_MODELS = (
     ("LS-4000", "LS-4000", "Coolscan 4000 ED (LS-4000)"),
+    ("LS-9000", "LS-9000", "Super Coolscan 9000 ED (LS-9000)"),
 )
 
 if sys.platform == "win32":
@@ -80,6 +81,11 @@ if sys.platform == "win32":
 
 class ScsiTransportError(TransportError):
     """Low-level FireWire / scsiscan.sys transport failure."""
+
+
+def _is_supported_scsi_product(product: str) -> bool:
+    upper = (product or "").upper()
+    return any(prefix in upper for prefix, _, _ in SUPPORTED_SCSI_MODELS)
 
 
 def _map_scsi_model(product: str) -> tuple[str, str]:
@@ -215,7 +221,7 @@ def _exec_raw_ioctl(
 
 
 class ScsiScanTransport(ScannerTransport):
-    """Direct Win32 scsiscan.sys client for Coolscan 4000 ED (LS-4000) FireWire/SBP-2 scanners."""
+    """Direct Win32 scsiscan.sys client for Coolscan 4000 ED (LS-4000) & 9000 ED (LS-9000) FireWire/SBP-2 scanners."""
 
     def __init__(self, device_path: Optional[str] = None, read_timeout_s: int = 30, write_timeout_s: int = 15):
         super().__init__()
@@ -275,7 +281,7 @@ class ScsiScanTransport(ScannerTransport):
                     continue
                 product = data[16:32].decode("ascii", errors="replace").strip()
                 revision = data[32:36].decode("ascii", errors="replace").strip()
-                if "LS-4000" not in product.upper():
+                if not _is_supported_scsi_product(product):
                     continue
                 code, model_label = _map_scsi_model(product)
                 found.append(
@@ -300,7 +306,7 @@ class ScsiScanTransport(ScannerTransport):
                 devices = self.discover()
                 if not devices:
                     raise ScsiTransportError(
-                        "연결된 Coolscan 4000 ED FireWire(SBP-2) 스캐너를 찾지 못했습니다. 전원 및 IEEE 1394 케이블을 확인해 주세요.",
+                        "연결된 Coolscan FireWire(SBP-2) 스캐너(4000 ED / 9000 ED)를 찾지 못했습니다. 전원 및 IEEE 1394 케이블을 확인해 주세요.",
                         disconnected=True,
                     )
                 target = devices[0]
@@ -308,7 +314,7 @@ class ScsiScanTransport(ScannerTransport):
                 devices = [d for d in self.discover() if d.device_path.lower() == self._device_path.lower()]
                 if not devices:
                     raise ScsiTransportError(
-                        f"{self._device_path} 포트에서 Coolscan 4000 ED FireWire(SBP-2) 스캐너를 열 수 없습니다.",
+                        f"{self._device_path} 포트에서 Coolscan FireWire(SBP-2) 스캐너(4000 ED / 9000 ED)를 열 수 없습니다.",
                         disconnected=True,
                     )
                 target = devices[0]
