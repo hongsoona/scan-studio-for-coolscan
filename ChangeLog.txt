@@ -1,7 +1,9 @@
 # Scan Studio for coolscan ChangeLog
 
-## [Unreleased]
+## [v1.1.1] - 2026-12-13
 ### Added / Fixed / Changed
+- **커뮤니티 · 후원 · 릴리즈 안내 정비 (`.github/FUNDING.yml`, `.github/ISSUE_TEMPLATE/`, `README.md`, `README_EN.md`, `coolscan/gui/main_window.py`, `.github/workflows/release.yml`)**:
+  - 영문 `README_EN.md`, GitHub Sponsor(`Ko-fi`) 링크 및 한영 병기 버그 제보 이슈 양식을 추가하고, 정보 다이얼로그 및 릴리즈 노트에 `LS-5000` 지원 표기 및 AS-IS 오픈소스 안내를 반영했습니다.
 - **macOS 포팅 및 `libusb`/PyUSB 전송 백엔드 (`coolscan/libusb_transport.py`, `run_scan_studio_macos.sh`, `build_macos.sh`, `main.py`, `requirements.txt`)**:
   - 비-Windows 환경용 `LibUsbScanTransport`와 macOS 실행/번들 빌드 스크립트(`run_scan_studio_macos.sh`, `build_macos.sh`), macOS 앱 번들 내 `libusb` 탐색 및 시작 진단·네이티브 알림 처리를 추가하고 `execute_cdb(chunk_size=...)` 인터페이스를 전 전송 백엔드에 통일했습니다.
 - **Super Coolscan 5000 ED (`LS-5000`) 지원 (`coolscan/scanner.py`)**:
