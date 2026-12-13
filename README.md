@@ -1,3 +1,5 @@
+**한국어** | [English](README_EN.md)
+
 # Scan Studio for coolscan
 
 실기기 검증을 마친 **Coolscan V ED (LS-50 · USB)**, **Coolscan 4000 ED (LS-4000 · FireWire)** 및 **Super Coolscan 5000 ED (LS-5000 · USB)** 필름 스캐너와 **SA-21** 35mm 자동 필름 스트립 어댑터를 직접 제어하기 위해 Python(PyQt5)으로 제작한 독립 오픈소스 스캔·현상 워크플로우 애플리케이션입니다.
@@ -102,9 +104,14 @@ pip install -r requirements.txt
 
 ```text
 scan-studio-for-coolscan/
-├── .github/workflows/
-│   └── release.yml              # 태그(v*) 푸시 시 Windows EXE 자동 빌드·릴리즈 워크플로우
+├── .github/
+│   ├── FUNDING.yml              # GitHub Sponsor (Ko-fi) 링크 설정
+│   ├── ISSUE_TEMPLATE/          # 스캐너 모델·OS·로그 포함 버그 제보 양식
+│   └── workflows/
+│       └── release.yml          # 태그(v*) 푸시 시 Windows EXE 자동 빌드·릴리즈 워크플로우
 ├── main.py                      # 애플리케이션 진입점 (PyQt5)
+├── README.md                    # 한국어 프로젝트 안내 문서
+├── README_EN.md                 # 영문 프로젝트 안내 문서 (English README)
 ├── run_scan_studio.bat          # Windows 간편 실행 스크립트
 ├── run_scan_studio_macos.sh     # macOS 간편 실행 스크립트 (libusb 경로 자동 탐색)
 ├── build_exe.bat                # Windows PyInstaller 단일 실행 파일 빌드 스크립트
@@ -138,6 +145,17 @@ scan-studio-for-coolscan/
 └── logs/
     └── scan_debug.log           # SET WINDOW / SCAN / 모터 좌표 / IR 진단 텔레메트리 로그
 ```
+
+---
+
+## 후원 및 유지보수 안내 (Support & Maintenance Policy)
+
+- **무료 테스트 후 자발적 후원:**
+  - [GitHub Releases](https://github.com/presstheshutter/scan-studio-for-coolscan/releases/latest)에서 배포되는 모든 빌드와 소스코드는 `GPL-3.0-or-later` 라이선스 하에 **완전 무료**로 제공됩니다.
+  - 먼저 본인의 스캐너와 OS 환경에서 정상 동작을 충분히 확인해 보세요. 작업에 큰 도움이 되었다면 [Ko-fi (`ko-fi.com/presstheshutter`)](https://ko-fi.com/presstheshutter)를 통해 필름 한 롤 정도의 자발적 후원으로 응원해 주실 수 있습니다.
+- **무보증(AS-IS) · 여가 시간 유지보수 원칙:**
+  - 본 프로젝트는 본업이 있는 1인 개발자가 여가 시간에 유지보수하는 취미 오픈소스 프로젝트이며, 법적 보증(Warranty), 기능 추가 일정(ETA) 약속, 1:1 유선/이메일 기술 지원(SLA)은 제공하지 않습니다.
+  - 버그 제보는 개인 메시지/이메일 대신 **스캐너 모델, OS, `logs/startup_diag.log` 또는 `logs/scan_debug.log`**를 포함하여 [GitHub Issues](https://github.com/presstheshutter/scan-studio-for-coolscan/issues)에 남겨 주세요.
 
 ---
 

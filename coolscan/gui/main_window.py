@@ -4579,6 +4579,18 @@ class CoolscanMainWindow(QMainWindow):
               <li><b>SANE Project</b> — Protocol reference acknowledgement (GPL v2+ / SANE exception)</li>
             </ul>
             <p style="color:#9ca7b8;">전체 라이선스 및 고지 문서는 배포 패키지의 <code>LICENSE</code>, <code>NOTICE</code>, <code>THIRD_PARTY_LICENSES.md</code> 파일을 참고하세요.</p>
+
+            <hr style="border: 0; border-top: 1px solid #2b3240;">
+            <h3 style="color:#93c5fd;">Support &amp; Community</h3>
+            <p>
+              • <b>Repository &amp; Releases:</b> <a href="https://github.com/presstheshutter/scan-studio-for-coolscan" style="color:#93c5fd;">github.com/presstheshutter/scan-studio-for-coolscan</a><br>
+              • <b>Bug Reports (GitHub Issues):</b> <a href="https://github.com/presstheshutter/scan-studio-for-coolscan/issues" style="color:#93c5fd;">github.com/presstheshutter/scan-studio-for-coolscan/issues</a><br>
+              • <b>Voluntary Tip (Ko-fi):</b> <a href="https://ko-fi.com/presstheshutter" style="color:#93c5fd;">ko-fi.com/presstheshutter</a>
+            </p>
+            <p style="color:#9ca7b8;">
+              This is a spare-time solo open-source project provided AS-IS under GPL-3.0 without warranty or 1:1 support.
+              (여가 시간에 유지보수하는 1인 오픈소스 프로젝트이며 무보증·AS-IS로 제공됩니다.)
+            </p>
             """
         )
         lay.addWidget(browser, stretch=1)

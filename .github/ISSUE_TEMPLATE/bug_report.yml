@@ -1,0 +1,65 @@
+name: Bug Report / 버그 제보
+description: Report a reproducible issue with scanner model, OS, and diagnostic logs / 스캐너 모델, OS, 진단 로그와 함께 버그를 제보합니다.
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        > **Notice / 안내:**
+        > This project is developed and maintained by a solo developer in spare time under **GPL-3.0** and is provided **AS-IS** without warranty or guaranteed 1:1 support.
+        > 본 프로젝트는 본업이 있는 1인 개발자가 여가 시간에 유지보수하는 오픈소스(GPL-3.0)이며, 무보증(AS-IS)으로 제공됩니다.
+        >
+        > Please attach `logs/startup_diag.log` or `logs/scan_debug.log` below if available. / 가능하면 아래 로그란에 `logs/startup_diag.log` 또는 `logs/scan_debug.log` 내용을 첨부해 주세요.
+
+  - type: dropdown
+    id: scanner_model
+    attributes:
+      label: Scanner Model / 스캐너 모델
+      options:
+        - Coolscan V ED (LS-50 · USB)
+        - Coolscan 4000 ED (LS-4000 · FireWire)
+        - Super Coolscan 5000 ED (LS-5000 · USB)
+        - Simulation Mode
+        - Other
+    validations:
+      required: true
+
+  - type: dropdown
+    id: os_platform
+    attributes:
+      label: Operating System / 운영체제
+      options:
+        - Windows 11
+        - Windows 10
+        - macOS (Apple Silicon)
+        - macOS (Intel)
+        - Other
+    validations:
+      required: true
+
+  - type: input
+    id: app_version
+    attributes:
+      label: App Version & Film Adapter / 앱 버전 및 어댑터
+      placeholder: "e.g. v1.1.0 / SA-21"
+    validations:
+      required: true
+
+  - type: textarea
+    id: description
+    attributes:
+      label: Description & Steps to Reproduce / 문제 설명 및 재현 방법
+      placeholder: |
+        - What happened? / 어떤 문제가 발생했나요?
+        - Steps to reproduce / 재현 순서:
+    validations:
+      required: true
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: Diagnostic Logs / 진단 로그 (startup_diag.log / scan_debug.log)
+      description: Paste or drag-and-drop `logs/startup_diag.log` or `logs/scan_debug.log`.
+      render: text
+    validations:
+      required: false

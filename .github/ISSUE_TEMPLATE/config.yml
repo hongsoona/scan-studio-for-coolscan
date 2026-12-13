@@ -1,0 +1,8 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Releases & Free Downloads
+    url: https://github.com/presstheshutter/scan-studio-for-coolscan/releases/latest
+    about: Download the latest free Windows / macOS builds and source code.
+  - name: Support on Ko-fi (Voluntary Tip)
+    url: https://ko-fi.com/presstheshutter
+    about: Optional voluntary support after testing the free release on your scanner.
