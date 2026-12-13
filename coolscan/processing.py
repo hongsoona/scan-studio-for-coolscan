@@ -30,6 +30,7 @@ V3_CLIP_LO: float = -0.015
 V3_CLIP_HI: float = 0.055
 V3_CLIP_SPAN: float = 0.070
 V3_ZERO_U8: int = int(round((0.0 - V3_CLIP_LO) * 255.0 / V3_CLIP_SPAN))  # 55
+_REF_IR_NOISE_BASE_ABS: float = 0.0048
 
 
 def _is_positive_film(film_type: str) -> bool:
@@ -48,7 +49,7 @@ class RenderParams:
     black_clip_pct: float = 0.1        # 0.0 .. 3.0 (%)
     white_clip_pct: float = 0.1        # 0.0 .. 3.0 (%)
     saturation: float = 0.92           # 0.0 .. 2.0
-    sharpness: float = 0.20            # 0.0 .. 1.5
+    sharpness: float = 0.0             # 0.0 .. 1.5
     ir_dust_removal: bool = True
     ir_sensitivity: float = 0.55       # 0.1 .. 1.0
     rotation_deg: int = 0              # 0, 90, 180, 270
@@ -498,8 +499,8 @@ def _compute_local_noise_damp(
     vs: np.ndarray,
     ds: int,
     dpi: int,
-) -> tuple[np.ndarray, float]:
-    """Compute local residual noise damping factor map (`damp`, `base_abs`)."""
+) -> tuple[np.ndarray, float, float]:
+    """Compute local + global residual noise damping factor map (`damp`, `base_abs`, `global_damp`)."""
     H, W = res_D.shape[:2]
     hs_b, ws_b = vs.shape[:2]
     eff_scale = (float(dpi) / float(ds)) / 1000.0
@@ -540,7 +541,10 @@ def _compute_local_noise_damp(
     np.maximum(damp, np.float32(0.0), out=damp)
     damp *= np.float32(0.85)
     damp += np.float32(1.0)
-    return damp, base_abs
+    global_damp = float(np.clip(base_abs / _REF_IR_NOISE_BASE_ABS, 1.0, 3.0))
+    if global_damp > 1.001:
+        damp *= np.float32(global_damp)
+    return damp, base_abs, global_damp
 
 
 def _compute_oriented_ridge_map(
@@ -794,7 +798,12 @@ def _prepare_ir_analysis_impl(
     else:
         det_pt = res_D
 
-    damp, base_abs = _compute_local_noise_damp(res_D, valid_film_mask, vs=vs, ds=ds, dpi=dpi)
+    damp, base_abs, global_damp = _compute_local_noise_damp(res_D, valid_film_mask, vs=vs, ds=ds, dpi=dpi)
+    if global_damp > 1.001:
+        if det_pt is res_D:
+            det_pt = det_pt / np.float32(global_damp)
+        else:
+            det_pt /= np.float32(global_damp)
     ridge_norm, ridge_meta = _compute_oriented_ridge_map(res_D, valid_film_mask, damp=damp, dpi=dpi)
     del damp
     timings["detection_features_s"] = round(time.perf_counter() - t0, 4)
@@ -810,6 +819,7 @@ def _prepare_ir_analysis_impl(
         "base_rgb_norm": [round(float(x), 6) for x in base_rgb_norm],
         "valid_film_ratio": round(float(np.count_nonzero(valid_film_mask)) / float(valid_film_mask.size), 6),
         "noise_base_abs": round(float(base_abs), 6),
+        "noise_global_damp": round(float(global_damp), 4),
         **reg_info,
         **ridge_meta,
     }
@@ -1717,6 +1727,15 @@ def _filmic_shoulder(x: np.ndarray, knee: float = 0.82, roll: float = 0.28) -> n
     return np.clip(pos, 0.0, 1.0)
 
 
+def _filmic_shadow_toe(x: np.ndarray, toe_knee: float = 0.36, toe_strength: float = 0.32) -> np.ndarray:
+    """Apply C1-smooth filmic shadow toe below toe_knee to calm shadow grain without lifting blacks."""
+    pos = np.clip(x, 0.0, 1.0)
+    if toe_knee <= 1e-4 or toe_strength <= 1e-4:
+        return pos
+    t = np.clip(1.0 - pos / toe_knee, 0.0, 1.0)
+    return np.clip(pos * (1.0 - toe_strength * t * t), 0.0, 1.0)
+
+
 def apply_unsharp_mask(pos: np.ndarray, amount: float, in_place: bool = False) -> np.ndarray:
     """Apply luminance-only capture sharpening with subtle flat-sky coring (float32-strict)."""
     if amount <= 0.01:
@@ -1730,8 +1749,8 @@ def apply_unsharp_mask(pos: np.ndarray, amount: float, in_place: bool = False) -
     blurred = cv2.GaussianBlur(lum, (0, 0), sigmaX=sigma, sigmaY=sigma)
     detail = lum - blurred
     coring = np.abs(detail)
-    coring -= np.float32(0.003)
-    coring *= np.float32(100.0)
+    coring -= np.float32(0.015)
+    coring *= np.float32(33.333332)
     np.clip(coring, np.float32(0.0), np.float32(1.0), out=coring)
     delta = detail * coring * np.float32(amount)
     for ch in range(3):
@@ -1773,14 +1792,27 @@ def extract_strip_calibration(
                 np.float32
             )
             roi_d_full[..., ch] = lut_ch[roi_raw[..., ch]]
-        roi_d = roi_d_full[vm] if has_valid else roi_d_full.reshape(-1, 3)
-        pcts = np.percentile(roi_d, [float(black_clip_pct), 100.0 - float(white_clip_pct)], axis=0).astype(np.float32)
+        d_mean = roi_d_full.mean(axis=-1)
+        d_max = roi_d_full.max(axis=-1)
+        non_gap = vm & ~((d_mean < np.float32(0.045)) & (d_max < np.float32(0.075)))
+        has_non_gap = np.count_nonzero(non_gap) > max(64, int(roi_lum.size * 0.15))
+        roi_d = (
+            roi_d_full[non_gap]
+            if has_non_gap
+            else (roi_d_full[vm] if has_valid else roi_d_full.reshape(-1, 3))
+        )
+        lo_pct = max(float(black_clip_pct), 0.5) if has_non_gap else float(black_clip_pct)
+        pcts = np.percentile(roi_d, [lo_pct, 100.0 - float(white_clip_pct)], axis=0).astype(np.float32)
         d_low, d_high = pcts[0], pcts[1]
         span = np.maximum(d_high - d_low, np.float32(0.14)).astype(np.float32)
 
         gamma_blend = np.ones(3, dtype=np.float32)
         if ft == "color_negative":
-            pos_roi = _filmic_shoulder((roi_d - d_low[None, :]) / span[None, :], knee=0.84, roll=0.32)
+            pos_roi = _filmic_shadow_toe(
+                _filmic_shoulder((roi_d - d_low[None, :]) / span[None, :], knee=0.84, roll=0.32),
+                toe_knee=0.36,
+                toe_strength=0.32,
+            )
             med = np.clip(np.median(pos_roi, axis=0), 0.05, 0.95)
             med_gray = float(np.mean(med))
             gamma_ch = np.clip(np.log(med_gray) / np.log(med), 0.80, 1.25)
@@ -1947,7 +1979,11 @@ def _develop_to_pos_f32(
 
             gamma_blend = np.ones(3, dtype=np.float32)
             if film_type == "color_negative":
-                pos_roi = _filmic_shoulder((roi_d - d_low[None, :]) / span[None, :], knee=0.84, roll=0.32)
+                pos_roi = _filmic_shadow_toe(
+                    _filmic_shoulder((roi_d - d_low[None, :]) / span[None, :], knee=0.84, roll=0.32),
+                    toe_knee=0.36,
+                    toe_strength=0.32,
+                )
                 med = np.clip(np.median(pos_roi, axis=0), 0.05, 0.95)
                 med_gray = float(np.mean(med))
                 gamma_ch = np.clip(np.log(med_gray) / np.log(med), 0.80, 1.25)
@@ -1981,6 +2017,7 @@ def _develop_to_pos_f32(
             g = _filmic_shoulder(lin, knee=0.84, roll=0.32)
             if film_type == "color_negative":
                 g = np.power(np.clip(g, 1e-6, 1.0), gamma_blend[ch])
+            g = _filmic_shadow_toe(g, toe_knee=0.36, toe_strength=0.32)
             sc = g * g * (3.0 - 2.0 * g)
             g = np.clip(0.94 * g + 0.06 * sc, 0.0, 1.0)
 
