@@ -49,10 +49,13 @@ def _app_base_dir() -> Path:
 
 
 def _open_diag_log() -> tuple[Path, Optional[TextIO]]:
-    candidates = [
+    candidates: list[Path] = []
+    if sys.platform == "darwin" and getattr(sys, "frozen", False):
+        candidates.append(Path.home() / "Library" / "Logs" / "ScanStudioForCoolscan" / "startup_diag.log")
+    candidates.extend([
         _app_base_dir() / "logs" / "startup_diag.log",
         Path(tempfile.gettempdir()) / "ScanStudioForCoolscan_logs" / "startup_diag.log",
-    ]
+    ])
     for path in candidates:
         try:
             path.parent.mkdir(parents=True, exist_ok=True)
@@ -79,6 +82,23 @@ def _show_native_error(title: str, message: str) -> None:
         try:
             ctypes.windll.user32.MessageBoxW(0, message, title, 0x10)
             return
+        except Exception:
+            pass
+    elif sys.platform == "darwin":
+        try:
+            import subprocess
+
+            safe_msg = message.replace('\\', '\\\\').replace('"', '\\"')
+            safe_title = title.replace('\\', '\\\\').replace('"', '\\"')
+            subprocess.run(
+                [
+                    "osascript",
+                    "-e",
+                    f'display alert "{safe_title}" message "{safe_msg}" as critical',
+                ],
+                check=False,
+                timeout=15,
+            )
         except Exception:
             pass
     sys.stderr.write(f"{title}: {message}\n")

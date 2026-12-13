@@ -2,6 +2,7 @@
 """Interactive horizontal 35mm film strip canvas with draggable/resizable frame boxes for Scan Studio for coolscan."""
 from __future__ import annotations
 
+import sys
 from dataclasses import dataclass
 from typing import Optional
 
@@ -11,6 +12,9 @@ from PyQt5.QtGui import QColor, QFont, QFontMetricsF, QImage, QPainter, QPen, QP
 from PyQt5.QtWidgets import QSizePolicy, QWidget
 
 from ..panorama import DEFAULT_MAX_PANORAMA_MM, estimate_panorama_tile_count
+
+_UI_FONT = "Apple SD Gothic Neo" if sys.platform == "darwin" else "Malgun Gothic"
+_MONO_FONT = "Menlo" if sys.platform == "darwin" else "Consolas"
 
 
 @dataclass
@@ -40,7 +44,8 @@ class StripCanvasWidget(QWidget):
     placement, dragging, edge resizing, and right-click toggling of frame crop boxes.
     """
 
-    frameSelected = pyqtSignal(int)   # Emits 0-based index into self.frames (or -1)
+    frameSelected = pyqtSignal(int)        # Emits 0-based index into self.frames (or -1)
+    frameDoubleClicked = pyqtSignal(int)   # Emits 0-based index into self.frames
     framesChanged = pyqtSignal()
     deleteRequested = pyqtSignal()
     zoomChanged = pyqtSignal(float)
@@ -68,6 +73,7 @@ class StripCanvasWidget(QWidget):
         self._pixmap: Optional[QPixmap] = None
         self.frames: list[FrameBox] = []
         self.selected_idx: int = -1
+        self._frame_annotations: dict[int, tuple[int, str, bool]] = {}
 
         self._zoom: float = 1.0
         self._drag_mode: Optional[str] = None  # 'move', 'left', 'right', 'top', 'bottom'
@@ -92,6 +98,10 @@ class StripCanvasWidget(QWidget):
             if self.panorama_mode
             else self.single_pass_max_mm
         )
+        self.update()
+
+    def set_frame_annotations(self, annotations: dict[int, tuple[int, str, bool]]) -> None:
+        self._frame_annotations = dict(annotations)
         self.update()
 
     def zoom_level(self) -> float:
@@ -379,6 +389,18 @@ class StripCanvasWidget(QWidget):
             self._exceeded_warned_in_drag = False
             self.framesChanged.emit()
 
+    def mouseDoubleClickEvent(self, event) -> None:
+        if event.button() == Qt.LeftButton:
+            idx, _ = self._hit_test(QPointF(event.pos()))
+            if idx >= 0:
+                self.selected_idx = idx
+                self.frameSelected.emit(idx)
+                self.update()
+                self.frameDoubleClicked.emit(idx)
+                event.accept()
+                return
+        super().mouseDoubleClickEvent(event)
+
     def paintEvent(self, event) -> None:
         p = QPainter(self)
         p.setRenderHint(QPainter.Antialiasing)
@@ -395,7 +417,7 @@ class StripCanvasWidget(QWidget):
             p.drawPixmap(sr.toRect(), self._pixmap)
         else:
             p.setPen(QColor("#7d8798"))
-            p.setFont(QFont("Malgun Gothic", 10))
+            p.setFont(QFont(_UI_FONT, 10))
             p.drawText(
                 sr,
                 Qt.AlignCenter,
@@ -404,7 +426,7 @@ class StripCanvasWidget(QWidget):
 
         # Ruler ticks in mm along bottom
         p.setPen(QPen(QColor("#4a5363"), 1))
-        p.setFont(QFont("Consolas", 8))
+        p.setFont(QFont(_MONO_FONT, 8))
         sx = sr.width() / self.strip_length_mm
         mm = 0
         while mm <= int(self.strip_length_mm):
@@ -418,7 +440,7 @@ class StripCanvasWidget(QWidget):
             mm += 10
 
         # Draw frame crop boxes
-        tag_font = QFont("Malgun Gothic", 8, QFont.Bold)
+        tag_font = QFont(_UI_FONT, 8, QFont.Bold)
         tag_fm = QFontMetricsF(tag_font)
         for idx, box in enumerate(self.frames):
             r = self._box_to_rect(box, sr)
@@ -432,15 +454,15 @@ class StripCanvasWidget(QWidget):
                 badge_bg = QColor("#454c59")
             elif is_sel:
                 pen = QPen(QColor("#ffb703"), 2.4, Qt.SolidLine)
-                fill = QColor(255, 183, 3, 28)
+                fill = Qt.NoBrush
                 badge_bg = QColor("#ffb703")
             elif is_pano:
                 pen = QPen(QColor("#c084fc"), 2.0, Qt.SolidLine)
-                fill = QColor(192, 132, 252, 22)
+                fill = Qt.NoBrush
                 badge_bg = QColor("#9333ea")
             else:
                 pen = QPen(QColor("#38bdf8"), 1.8, Qt.SolidLine)
-                fill = QColor(56, 189, 248, 18)
+                fill = Qt.NoBrush
                 badge_bg = QColor("#0284c7")
 
             p.setPen(pen)
@@ -467,8 +489,16 @@ class StripCanvasWidget(QWidget):
                 ]:
                     p.drawEllipse(QPointF(cx, cy), 4.0, 4.0)
 
+            ann = self._frame_annotations.get(box.index, (0, "", False))
+            rot_deg = int(ann[0]) % 360
+            cmyd_txt = str(ann[1])
+            has_slider = bool(ann[2]) if len(ann) > 2 else False
+
             # Frame index pill tag above top-left corner
             base_tag = f"{box.label()} · {n_tiles}T" if is_pano else box.label()
+            if rot_deg != 0:
+                rot_short = {90: "⟳90°", 180: "180°", 270: "⟲270°"}.get(rot_deg, f"{rot_deg}°")
+                base_tag = f"{base_tag} {rot_short}"
             tag = base_tag + ("" if box.enabled else " (제외)")
             tag_w = max(34.0, tag_fm.horizontalAdvance(tag) + 12.0)
             tag_x = min(r.left(), max(4.0, float(self.width()) - tag_w - 4.0))
@@ -479,3 +509,33 @@ class StripCanvasWidget(QWidget):
             p.setPen(QColor("#0b0f14") if is_sel else QColor("#f8fafc"))
             p.setFont(tag_font)
             p.drawText(tag_rect, Qt.AlignCenter, tag)
+
+            # Slider-adjusted indicator pill next to top tag when Tab 2 sliders are non-default
+            if has_slider:
+                sld_font = QFont(_MONO_FONT, 7, QFont.Bold)
+                sld_fm = QFontMetricsF(sld_font)
+                sld_txt = "SLD"
+                sld_w = sld_fm.horizontalAdvance(sld_txt) + 10.0
+                sld_x = tag_rect.right() + 3.0
+                if sld_x + sld_w <= float(self.width()) - 4.0:
+                    sld_rect = QRectF(sld_x, tag_rect.top(), sld_w, 17.0)
+                    p.setPen(Qt.NoPen)
+                    p.setBrush(QColor("#0284c7"))
+                    p.drawRoundedRect(sld_rect, 3, 3)
+                    p.setPen(QColor("#e0f2fe"))
+                    p.setFont(sld_font)
+                    p.drawText(sld_rect, Qt.AlignCenter, sld_txt)
+
+            # Compact CMY·D overlay badge near bottom of frame box when adjusted
+            if cmyd_txt and r.width() >= 44.0:
+                cmy_font = QFont(_MONO_FONT, 7, QFont.Bold)
+                cmy_fm = QFontMetricsF(cmy_font)
+                cw = min(r.width() - 4.0, cmy_fm.horizontalAdvance(cmyd_txt) + 10.0)
+                ch = 15.0
+                crect = QRectF(r.center().x() - cw * 0.5, r.bottom() - ch - 3.0, cw, ch)
+                p.setPen(Qt.NoPen)
+                p.setBrush(QColor(15, 23, 42, 200))
+                p.drawRoundedRect(crect, 3, 3)
+                p.setPen(QColor("#fde68a") if is_sel else QColor("#e2e8f0"))
+                p.setFont(cmy_font)
+                p.drawText(crect, Qt.AlignCenter, cmyd_txt)

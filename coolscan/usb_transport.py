@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Native Windows usbscan.sys phase-query SCSI transport for Coolscan V ED (LS-50) USB scanners.
+"""Native Windows usbscan.sys phase-query SCSI transport for Coolscan V ED (LS-50) & 5000 ED (LS-5000) USB scanners.
 
 Wire protocol over usbscan.sys:
 1. Bulk-OUT: raw SCSI CDB (6 or 10 bytes)
@@ -10,26 +10,33 @@ Wire protocol over usbscan.sys:
      - 0x01 -> No data phase (or early Check Condition skipping data phase)
      - 0x40 -> Register read fallback
 4. Status / Sense phase:
-     - On LS-50 (0x4001): Bulk-OUT 0x06, then Bulk-IN 4-byte status packet [b0, sk, asc, ascq]
+     - On LS-50 (0x4001) / LS-5000 (0x4002): Bulk-OUT 0x06, then Bulk-IN status/sense packet
 """
 from __future__ import annotations
 
 import ctypes
-from ctypes import wintypes
 from dataclasses import dataclass
+import sys
 import threading
 import time
 from typing import Optional
 
+if sys.platform == "win32":
+    from ctypes import wintypes
+else:
+    wintypes = None  # type: ignore[assignment]
+
 from .sense_codes import SenseInfo, decode_sense
 from .transport import DeviceSummary, ScannerTransport, TransportError
 
-SCANNER_USB_VID = 0x04B0  # USB Vendor ID for compatible Coolscan V ED hardware
+SCANNER_USB_VID = 0x04B0  # USB Vendor ID for compatible Coolscan USB hardware
 SUPPORTED_PIDS = {
     0x4001: "Coolscan V ED (LS-50)",
+    0x4002: "Super Coolscan 5000 ED (LS-5000)",
 }
 PID_TO_CODE = {
     0x4001: "LS-50",
+    0x4002: "LS-5000",
 }
 
 FILE_DEVICE_USB_SCAN = 0x8000
@@ -69,37 +76,35 @@ _DISCONNECT_WIN_ERRORS = {
 }
 
 
-class _DEVICE_DESCRIPTOR(ctypes.Structure):
-    _fields_ = [
-        ("usVendorId", wintypes.USHORT),
-        ("usProductId", wintypes.USHORT),
-        ("usBcdDevice", wintypes.USHORT),
-        ("usLanguageId", wintypes.USHORT),
-    ]
+if sys.platform == "win32":
+    class _DEVICE_DESCRIPTOR(ctypes.Structure):
+        _fields_ = [
+            ("usVendorId", wintypes.USHORT),
+            ("usProductId", wintypes.USHORT),
+            ("usBcdDevice", wintypes.USHORT),
+            ("usLanguageId", wintypes.USHORT),
+        ]
 
+    class _USBSCAN_PIPE_INFORMATION(ctypes.Structure):
+        _fields_ = [
+            ("MaximumPacketSize", wintypes.USHORT),
+            ("EndpointAddress", ctypes.c_ubyte),
+            ("Interval", ctypes.c_ubyte),
+            ("PipeType", ctypes.c_int),
+        ]
 
-class _USBSCAN_PIPE_INFORMATION(ctypes.Structure):
-    _fields_ = [
-        ("MaximumPacketSize", wintypes.USHORT),
-        ("EndpointAddress", ctypes.c_ubyte),
-        ("Interval", ctypes.c_ubyte),
-        ("PipeType", ctypes.c_int),
-    ]
+    class _USBSCAN_PIPE_CONFIGURATION(ctypes.Structure):
+        _fields_ = [
+            ("NumberOfPipes", wintypes.ULONG),
+            ("PipeInfo", _USBSCAN_PIPE_INFORMATION * MAX_NUM_PIPES),
+        ]
 
-
-class _USBSCAN_PIPE_CONFIGURATION(ctypes.Structure):
-    _fields_ = [
-        ("NumberOfPipes", wintypes.ULONG),
-        ("PipeInfo", _USBSCAN_PIPE_INFORMATION * MAX_NUM_PIPES),
-    ]
-
-
-class _USBSCAN_TIMEOUT(ctypes.Structure):
-    _fields_ = [
-        ("TimeoutRead", wintypes.ULONG),
-        ("TimeoutWrite", wintypes.ULONG),
-        ("TimeoutEvent", wintypes.ULONG),
-    ]
+    class _USBSCAN_TIMEOUT(ctypes.Structure):
+        _fields_ = [
+            ("TimeoutRead", wintypes.ULONG),
+            ("TimeoutWrite", wintypes.ULONG),
+            ("TimeoutEvent", wintypes.ULONG),
+        ]
 
 
 class UsbTransportError(TransportError):
@@ -118,10 +123,12 @@ class UsbDeviceSummary(DeviceSummary):
 
 
 class UsbScanTransport(ScannerTransport):
-    """Direct Win32 usbscan.sys client for Coolscan V ED (LS-50) USB scanners."""
+    """Direct Win32 usbscan.sys client for Coolscan V ED (LS-50) & 5000 ED (LS-5000) USB scanners."""
 
     def __init__(self, device_path: Optional[str] = None, read_timeout_s: int = 30, write_timeout_s: int = 15):
         super().__init__()
+        if sys.platform != "win32":
+            raise UsbTransportError("UsbScanTransport(usbscan.sys)는 Windows 전용입니다. macOS/Linux에서는 LibUsbScanTransport를 사용해 주세요.")
         self._k32 = ctypes.WinDLL("kernel32", use_last_error=True)
         self._k32.CreateFileW.restype = wintypes.HANDLE
         self._handle: Optional[int] = None
@@ -136,6 +143,8 @@ class UsbScanTransport(ScannerTransport):
 
     @classmethod
     def discover(cls) -> list[UsbDeviceSummary]:
+        if sys.platform != "win32":
+            return []
         k32 = ctypes.WinDLL("kernel32", use_last_error=True)
         k32.CreateFileW.restype = wintypes.HANDLE
         invalid = wintypes.HANDLE(-1).value

@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Scan Studio for coolscan (V ED / 4000 ED) native Windows transport and scanning engine."""
+"""Scan Studio for coolscan (V ED / 5000 ED / 4000 ED) cross-platform transport and scanning engine."""
 
 __version__ = "1.1.0"
 
@@ -33,6 +33,7 @@ from .scanner import (
     ScannerProfile,
     prepend_leading_edge_to_overview,
 )
+from .libusb_transport import LibUsbScanTransport, LibUsbTransportError
 from .scsi_transport import ScsiScanTransport, ScsiTransportError
 from .sense_codes import SenseInfo, decode_sense
 from .simulator import SimulatedCoolscanScanner
@@ -57,6 +58,8 @@ __all__ = [
     "UsbDeviceSummary",
     "UsbScanTransport",
     "UsbTransportError",
+    "LibUsbScanTransport",
+    "LibUsbTransportError",
     "ScsiScanTransport",
     "ScsiTransportError",
     "ScannerProfile",

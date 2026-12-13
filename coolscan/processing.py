@@ -53,16 +53,24 @@ class RenderParams:
     ir_sensitivity: float = 0.55       # 0.1 .. 1.0
     rotation_deg: int = 0              # 0, 90, 180, 270
     flip_horizontal: bool = False
+    cmy_c: int = 0                     # Noritsu Cyan CC steps (-50 .. +50; +C lowers R, -C raises R)
+    cmy_m: int = 0                     # Noritsu Magenta CC steps (-50 .. +50; +M lowers G, -M raises G)
+    cmy_y: int = 0                     # Noritsu Yellow CC steps (-50 .. +50; +Y lowers B, -Y raises B)
+    cmy_d: int = 0                     # Noritsu Density steps (-50 .. +50; -D brighter, +D darker)
+    locked_calibration: Optional[dict[str, Any]] = None  # Optional roll/strip-wide locked base/density/WB calibration
 
 
 def append_scan_debug_log(func_name: str, details: dict) -> None:
     """Append structured diagnostic log entry to logs/scan_debug.log without raising."""
     try:
-        if getattr(sys, "frozen", False):
-            base_dir = os.path.dirname(os.path.abspath(sys.executable))
+        if sys.platform == "darwin" and getattr(sys, "frozen", False):
+            log_dir = os.path.expanduser("~/Library/Logs/ScanStudioForCoolscan")
         else:
-            base_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
-        log_dir = os.path.join(base_dir, "logs")
+            if getattr(sys, "frozen", False):
+                base_dir = os.path.dirname(os.path.abspath(sys.executable))
+            else:
+                base_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+            log_dir = os.path.join(base_dir, "logs")
         os.makedirs(log_dir, exist_ok=True)
         log_path = os.path.join(log_dir, "scan_debug.log")
         ts = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime())
@@ -1732,6 +1740,73 @@ def apply_unsharp_mask(pos: np.ndarray, amount: float, in_place: bool = False) -
     return out
 
 
+def extract_strip_calibration(
+    raw_rgb: np.ndarray,
+    film_type: str = "color_negative",
+    black_clip_pct: float = 0.1,
+    white_clip_pct: float = 0.1,
+) -> dict[str, Any]:
+    """Extract roll/strip-wide film base, density bounds, and neutral WB gamma for color/exposure locking."""
+    rgb_src = np.repeat(raw_rgb[..., None], 3, axis=2) if raw_rgb.ndim == 2 else raw_rgb
+    H, W = rgb_src.shape[:2]
+    y0, y1 = int(H * 0.04), max(int(H * 0.04) + 1, int(H * 0.96))
+    x0, x1 = int(W * 0.04), max(int(W * 0.04) + 1, int(W * 0.96))
+    stride = 4 if min(H, W) >= 1000 else 1
+    is_u16 = rgb_src.dtype == np.uint16
+    max_dn = 65535.0 if is_u16 else 255.0
+    ft = str(film_type)
+
+    if ft in ("color_negative", "bw_negative"):
+        roi_s = np.clip(rgb_src[y0:y1:stride, x0:x1:stride].astype(np.float32) / np.float32(max_dn), 1e-5, 1.0)
+        roi_lum = 0.299 * roi_s[..., 0] + 0.587 * roi_s[..., 1] + 0.114 * roi_s[..., 2]
+        vm = roi_lum > 0.015
+        has_valid = np.count_nonzero(vm) > max(64, int(roi_lum.size * 0.05))
+        roi_valid = roi_s[vm] if has_valid else roi_s.reshape(-1, 3)
+        base_rgb_norm = np.maximum(np.percentile(roi_valid, 99.6, axis=0), 0.03).astype(np.float32)
+
+        n_lut = 65536 if is_u16 else 256
+        dn_grid = np.arange(n_lut, dtype=np.float32)
+        roi_raw = rgb_src[y0:y1:stride, x0:x1:stride]
+        roi_d_full = np.empty(roi_raw.shape, dtype=np.float32)
+        for ch in range(3):
+            lut_ch = (-np.log10(np.clip((dn_grid / np.float32(max_dn)) / base_rgb_norm[ch], 1e-4, 1.0))).astype(
+                np.float32
+            )
+            roi_d_full[..., ch] = lut_ch[roi_raw[..., ch]]
+        roi_d = roi_d_full[vm] if has_valid else roi_d_full.reshape(-1, 3)
+        pcts = np.percentile(roi_d, [float(black_clip_pct), 100.0 - float(white_clip_pct)], axis=0).astype(np.float32)
+        d_low, d_high = pcts[0], pcts[1]
+        span = np.maximum(d_high - d_low, np.float32(0.14)).astype(np.float32)
+
+        gamma_blend = np.ones(3, dtype=np.float32)
+        if ft == "color_negative":
+            pos_roi = _filmic_shoulder((roi_d - d_low[None, :]) / span[None, :], knee=0.84, roll=0.32)
+            med = np.clip(np.median(pos_roi, axis=0), 0.05, 0.95)
+            med_gray = float(np.mean(med))
+            gamma_ch = np.clip(np.log(med_gray) / np.log(med), 0.80, 1.25)
+            gamma_blend = (1.0 + 0.65 * (gamma_ch - 1.0)).astype(np.float32)
+
+        return {
+            "film_type": ft,
+            "base_rgb_norm": [float(x) for x in base_rgb_norm],
+            "d_low": [float(x) for x in d_low],
+            "d_high": [float(x) for x in d_high],
+            "gamma_blend": [float(x) for x in gamma_blend],
+        }
+
+    roi = np.clip(rgb_src[y0:y1:stride, x0:x1:stride].astype(np.float32) / np.float32(max_dn), 1e-5, 1.0)
+    roi_lum = 0.299 * roi[..., 0] + 0.587 * roi[..., 1] + 0.114 * roi[..., 2]
+    vm = roi_lum > 0.015
+    has_valid = np.count_nonzero(vm) > max(64, int(roi_lum.size * 0.05))
+    roi_valid = roi[vm] if has_valid else roi.reshape(-1, 3)
+    pcts = np.percentile(roi_valid, [float(black_clip_pct), 100.0 - float(white_clip_pct)])
+    return {
+        "film_type": ft,
+        "pos_lo": float(pcts[0]),
+        "pos_hi": float(pcts[1]),
+    }
+
+
 def _develop_to_pos_f32(
     raw_rgb: Optional[np.ndarray],
     params: RenderParams,
@@ -1762,6 +1837,19 @@ def _develop_to_pos_f32(
     sharpness = float(params.sharpness)
     rotation_deg = int(params.rotation_deg)
     flip_horizontal = bool(params.flip_horizontal)
+    cmy_c = int(params.cmy_c)
+    cmy_m = int(params.cmy_m)
+    cmy_y = int(params.cmy_y)
+    cmy_d = int(params.cmy_d)
+    eff_ev = exposure_ev - cmy_d * 0.05
+    has_cmy_color = (cmy_c != 0) or (cmy_m != 0) or (cmy_y != 0)
+    cmy_gain = np.array(
+        [2.0 ** (-cmy_c * 0.03), 2.0 ** (-cmy_m * 0.03), 2.0 ** (-cmy_y * 0.03)],
+        dtype=np.float32,
+    )
+
+    lock = params.locked_calibration
+    use_lock = isinstance(lock, dict) and str(lock.get("film_type", "")) == film_type
 
     if film_type in ("color_negative", "bw_negative"):
         rgb_src = (
@@ -1769,78 +1857,113 @@ def _develop_to_pos_f32(
             if (raw_rgb is not None and raw_rgb.size > 0)
             else None
         )
+        has_neg_lock = (
+            use_lock
+            and "base_rgb_norm" in lock
+            and "d_low" in lock
+            and "d_high" in lock
+            and "gamma_blend" in lock
+        )
 
-        if density_f32 is None:
-            assert rgb_src is not None
-            is_u16 = rgb_src.dtype == np.uint16
-            max_dn = 65535.0 if is_u16 else 255.0
-            roi_s = np.clip(rgb_src[y0:y1:stride, x0:x1:stride].astype(np.float32) / np.float32(max_dn), 1e-5, 1.0)
-            roi_lum = 0.299 * roi_s[..., 0] + 0.587 * roi_s[..., 1] + 0.114 * roi_s[..., 2]
-            vm = roi_lum > 0.015
-            has_valid = np.count_nonzero(vm) > max(64, int(roi_lum.size * 0.05))
-            roi_valid = roi_s[vm] if has_valid else roi_s.reshape(-1, 3)
-            base_rgb_norm = np.maximum(np.percentile(roi_valid, 99.6, axis=0), 0.03).astype(np.float32)
-
-            n_lut = 65536 if is_u16 else 256
-            dn_grid = np.arange(n_lut, dtype=np.float32)
-            roi_raw = rgb_src[y0:y1:stride, x0:x1:stride]
-            roi_d_full = np.empty(roi_raw.shape, dtype=np.float32)
-            for ch in range(3):
-                lut_ch = (-np.log10(np.clip((dn_grid / np.float32(max_dn)) / base_rgb_norm[ch], 1e-4, 1.0))).astype(
-                    np.float32
+        if has_neg_lock:
+            lock_base = np.maximum(np.array(lock["base_rgb_norm"], dtype=np.float32), np.float32(0.03))
+            d_low = np.array(lock["d_low"], dtype=np.float32)
+            d_high = np.array(lock["d_high"], dtype=np.float32)
+            gamma_blend = np.array(lock["gamma_blend"], dtype=np.float32)
+            if density_f32 is None:
+                assert rgb_src is not None
+                base_rgb_norm = lock_base
+                D_use = None
+                can_direct_lut = rgb_src.dtype in (np.uint16, np.uint8)
+            else:
+                D_use = density_f32
+                if base_rgb_norm is not None:
+                    delta = np.log10(np.maximum(lock_base, np.float32(1e-4)) / np.maximum(base_rgb_norm, np.float32(1e-4))).astype(np.float32)
+                    d_low = d_low - delta
+                    d_high = d_high - delta
+                can_direct_lut = (
+                    rgb_src is not None
+                    and base_rgb_norm is not None
+                    and defect_mask is not None
+                    and defect_mask.shape[:2] == (H, W)
+                    and rgb_src.shape[:2] == (H, W)
+                    and rgb_src.dtype in (np.uint16, np.uint8)
                 )
-                roi_d_full[..., ch] = lut_ch[roi_raw[..., ch]]
-            D_use = None
-            can_direct_lut = rgb_src.dtype in (np.uint16, np.uint8)
+            span = np.maximum(d_high - d_low, np.float32(0.14)).astype(np.float32)
         else:
-            D_use = density_f32
-            # Prioritize restored (base_rgb_norm, D_use) over raw_rgb so opaque dark dust
-            # inside the ROI does not shift vm / d_low / d_high / gamma_blend.
-            if base_rgb_norm is not None:
-                roi_d_full = D_use[y0:y1:stride, x0:x1:stride]
-                roi_s = base_rgb_norm[None, None, :] * np.power(10.0, -roi_d_full)
-                roi_lum = 0.299 * roi_s[..., 0] + 0.587 * roi_s[..., 1] + 0.114 * roi_s[..., 2]
-            elif rgb_src is not None:
-                max_dn = 65535.0 if rgb_src.dtype == np.uint16 else 255.0
+            if density_f32 is None:
+                assert rgb_src is not None
+                is_u16 = rgb_src.dtype == np.uint16
+                max_dn = 65535.0 if is_u16 else 255.0
                 roi_s = np.clip(rgb_src[y0:y1:stride, x0:x1:stride].astype(np.float32) / np.float32(max_dn), 1e-5, 1.0)
                 roi_lum = 0.299 * roi_s[..., 0] + 0.587 * roi_s[..., 1] + 0.114 * roi_s[..., 2]
-                roi_d_full = D_use[y0:y1:stride, x0:x1:stride]
+                vm = roi_lum > 0.015
+                has_valid = np.count_nonzero(vm) > max(64, int(roi_lum.size * 0.05))
+                roi_valid = roi_s[vm] if has_valid else roi_s.reshape(-1, 3)
+                base_rgb_norm = np.maximum(np.percentile(roi_valid, 99.6, axis=0), 0.03).astype(np.float32)
+
+                n_lut = 65536 if is_u16 else 256
+                dn_grid = np.arange(n_lut, dtype=np.float32)
+                roi_raw = rgb_src[y0:y1:stride, x0:x1:stride]
+                roi_d_full = np.empty(roi_raw.shape, dtype=np.float32)
+                for ch in range(3):
+                    lut_ch = (-np.log10(np.clip((dn_grid / np.float32(max_dn)) / base_rgb_norm[ch], 1e-4, 1.0))).astype(
+                        np.float32
+                    )
+                    roi_d_full[..., ch] = lut_ch[roi_raw[..., ch]]
+                D_use = None
+                can_direct_lut = rgb_src.dtype in (np.uint16, np.uint8)
             else:
-                roi_d_full = D_use[y0:y1:stride, x0:x1:stride]
-                roi_lum = np.ones(roi_d_full[..., 0].shape, dtype=np.float32)
-            vm = roi_lum > 0.015
-            has_valid = np.count_nonzero(vm) > max(64, int(roi_lum.size * 0.05))
-            can_direct_lut = (
-                rgb_src is not None
-                and base_rgb_norm is not None
-                and defect_mask is not None
-                and defect_mask.shape[:2] == (H, W)
-                and rgb_src.shape[:2] == (H, W)
-                and rgb_src.dtype in (np.uint16, np.uint8)
-            )
+                D_use = density_f32
+                # Prioritize restored (base_rgb_norm, D_use) over raw_rgb so opaque dark dust
+                # inside the ROI does not shift vm / d_low / d_high / gamma_blend.
+                if base_rgb_norm is not None:
+                    roi_d_full = D_use[y0:y1:stride, x0:x1:stride]
+                    roi_s = base_rgb_norm[None, None, :] * np.power(10.0, -roi_d_full)
+                    roi_lum = 0.299 * roi_s[..., 0] + 0.587 * roi_s[..., 1] + 0.114 * roi_s[..., 2]
+                elif rgb_src is not None:
+                    max_dn = 65535.0 if rgb_src.dtype == np.uint16 else 255.0
+                    roi_s = np.clip(rgb_src[y0:y1:stride, x0:x1:stride].astype(np.float32) / np.float32(max_dn), 1e-5, 1.0)
+                    roi_lum = 0.299 * roi_s[..., 0] + 0.587 * roi_s[..., 1] + 0.114 * roi_s[..., 2]
+                    roi_d_full = D_use[y0:y1:stride, x0:x1:stride]
+                else:
+                    roi_d_full = D_use[y0:y1:stride, x0:x1:stride]
+                    roi_lum = np.ones(roi_d_full[..., 0].shape, dtype=np.float32)
+                vm = roi_lum > 0.015
+                has_valid = np.count_nonzero(vm) > max(64, int(roi_lum.size * 0.05))
+                can_direct_lut = (
+                    rgb_src is not None
+                    and base_rgb_norm is not None
+                    and defect_mask is not None
+                    and defect_mask.shape[:2] == (H, W)
+                    and rgb_src.shape[:2] == (H, W)
+                    and rgb_src.dtype in (np.uint16, np.uint8)
+                )
 
-        roi_d = roi_d_full[vm] if has_valid else roi_d_full.reshape(-1, 3)
-        pcts = np.percentile(roi_d, [black_clip_pct, 100.0 - white_clip_pct], axis=0).astype(np.float32)
-        d_low, d_high = pcts[0], pcts[1]
-        span = np.maximum(d_high - d_low, np.float32(0.14)).astype(np.float32)
+            roi_d = roi_d_full[vm] if has_valid else roi_d_full.reshape(-1, 3)
+            pcts = np.percentile(roi_d, [black_clip_pct, 100.0 - white_clip_pct], axis=0).astype(np.float32)
+            d_low, d_high = pcts[0], pcts[1]
+            span = np.maximum(d_high - d_low, np.float32(0.14)).astype(np.float32)
 
-        gamma_blend = np.ones(3, dtype=np.float32)
-        if film_type == "color_negative":
-            pos_roi = _filmic_shoulder((roi_d - d_low[None, :]) / span[None, :], knee=0.84, roll=0.32)
-            med = np.clip(np.median(pos_roi, axis=0), 0.05, 0.95)
-            med_gray = float(np.mean(med))
-            gamma_ch = np.clip(np.log(med_gray) / np.log(med), 0.80, 1.25)
-            gamma_blend = (1.0 + 0.65 * (gamma_ch - 1.0)).astype(np.float32)
+            gamma_blend = np.ones(3, dtype=np.float32)
+            if film_type == "color_negative":
+                pos_roi = _filmic_shoulder((roi_d - d_low[None, :]) / span[None, :], knee=0.84, roll=0.32)
+                med = np.clip(np.median(pos_roi, axis=0), 0.05, 0.95)
+                med_gray = float(np.mean(med))
+                gamma_ch = np.clip(np.log(med_gray) / np.log(med), 0.80, 1.25)
+                gamma_blend = (1.0 + 0.65 * (gamma_ch - 1.0)).astype(np.float32)
 
         LUT_N = 16384
         d_grid = np.linspace(0.0, 4.0, LUT_N, dtype=np.float32)
         scale_idx = np.float32((LUT_N - 1) / 4.0)
         max_idx = np.float32(LUT_N - 1.00001)
 
-        has_exp = abs(exposure_ev) > 1e-3
-        gain = float(2.0 ** exposure_ev)
-        has_wb = abs(temperature) > 1e-2 or abs(tint) > 1e-2
+        has_exp = abs(eff_ev) > 1e-3
+        gain = float(2.0 ** eff_ev)
+        has_wb = abs(temperature) > 1e-2 or abs(tint) > 1e-2 or has_cmy_color
         wb = np.array([1.0 + temperature * 0.004, 1.0 - tint * 0.003, 1.0 - temperature * 0.004], dtype=np.float32)
+        if has_cmy_color:
+            wb = wb * cmy_gain
         has_contrast = abs(contrast - 1.0) > 1e-3
 
         m_bool = (defect_mask > 0) if defect_mask is not None else None
@@ -1941,20 +2064,25 @@ def _develop_to_pos_f32(
         else:
             return None
 
-        roi = img[y0:y1:stride, x0:x1:stride]
-        roi_lum = 0.299 * roi[..., 0] + 0.587 * roi[..., 1] + 0.114 * roi[..., 2]
-        vm = roi_lum > 0.015
-        has_valid = np.count_nonzero(vm) > max(64, int(roi_lum.size * 0.05))
-        roi_valid = roi[vm] if has_valid else roi.reshape(-1, 3)
-        pcts = np.percentile(roi_valid, [black_clip_pct, 100.0 - white_clip_pct])
-        lo, hi = float(pcts[0]), float(pcts[1])
+        if use_lock and "pos_lo" in lock and "pos_hi" in lock:
+            lo, hi = float(lock["pos_lo"]), float(lock["pos_hi"])
+        else:
+            roi = img[y0:y1:stride, x0:x1:stride]
+            roi_lum = 0.299 * roi[..., 0] + 0.587 * roi[..., 1] + 0.114 * roi[..., 2]
+            vm = roi_lum > 0.015
+            has_valid = np.count_nonzero(vm) > max(64, int(roi_lum.size * 0.05))
+            roi_valid = roi[vm] if has_valid else roi.reshape(-1, 3)
+            pcts = np.percentile(roi_valid, [black_clip_pct, 100.0 - white_clip_pct])
+            lo, hi = float(pcts[0]), float(pcts[1])
         pos = np.clip((img - np.float32(lo)) / np.float32(max(hi - lo, 0.05)), np.float32(0.0), np.float32(1.0))
         pos = np.power(pos, np.float32(1.0 / 2.2))
 
-        if abs(exposure_ev) > 1e-3:
-            pos = np.clip(pos * np.float32(2.0 ** exposure_ev), np.float32(0.0), np.float32(1.0))
-        if abs(temperature) > 1e-2 or abs(tint) > 1e-2:
+        if abs(eff_ev) > 1e-3:
+            pos = np.clip(pos * np.float32(2.0 ** eff_ev), np.float32(0.0), np.float32(1.0))
+        if abs(temperature) > 1e-2 or abs(tint) > 1e-2 or has_cmy_color:
             wb = np.array([1.0 + temperature * 0.004, 1.0 - tint * 0.003, 1.0 - temperature * 0.004], dtype=np.float32)
+            if has_cmy_color:
+                wb = wb * cmy_gain
             pos = np.clip(pos * wb[None, None, :], np.float32(0.0), np.float32(1.0))
         if abs(contrast - 1.0) > 1e-3:
             centered = pos - np.float32(0.5)

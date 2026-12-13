@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import sys
 from typing import Optional
 
 from .sense_codes import SenseInfo
@@ -99,12 +100,19 @@ class ScannerTransport:
 
 
 def discover_all_scanners() -> list[DeviceSummary]:
-    """Discover all connected Coolscan scanners across USB (usbscan) and FireWire (scsiscan)."""
-    from .scsi_transport import ScsiScanTransport
-    from .usb_transport import UsbScanTransport
+    """Discover all connected Coolscan scanners across platform-appropriate USB & FireWire transports."""
+    if sys.platform == "win32":
+        from .scsi_transport import ScsiScanTransport
+        from .usb_transport import UsbScanTransport
+
+        transport_classes = (UsbScanTransport, ScsiScanTransport)
+    else:
+        from .libusb_transport import LibUsbScanTransport
+
+        transport_classes = (LibUsbScanTransport,)
 
     found: list[DeviceSummary] = []
-    for cls in (UsbScanTransport, ScsiScanTransport):
+    for cls in transport_classes:
         try:
             found.extend(cls.discover())
         except Exception:
@@ -117,24 +125,41 @@ def create_transport(
     device_path: Optional[str] = None,
 ) -> ScannerTransport:
     """Instantiate the appropriate transport for a summary, device path, or auto-discovered scanner."""
+    from .libusb_transport import LibUsbScanTransport
     from .scsi_transport import ScsiScanTransport
     from .usb_transport import UsbScanTransport
 
     if summary is not None:
         if summary.bus_type == "firewire":
+            if sys.platform != "win32":
+                raise TransportError(
+                    "FireWire(IEEE 1394) 스캐너는 현재 Windows 환경에서만 지원됩니다.",
+                    disconnected=True,
+                )
             return ScsiScanTransport(device_path=summary.device_path)
+        if sys.platform != "win32" or summary.device_path.lower().startswith("libusb://"):
+            return LibUsbScanTransport(device_path=summary.device_path)
         return UsbScanTransport(device_path=summary.device_path)
 
     if device_path is not None:
         lower = device_path.lower()
+        if lower.startswith("libusb://"):
+            return LibUsbScanTransport(device_path=device_path)
         if "scanner" in lower or "sbp2" in lower:
+            if sys.platform != "win32":
+                raise TransportError(
+                    "FireWire(IEEE 1394) 스캐너는 현재 Windows 환경에서만 지원됩니다.",
+                    disconnected=True,
+                )
             return ScsiScanTransport(device_path=device_path)
+        if sys.platform != "win32":
+            return LibUsbScanTransport(device_path=device_path)
         return UsbScanTransport(device_path=device_path)
 
     devices = discover_all_scanners()
     if not devices:
         raise TransportError(
-            "연결된 Coolscan 스캐너(V ED USB / 4000 ED FireWire)를 찾지 못했습니다. 전원 및 케이블 연결을 확인해 주세요.",
+            "연결된 Coolscan 스캐너(V ED / 5000 ED USB / 4000 ED FireWire)를 찾지 못했습니다. 전원 및 케이블 연결을 확인해 주세요.",
             disconnected=True,
         )
     return create_transport(summary=devices[0])
