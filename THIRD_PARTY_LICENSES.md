@@ -38,17 +38,17 @@ This project uses or references the following third-party software libraries, bu
 - **Website**: https://python-pillow.org/
 - **Notes**: Python Imaging Library fork for image loading, manipulation, and saving.
 
-### PyUSB (`pyusb`)
+### PyUSB
 - **License**: BSD-3-Clause License
-- **Copyright / Author**: Wander Lairson Costa and contributors
+- **Copyright / Author**: Wander Lairson Costa and PyUSB contributors
 - **Website**: https://github.com/pyusb/pyusb
-- **Notes**: Cross-platform USB access library used on non-Windows platforms (such as macOS) for raw SCSI over USB transport.
+- **Notes**: Python USB access library used on non-Windows platforms (including macOS) for Raw SCSI over USB communication (`coolscan/libusb_transport.py`).
 
-### libusb
+### libusb (`libusb-1.0`)
 - **License**: GNU Lesser General Public License v2.1 or later (LGPL-2.1-or-later)
-- **Copyright / Author**: libusb contributors
+- **Copyright / Author**: libusb developers
 - **Website**: https://libusb.info/
-- **Notes**: Native user-space USB backend dynamically loaded by PyUSB on non-Windows platforms (e.g., macOS).
+- **Notes**: Cross-platform C USB library used as the macOS backend for PyUSB and optionally bundled (`libusb-1.0.dylib`) in standalone macOS `.app` builds.
 
 ---
 
