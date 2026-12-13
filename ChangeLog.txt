@@ -1,5 +1,22 @@
 # Scan Studio for coolscan ChangeLog
 
+## [Unreleased]
+### Added / Fixed / Changed
+- **macOS 포팅 및 `libusb`/PyUSB 전송 백엔드 (`coolscan/libusb_transport.py`, `run_scan_studio_macos.sh`, `build_macos.sh`, `main.py`, `requirements.txt`)**:
+  - 비-Windows 환경용 `LibUsbScanTransport`와 macOS 실행/번들 빌드 스크립트(`run_scan_studio_macos.sh`, `build_macos.sh`), macOS 앱 번들 내 `libusb` 탐색 및 시작 진단·네이티브 알림 처리를 추가하고 `execute_cdb(chunk_size=...)` 인터페이스를 전 전송 백엔드에 통일했습니다.
+- **Super Coolscan 5000 ED (`LS-5000`) 지원 (`coolscan/scanner.py`)**:
+  - `LS-5000` 전용 16-bit·멀티샘플링 `ScannerProfile`, 보정된 `LS5000_OVERVIEW_LINE_PITCH_MUD` 및 `LS5000_Y_SCALE = 1.0195`, 400 DPI 자동 Y보정 프로브를 추가하고 기존 `LS-50`/`LS-4000` Windows 경로와의 하위 호환성을 유지했습니다.
+- **노리츠(Noritsu) 스타일 CMY·D 워크플로우 및 단축키 (`coolscan/gui/main_window.py`, `coolscan/processing.py`)**:
+  - 3×3 CMY·D 키패드, 표준/macOS 키보드 공용 `1~9` 및 `Shift+1~9`(5스텝) 단축키, Tab 1 콤팩트 보정·회전 바, 단일 패스 컷 썸네일 오버레이를 추가했습니다.
+- **양방향 동기화 `스트립 컬러,노출 잠금` 및 자동 위치 맞춤 고도화 (`coolscan/gui/main_window.py`, `coolscan/gui/strip_canvas.py`, `coolscan/processing.py`)**:
+  - Tab 1 ↔ Tab 2 양방향 동기화 `스트립 컬러,노출 잠금`과 스트립 기준 필름 베이스/화이트밸런스/AE 고정(`extract_strip_calibration`, `RenderParams.locked_calibration`, IR `density_f32` 로그 오프셋 보정)을 구현했습니다(잠금 해제 시 컷별 개별 자동 현상).
+  - 프리뷰 우측 빈 여백 트리밍(`y_mm=0` 및 `px/mm` 불변 유지)과 35mm 6컷·XPan 3컷(`66.5 mm` 피치)·슬라이드 포지티브 Dmax 경계 자동 정렬을 고도화했습니다.
+- **기본 자동 Y보정 활성화 및 Windows Tab 1 최소 창 폭 레이아웃 수정 (`coolscan/gui/main_window.py`)**:
+  - `프리뷰 시 자동 Y보정` 기본값을 ON으로 전환(`app/auto_y_cal_default_v2` 1회 마이그레이션)했습니다.
+  - Tab 1 상단 체크박스 3종(`프리뷰 시 자동 Y보정`, `선단 보강`, `스트립 컬러,노출 잠금`)을 전용 옵션 줄(`row1_opts`)로 분리해 Windows에서도 메인 창 최소 가로폭 `<= 1340px` 기준을 충족하도록 수정했습니다.
+- **모의 하드웨어·GUI 회귀 테스트 확장 (`tests/test_panorama.py`)**:
+  - `LS-50` / `LS-4000` / `LS-5000` 프로토콜 및 프로파일, 스트립 컬러 잠금, XPan 정렬, 노리츠 단축키 회귀 테스트를 포함해 총 20종 테스트를 정비했습니다.
+
 ## [v1.1.0] - 2026-12-12
 ### Added / Fixed / Changed
 - **다중 타일 무이음새 파노라마 스캔 (`coolscan/panorama.py`, `coolscan/scanner.py`, `coolscan/gui/main_window.py`, `coolscan/gui/strip_canvas.py`)**:

@@ -1142,7 +1142,7 @@ class CoolscanMainWindow(QMainWindow):
         lay.setContentsMargins(10, 10, 10, 10)
         lay.setSpacing(8)
 
-        # Action row 1a: Preview Scan, View, Auto-Align, Auto-Y & Zoom
+        # Action row 1a: Preview Scan, View, Auto-Align & Zoom
         row1a = QHBoxLayout()
         row1a.setSpacing(5)
         self._btn_scan_strip = QPushButton("통스트립 프리뷰 스캔 (100 DPI)")
@@ -1159,33 +1159,6 @@ class CoolscanMainWindow(QMainWindow):
         self._btn_auto_align.clicked.connect(self._on_auto_align_frames_clicked)
         row1a.addWidget(self._btn_auto_align)
 
-        self._chk_auto_y_cal = QCheckBox("프리뷰 시 자동 Y보정")
-        self._chk_auto_y_cal.setChecked(True)
-        self._chk_auto_y_cal.setToolTip(
-            "선택 시(기본값) 통스트립 프리뷰 직후 저해상도 1패스 프로브로 현재 스트립의 실제 Y 오프셋(mm)을 자동 측정·적용합니다. "
-            "해제 시 수동 Y 보정값만 사용하며 통스트립 프리뷰만 실행합니다."
-        )
-        row1a.addWidget(self._chk_auto_y_cal)
-
-        self._chk_prepend_lead = QCheckBox("선단 보강")
-        self._chk_prepend_lead.setChecked(False)
-        self._chk_prepend_lead.setToolTip(
-            "선택 시 97 DPI 통스트립 프리뷰 직후 필름 선단(hw_y=0)을 추가 스캔해 "
-            "누락된 앞쪽 영역(약 1.3~3 mm)을 프리뷰 왼쪽에 자동 병합합니다. (약 15~18초 추가 소요)"
-        )
-        row1a.addWidget(self._chk_prepend_lead)
-
-        self._chk_lock_strip_color = QCheckBox("스트립 컬러,노출 잠금")
-        self._chk_lock_strip_color.setChecked(False)
-        self._chk_lock_strip_color.setToolTip(
-            "선택 시 통스트립 전체 기준으로 필름 베이스·농도·화이트밸런스와 스캐너 노출(AE)을 "
-            "개별 컷 프리뷰·스캔·보정·저장 전체에 동일하게 고정합니다. "
-            "해제 시 각 컷마다 자동 노출 및 개별 색보정을 적용합니다. "
-            "(개별 컷 CMY·D 및 슬라이더 보정은 항상 추가 적용됩니다.)"
-        )
-        self._chk_lock_strip_color.toggled.connect(self._on_lock_strip_color_toggled)
-        row1a.addWidget(self._chk_lock_strip_color)
-
         row1a.addStretch(1)
         for z_txt, z_tip, z_w, z_arg in [
             ("-", "스트립 축소", 30, 1.0 / 1.25),
@@ -1201,6 +1174,39 @@ class CoolscanMainWindow(QMainWindow):
                 self._btn_strip_zoom_reset = btn_z
             row1a.addWidget(btn_z)
         lay.addLayout(row1a)
+
+        # Action row 1_opts: Auto-Y, Lead Prepend & Strip Color/Exposure Lock
+        row1_opts = QHBoxLayout()
+        row1_opts.setSpacing(10)
+        self._chk_auto_y_cal = QCheckBox("프리뷰 시 자동 Y보정")
+        self._chk_auto_y_cal.setChecked(True)
+        self._chk_auto_y_cal.setToolTip(
+            "선택 시(기본값) 통스트립 프리뷰 직후 저해상도 1패스 프로브로 현재 스트립의 실제 Y 오프셋(mm)을 자동 측정·적용합니다. "
+            "해제 시 수동 Y 보정값만 사용하며 통스트립 프리뷰만 실행합니다."
+        )
+        row1_opts.addWidget(self._chk_auto_y_cal)
+
+        self._chk_prepend_lead = QCheckBox("선단 보강")
+        self._chk_prepend_lead.setChecked(False)
+        self._chk_prepend_lead.setToolTip(
+            "선택 시 97 DPI 통스트립 프리뷰 직후 필름 선단(hw_y=0)을 추가 스캔해 "
+            "누락된 앞쪽 영역(약 1.3~3 mm)을 프리뷰 왼쪽에 자동 병합합니다. (약 15~18초 추가 소요)"
+        )
+        row1_opts.addWidget(self._chk_prepend_lead)
+
+        self._chk_lock_strip_color = QCheckBox("스트립 컬러,노출 잠금")
+        self._chk_lock_strip_color.setChecked(False)
+        self._chk_lock_strip_color.setToolTip(
+            "선택 시 통스트립 전체 기준으로 필름 베이스·농도·화이트밸런스와 스캐너 노출(AE)을 "
+            "개별 컷 프리뷰·스캔·보정·저장 전체에 동일하게 고정합니다. "
+            "해제 시 각 컷마다 자동 노출 및 개별 색보정을 적용합니다. "
+            "(개별 컷 CMY·D 및 슬라이더 보정은 항상 추가 적용됩니다.)"
+        )
+        self._chk_lock_strip_color.toggled.connect(self._on_lock_strip_color_toggled)
+        row1_opts.addWidget(self._chk_lock_strip_color)
+
+        row1_opts.addStretch(1)
+        lay.addLayout(row1_opts)
 
         # Action row 1b: Presets, Panorama Mode, Cut Add/Del & Nudge
         row1b = QHBoxLayout()

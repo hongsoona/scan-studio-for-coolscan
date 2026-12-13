@@ -26,17 +26,29 @@ This project uses or references the following third-party software libraries, bu
 - **Website**: https://numpy.org/
 - **Notes**: Fundamental package for numerical array computing in Python.
 
-### OpenCV (`opencv-python`)
+### OpenCV (`opencv-python-headless`)
 - **License**: Apache License 2.0
 - **Copyright / Author**: OpenCV team
 - **Website**: https://opencv.org/
-- **Notes**: Computer vision and image processing library. Note that prebuilt `opencv-python` wheels include bundled third-party components (such as codec and GUI/runtime libraries) subject to their respective open-source licenses.
+- **Notes**: Computer vision and image processing library (headless build without HighGUI/Media Foundation dependencies). Note that prebuilt `opencv-python-headless` wheels include bundled third-party components subject to their respective open-source licenses.
 
 ### Pillow
 - **License**: MIT-CMU License (Historical Permission Notice and Disclaimer)
 - **Copyright / Author**: Jeffrey A. Clark and contributors
 - **Website**: https://python-pillow.org/
 - **Notes**: Python Imaging Library fork for image loading, manipulation, and saving.
+
+### PyUSB (`pyusb`)
+- **License**: BSD-3-Clause License
+- **Copyright / Author**: Wander Lairson Costa and contributors
+- **Website**: https://github.com/pyusb/pyusb
+- **Notes**: Cross-platform USB access library used on non-Windows platforms (such as macOS) for raw SCSI over USB transport.
+
+### libusb
+- **License**: GNU Lesser General Public License v2.1 or later (LGPL-2.1-or-later)
+- **Copyright / Author**: libusb contributors
+- **Website**: https://libusb.info/
+- **Notes**: Native user-space USB backend dynamically loaded by PyUSB on non-Windows platforms (e.g., macOS).
 
 ---
 
