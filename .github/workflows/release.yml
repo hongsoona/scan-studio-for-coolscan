@@ -179,8 +179,14 @@ jobs:
     if: startsWith(github.ref, 'refs/tags/v')
     env:
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      GH_REPO: ${{ github.repository }}
       APP_VERSION: ${{ needs.build-windows.outputs.app_version }}
     steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
       - name: Download build artifacts
         uses: actions/download-artifact@v4
         with:
@@ -222,4 +228,4 @@ jobs:
           EOF
           sed -i "s/^          //" release_notes.md
           sed -i "s/__VER__/${ver}/g" release_notes.md
-          gh release create "v${ver}" release-assets/* --title "Scan Studio for coolscan v${ver}" --notes-file release_notes.md
+          gh release create "v${ver}" release-assets/* --repo "${GITHUB_REPOSITORY}" --title "Scan Studio for coolscan v${ver}" --notes-file release_notes.md
