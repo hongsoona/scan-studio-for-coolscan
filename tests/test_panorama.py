@@ -3000,6 +3000,566 @@ class TestPanoramaPipeline(unittest.TestCase):
                 win2._preview_worker.wait(5000)
                 win2.close()
 
+    def test_ls9000_stage1_discovery_vpd_and_holder_diagnostics(self) -> None:
+        from coolscan.scanner import ScannerProfile, _decode_ls9000_holder
+        from coolscan.scsi_transport import _is_supported_scsi_product, _map_scsi_model
+
+        # 1. SCSI transport product matching preserves LS-4000 and accepts LS-9000
+        self.assertTrue(_is_supported_scsi_product("LS-4000 ED"))
+        self.assertTrue(_is_supported_scsi_product("LS-9000 ED"))
+        self.assertFalse(_is_supported_scsi_product("Generic Scanner"))
+        self.assertEqual(_map_scsi_model("LS-9000 ED")[0], "LS-9000")
+        self.assertEqual(_map_scsi_model("LS-4000 ED")[0], "LS-4000")
+
+        # 2. ScannerProfile defaults for LS-9000 (without affecting LS-50/4000/5000)
+        p9000 = ScannerProfile.for_model("LS-9000 ED")
+        self.assertEqual(p9000.model_key, "LS-9000")
+        self.assertEqual(p9000.mud, 4000)
+        self.assertEqual(p9000.max_bits, 16)
+        self.assertEqual(p9000.max_x_mud, 8964)
+        self.assertEqual(p9000.slot_max_h_mud, 13176)
+        self.assertEqual(p9000.max_y_mud, 33228)
+        self.assertTrue(p9000.supports_multisampling)
+        self.assertFalse(p9000.use_usb_512_block_padding)
+        self.assertEqual(p9000.ccd_lines, 3)
+        self.assertEqual(p9000.focus_max, 450)
+
+        # Verify existing model constants untouched
+        self.assertAlmostEqual(CoolscanScanner.LS4000_Y_OFFSET_MM, 3.80, places=3)
+        self.assertAlmostEqual(CoolscanScanner.LS50_Y_OFFSET_MM, 1.5, places=3)
+        self.assertAlmostEqual(CoolscanScanner.LS5000_Y_OFFSET_MM, 1.0, places=3)
+        self.assertAlmostEqual(CoolscanScanner.LS50_Y_SCALE, 1.0195, places=5)
+        self.assertAlmostEqual(CoolscanScanner.LS5000_Y_SCALE, 1.0195, places=5)
+
+        # 3. Holder string decoder coverage
+        self.assertEqual(_decode_ls9000_holder(0x10, "Unknown")[0], "NONE")
+        self.assertEqual(_decode_ls9000_holder(0x18, "Brownie Strip Film with G")[0], "FH-869G")
+        self.assertEqual(_decode_ls9000_holder(0x14, "Brownie Strip Film")[0], "FH-869S")
+        self.assertEqual(_decode_ls9000_holder(0x19, "Brownie Strip Film Rotatable")[0], "FH-869GR")
+        self.assertEqual(_decode_ls9000_holder(0x12, "35mm Strip Film")[0], "FH-835S")
+        self.assertEqual(_decode_ls9000_holder(0x11, "35mm Mount Film")[0], "FH-835M")
+        self.assertEqual(_decode_ls9000_holder(0x15, "Medical Slide")[0], "FH-8G1")
+
+        # 4. Real-captured LS-9000 VPD & Unit Attention diagnostic sequence (empty vs FH-869G)
+        vpd_c1_fh869g = bytes.fromhex(
+            "06 C1 00 57 01 00 3B 00 0F 00 00 01 00 01 01 18 42 12 0F A0 0F A0 02 9A "
+            "00 00 23 03 00 00 00 00 00 00 00 00 00 00 23 04 0F A0 0F A0 01 4D 00 00 "
+            "81 CB 00 00 00 00 00 00 00 00 00 00 33 78 00 00 00 00 00 00 00 00 00 53 "
+            "00 53 01 01 00 00 01 C2 00 00 10 27 10 0C 03 00 53 00 1B"
+        )
+        vpd_c1_empty = bytes.fromhex(
+            "06 C1 00 57 01 00 3B 00 0F 00 00 01 00 01 01 10 42 12 0F A0 0F A0 02 9A "
+            "00 00 27 0F 00 00 00 00 00 00 00 00 00 00 27 10 0F A0 0F A0 01 4D 00 00 "
+            "36 23 00 00 00 00 00 00 00 00 00 00 36 24 00 00 00 00 00 00 00 00 00 53 "
+            "00 53 00 00 00 00 01 C2 00 00 10 27 10 0C 03 00 53 00 1B"
+        )
+
+        class _MockLS9000DiagTransport(ScannerTransport):
+            def __init__(self, holder_inserted: bool) -> None:
+                super().__init__()
+                self.holder_inserted = holder_inserted
+                self.summary = DeviceSummary(
+                    device_path=r"\\.\Scanner0",
+                    bus_type="firewire",
+                    model_name="Super Coolscan 9000 ED (LS-9000)",
+                    product_code="LS-9000",
+                    revision="1.01",
+                )
+                self._open = True
+                self.e1_requests: list[tuple[int, int]] = []
+                self._tur_seq = (
+                    [
+                        SenseInfo(b"", 0x70, 0x06, 0x28, 0x00),
+                        SenseInfo(b"", 0x70, 0x06, 0x3F, 0x03),
+                        SenseInfo(b"", 0x00, 0x00, 0x00, 0x00),
+                    ]
+                    if holder_inserted
+                    else [
+                        SenseInfo(b"", 0x70, 0x06, 0x29, 0x00),
+                        SenseInfo(b"", 0x70, 0x06, 0x3F, 0x04),
+                        SenseInfo(b"", 0x70, 0x02, 0x3A, 0x00),
+                    ]
+                )
+
+            @property
+            def is_open(self) -> bool:
+                return self._open
+
+            def open(self) -> DeviceSummary:
+                self._open = True
+                return self.summary
+
+            def close(self) -> None:
+                self._open = False
+
+            def set_timeouts(self, read_s: int, write_s: int, event_s: int = 5) -> None:
+                pass
+
+            def recover(self) -> None:
+                pass
+
+            def execute_cdb(
+                self,
+                cdb: bytes,
+                direction: int = ScannerTransport.DIR_NONE,
+                data_out: bytes = b"",
+                alloc_len: int = 0,
+                chunk_size: int = 65536,
+            ) -> tuple[bytes, SenseInfo]:
+                op = cdb[0]
+                if op == 0x00:
+                    s = self._tur_seq.pop(0) if len(self._tur_seq) > 1 else self._tur_seq[0]
+                    return b"", s
+                if op == 0x12:
+                    if cdb[1] & 0x01:
+                        pg = cdb[2]
+                        if pg == 0x00:
+                            hp = 0x18 if self.holder_inserted else 0x10
+                            return bytes([0x06, 0x00, 0x00, 0x04, 0x00, 0x01, hp, 0xC1]), _ok_sense()
+                        if pg == 0x01:
+                            return bytes([0x06, 0x01, 0x00, 0x06, 0x05]) + b"SL-1\x00", _ok_sense()
+                        if pg == 0x18 and self.holder_inserted:
+                            txt = b"Brownie Strip Film with G\x00"
+                            return bytes([0x06, 0x18, 0x00, len(txt) + 1, len(txt)]) + txt, _ok_sense()
+                        if pg == 0x10 and not self.holder_inserted:
+                            txt = b"Unknown\x00"
+                            return bytes([0x06, 0x10, 0x00, len(txt) + 1, len(txt)]) + txt, _ok_sense()
+                        if pg == 0xC1:
+                            return (vpd_c1_fh869g if self.holder_inserted else vpd_c1_empty)[:alloc_len], _ok_sense()
+                        return b"", SenseInfo(b"", 0x70, 0x05, 0x24, 0x00)
+                    inq = bytearray(96)
+                    inq[0] = 0x06
+                    inq[8:16] = b"Nikon   "
+                    inq[16:32] = b"LS-9000 ED      "
+                    inq[32:36] = b"1.01"
+                    return bytes(inq[:alloc_len]), _ok_sense()
+                if op == 0xE1:
+                    sub = cdb[2]
+                    self.e1_requests.append((sub, alloc_len))
+                    if alloc_len != 13 or sub not in (0x80, 0x81, 0xC1):
+                        return b"", SenseInfo(b"", 0x70, 0x05, 0x24, 0x00)
+                    if sub == 0xC1:
+                        return bytes.fromhex("00 00 00 00 E2 00 00 00 00 00 00 00 00"), _ok_sense()
+                    return bytes(13), _ok_sense()
+                return b"", _ok_sense()
+
+        # Case A: FH-869G inserted
+        tr_loaded = _MockLS9000DiagTransport(holder_inserted=True)
+        sc_loaded = CoolscanScanner(transport=tr_loaded)
+        snap_loaded = sc_loaded.collect_diagnostics()
+        self.assertTrue(snap_loaded.ready_sense.is_ok)
+        self.assertEqual(snap_loaded.identity.product, "LS-9000 ED")
+        self.assertEqual(snap_loaded.adapter.model, "FH-869G")
+        self.assertTrue(snap_loaded.adapter.is_present)
+        self.assertEqual(snap_loaded.adapter.loader_model, "SL-1")
+        self.assertEqual(snap_loaded.adapter.holder_vpd_page, 0x18)
+        self.assertEqual(sc_loaded.profile.max_bits, 16)
+        self.assertEqual(sc_loaded.profile.max_x_mud, 8964)
+        self.assertEqual(sc_loaded.profile.slot_max_h_mud, 13176)
+        self.assertEqual(sc_loaded.profile.max_y_mud, 33228)
+        self.assertEqual(sc_loaded.profile.focus_max, 450)
+        self.assertEqual(sc_loaded.profile.ccd_lines, 3)
+        self.assertAlmostEqual(sc_loaded.max_x_mm, 56.9214, places=3)
+        self.assertAlmostEqual(sc_loaded.max_single_pass_mm, 83.67, places=2)
+        self.assertAlmostEqual(sc_loaded.max_panorama_mm, 180.0, places=2)
+        self.assertEqual(tr_loaded.e1_requests, [(0x80, 13), (0x81, 13), (0xC1, 13)])
+        self.assertTrue(all(s.is_ok for _, s in snap_loaded.vendor_e1_reads.values()))
+
+        # Case B: No holder inserted
+        tr_empty = _MockLS9000DiagTransport(holder_inserted=False)
+        sc_empty = CoolscanScanner(transport=tr_empty)
+        snap_empty = sc_empty.collect_diagnostics()
+        self.assertFalse(snap_empty.ready_sense.is_ok)
+        self.assertEqual((snap_empty.ready_sense.sense_key, snap_empty.ready_sense.asc), (0x02, 0x3A))
+        self.assertEqual(snap_empty.adapter.model, "NONE")
+        self.assertFalse(snap_empty.adapter.is_present)
+        self.assertEqual(snap_empty.adapter.holder_vpd_page, 0x10)
+        self.assertEqual(sc_empty.profile.max_x_mud, 10000)
+
+    def test_ls9000_stage2_scan_ae_overview_and_holder_ui(self) -> None:
+        from coolscan.scanner import AdapterInfo, DiagnosticSnapshot, ScannerIdentity
+
+        vpd_c1_fh869g = bytes.fromhex(
+            "06 C1 00 57 01 00 3B 00 0F 00 00 01 00 01 01 18 42 12 0F A0 0F A0 02 9A "
+            "00 00 23 03 00 00 00 00 00 00 00 00 00 00 23 04 0F A0 0F A0 01 4D 00 00 "
+            "81 CB 00 00 00 00 00 00 00 00 00 00 33 78 00 00 00 00 00 00 00 00 00 53 "
+            "00 53 01 01 00 00 01 C2 00 00 10 27 10 0C 03 00 53 00 1B"
+        )
+
+        class _MockLS9000ScanTransport(ScannerTransport):
+            def __init__(self, allow_83_overview: bool = True) -> None:
+                super().__init__()
+                self.allow_83_overview = allow_83_overview
+                self.summary = DeviceSummary(
+                    device_path=r"\\.\Scanner0",
+                    bus_type="firewire",
+                    model_name="Super Coolscan 9000 ED (LS-9000)",
+                    product_code="LS-9000",
+                    revision="1.01",
+                )
+                self._open = True
+                self.send_2a_calls: list[int] = []
+                self.set_window_calls: list[dict] = []
+                self.af_calls: list[tuple[int, int]] = []
+                self._windows: dict[int, dict] = {}
+                self._scan_wids: list[int] = []
+                self._cursor_y = 0
+
+            @property
+            def is_open(self) -> bool:
+                return self._open
+
+            def open(self) -> DeviceSummary:
+                self._open = True
+                return self.summary
+
+            def close(self) -> None:
+                self._open = False
+
+            def set_timeouts(self, read_s: int, write_s: int, event_s: int = 5) -> None:
+                pass
+
+            def recover(self) -> None:
+                pass
+
+            def execute_cdb(
+                self,
+                cdb: bytes,
+                direction: int = ScannerTransport.DIR_NONE,
+                data_out: bytes = b"",
+                alloc_len: int = 0,
+                chunk_size: int = 65536,
+            ) -> tuple[bytes, SenseInfo]:
+                op = cdb[0]
+                if op == 0x00 or op in (0x15, 0x16, 0x17, 0xC0, 0xC1):
+                    return b"", _ok_sense()
+                if op == 0x12:
+                    if cdb[1] & 0x01:
+                        pg = cdb[2]
+                        if pg == 0x00:
+                            return bytes([0x06, 0x00, 0x00, 0x04, 0x00, 0x01, 0x18, 0xC1]), _ok_sense()
+                        if pg == 0x01:
+                            return bytes([0x06, 0x01, 0x00, 0x06, 0x05]) + b"SL-1\x00", _ok_sense()
+                        if pg == 0x18:
+                            txt = b"Brownie Strip Film with G\x00"
+                            return bytes([0x06, 0x18, 0x00, len(txt) + 1, len(txt)]) + txt, _ok_sense()
+                        if pg == 0xC1:
+                            return vpd_c1_fh869g[:alloc_len], _ok_sense()
+                        return b"", SenseInfo(b"", 0x70, 0x05, 0x24, 0x00)
+                    inq = bytearray(96)
+                    inq[0] = 0x06
+                    inq[8:16] = b"Nikon   "
+                    inq[16:32] = b"LS-9000 ED      "
+                    inq[32:36] = b"1.01"
+                    return bytes(inq[:alloc_len]), _ok_sense()
+                if op == 0x2A:
+                    self.send_2a_calls.append(cdb[2])
+                    return b"", SenseInfo(b"", 0x70, 0x05, 0x24, 0x00)
+                if op == 0xE0:
+                    if cdb[2] == 0xA0 and len(data_out) >= 9:
+                        self.af_calls.append(struct.unpack(">II", data_out[1:9]))
+                    return b"", _ok_sense()
+                if op == 0xE1:
+                    if cdb[2] == 0xC1 and alloc_len == 13:
+                        return bytes.fromhex("00 00 00 00 F2 00 00 00 00 00 00 00 00"), _ok_sense()
+                    return bytes(alloc_len), _ok_sense()
+                if op == 0x24:
+                    w = data_out[8:58]
+                    wid = int(w[0])
+                    x_res, y_res = struct.unpack_from(">HH", w, 2)
+                    x_off, y_off, w_mud, h_mud = struct.unpack_from(">IIII", w, 6)
+                    bpp = int(w[26])
+                    scan_kind = int(w[42])
+                    exp = struct.unpack_from(">I", w, 46)[0]
+                    # Enforce real LS-9000 firmware constraints!
+                    is_native_83 = (
+                        self.allow_83_overview
+                        and scan_kind == 0x02
+                        and x_res == 83
+                        and y_res == 83
+                        and bpp == 16
+                    )
+                    if is_native_83:
+                        if (x_off + w_mud) > 8964 or (y_off + h_mud) > 33228:
+                            return b"", SenseInfo(b"", 0x70, 0x05, 0x26, 0x00)
+                    else:
+                        if x_res < 666 or y_res < 333 or bpp != 16 or scan_kind != 0x01:
+                            return b"", SenseInfo(b"", 0x70, 0x05, 0x26, 0x00)
+                        if (x_off + w_mud) > 8964 or (y_off + h_mud) > 33228 or h_mud > 13176:
+                            return b"", SenseInfo(b"", 0x70, 0x05, 0x26, 0x00)
+                    rec = {
+                        "wid": wid, "x_res": x_res, "y_res": y_res,
+                        "x_off": x_off, "y_off": y_off, "w_mud": w_mud, "h_mud": h_mud,
+                        "bpp": bpp, "exp": exp, "w43": int(w[43]), "scan_kind": scan_kind,
+                    }
+                    self._windows[wid] = rec
+                    self.set_window_calls.append(rec)
+                    return b"", _ok_sense()
+                if op == 0x25:
+                    wid = int(cdb[5])
+                    if wid == 9:
+                        return b"", SenseInfo(b"", 0x70, 0x05, 0x24, 0x00)
+                    rec = self._windows.get(wid, {"x_res": 4000, "y_res": 4000, "x_off": 0, "y_off": 0, "w_mud": 8964, "h_mud": 13176, "exp": 60000})
+                    gw = bytearray(58)
+                    gw[7] = 0x32
+                    gw[8] = wid
+                    struct.pack_into(">HH", gw, 10, rec["x_res"], rec["y_res"])
+                    struct.pack_into(">IIII", gw, 14, rec["x_off"], rec["y_off"], rec["w_mud"], rec["h_mud"])
+                    gw[33] = 0x05
+                    gw[34] = 16
+                    struct.pack_into(">I", gw, 54, rec["exp"])
+                    return bytes(gw[:alloc_len]), _ok_sense()
+                if op == 0x1B:
+                    self._scan_wids = list(data_out)
+                    self._cursor_y = 0
+                    return b"", _ok_sense()
+                if op == 0x28:
+                    w1 = self._windows[1]
+                    px = max(1, 4000 // w1["x_res"])
+                    py = max(1, 4000 // w1["y_res"])
+                    lw = max(2, w1["w_mud"] // px)
+                    lh = max(2, w1["h_mud"] // py)
+                    n_c = len(self._scan_wids)
+                    line_b = n_c * lw * 2
+                    n_lines = max(1, min(lh - self._cursor_y, alloc_len // max(1, line_b)))
+                    # Simulate C-41 orange mask transmittance proportional to exposure
+                    trans = {1: 0.14, 2: 0.055, 3: 0.045, 9: 0.55}
+                    block = np.zeros((n_lines, n_c, lw), dtype=">u2")
+                    for ci, wid in enumerate(self._scan_wids):
+                        exp = self._windows.get(wid, {}).get("exp", 60000)
+                        dn = 42000 if wid == 9 else int(min(65535, max(100, round(exp * trans[wid]))))
+                        block[:, ci, :] = dn
+                    self._cursor_y += n_lines
+                    return block.tobytes()[:alloc_len], _ok_sense()
+                return b"", _ok_sense()
+
+        tr = _MockLS9000ScanTransport(allow_83_overview=True)
+        sc = CoolscanScanner(transport=tr)
+
+        # 1a. Native LS-9000 83x83 (scan_kind=0x02) single-pass full-holder overview with real AE
+        ov = sc.scan_strip_overview(length_mm=202.0)
+        self.assertEqual(tr.send_2a_calls, [])  # Zero 0x2A LUT/0x88/0x8F sent!
+        self.assertEqual(ov.bit_depth, 16)
+        self.assertEqual(ov.rgb.dtype, np.uint16)
+        self.assertAlmostEqual(ov.w_mm, 53.5, delta=0.6)
+        self.assertAlmostEqual(ov.h_mm, 202.0, delta=1.5)
+        self.assertEqual(ov.dpi, 83)
+        self.assertIsNotNone(ov.exposures)
+        self.assertIsNotNone(sc._strip_overview_exposures)
+        ov83_recs = [
+            rec for rec in tr.set_window_calls
+            if rec["wid"] == 1 and rec["scan_kind"] == 0x02 and rec["h_mud"] > 2000
+        ]
+        self.assertEqual(len(ov83_recs), 1)
+        self.assertEqual((ov83_recs[0]["x_res"], ov83_recs[0]["y_res"]), (83, 83))
+        # Verify C-41 orange mask balanced hardware AE (B & G > 1.5x R) and 83 DPI 5.82x gain normalization
+        exps = sc._strip_overview_exposures
+        assert exps is not None
+        self.assertGreater(exps[2], exps[1] * 1.5)
+        self.assertGreater(exps[3], exps[1] * 1.5)
+        self.assertAlmostEqual(
+            ov83_recs[0]["exp"],
+            int(round(exps[1] / CoolscanScanner.LS9000_OVERVIEW83_GAIN)),
+            delta=2,
+        )
+        # Verify AE probe used calibrated w43=0x02 (not high-gain w43=0x04)
+        ae_recs = [
+            rec for rec in tr.set_window_calls
+            if rec["wid"] == 1 and rec["scan_kind"] == 0x01 and rec["y_res"] == 333 and rec["h_mud"] < 1000
+        ]
+        self.assertTrue(len(ae_recs) >= 1 and all(r["w43"] == 0x02 for r in ae_recs))
+
+        # 1b. Fallback 666x333 3-pass non-vignetting overview when 83x83 is unavailable
+        tr_fb = _MockLS9000ScanTransport(allow_83_overview=False)
+        sc_fb = CoolscanScanner(transport=tr_fb)
+        ov_fb = sc_fb.scan_strip_overview(length_mm=202.0)
+        self.assertEqual(ov_fb.dpi, 120)
+        self.assertAlmostEqual(ov_fb.h_mm, 202.0, delta=1.5)
+        ov_tile_recs = [
+            rec for rec in tr_fb.set_window_calls
+            if rec["wid"] == 1 and rec["h_mud"] > 1000
+        ]
+        self.assertEqual(len(ov_tile_recs), 3)
+        h_mms = [rec["h_mud"] * 25.4 / 4000.0 for rec in ov_tile_recs]
+        self.assertLessEqual(h_mms[0], 81.0)
+        self.assertLessEqual(h_mms[1], 63.5)
+        self.assertLessEqual(h_mms[2], 63.5)
+        ov_12 = (ov_tile_recs[0]["y_off"] + ov_tile_recs[0]["h_mud"] - ov_tile_recs[1]["y_off"]) * 25.4 / 4000.0
+        ov_23 = (ov_tile_recs[1]["y_off"] + ov_tile_recs[1]["h_mud"] - ov_tile_recs[2]["y_off"]) * 25.4 / 4000.0
+        self.assertAlmostEqual(ov_12, 2.0, delta=0.3)
+        self.assertAlmostEqual(ov_23, 2.0, delta=0.3)
+        self.assertEqual(ov_tile_recs[0]["w43"], 0x02)
+        self.assertEqual(ov_tile_recs[1]["w43"], 0x04)
+        self.assertEqual(ov_tile_recs[2]["w43"], 0x04)
+        self.assertEqual(ov_tile_recs[0]["exp"], ov_tile_recs[1]["exp"])
+        self.assertEqual(ov_tile_recs[1]["exp"], ov_tile_recs[2]["exp"])
+
+        # Verify _merge_ls9000_overview_parts trims dark tail vignette and absorbs handover shift
+        yy = np.linspace(0, 18.0, 220, dtype=np.float32)[:, None]
+        xx = np.linspace(0, 12.0, 120, dtype=np.float32)[None, :]
+        synth = np.clip((0.45 + 0.25 * np.sin(yy * 1.7 + np.cos(xx)) + 0.15 * np.cos(yy * 4.1 - xx)) * 40000, 4000, 55000).astype(np.uint16)
+        synth_rgb = np.stack([synth, synth, synth], axis=-1)
+        p1 = synth_rgb[:120].copy()
+        p1[-10:] = 120  # Inject 10 dark vignette lines at tail of Pass 1
+        p2 = synth_rgb[96:200].copy()  # True overlap is 24 lines (120 - 96), with 10 dark lines at tail
+        merged_ov = CoolscanScanner._merge_ls9000_overview_parts([p1, p2], [26])
+        self.assertEqual(merged_ov.shape[0], 200)
+        self.assertGreater(float(merged_ov[90:130].mean(axis=(1, 2)).min()), 4000.0)
+
+        # 2. calibrate_strip_y_offset returns (0.0, 1.0, 1) immediately on LS-9000
+        cal_off, cal_conf, cal_f = sc.calibrate_strip_y_offset(ov)
+        self.assertEqual((cal_off, cal_conf, cal_f), (0.0, 1.0, 1))
+
+        # 3. Single-pass 6x9 frame at y=95mm with AF + RGB+IR + dpi clamp (400 -> 666) + 8-bit host conversion
+        res16 = sc.scan_window(
+            x_mm=0.0, y_mm=95.0, w_mm=56.0, h_mm=83.6, dpi=400, bit_depth=16,
+            include_ir=True, autofocus_first=True, skip_ae=False,
+        )
+        self.assertEqual(res16.dpi, 666)
+        self.assertEqual(res16.bit_depth, 16)
+        self.assertEqual(res16.rgb.dtype, np.uint16)
+        self.assertIsNotNone(res16.ir)
+        self.assertEqual(res16.focus_pos, 242)
+        self.assertEqual(len(tr.af_calls), 1)
+        self.assertLessEqual(tr.af_calls[0][1], 12776)  # LS-9000 0xE0(0xA0) AF safely clamped inside Zone 0 (< 13176)
+        self.assertEqual(tr.send_2a_calls, [])
+
+        # 8-bit request still uses 16-bit hardware window and converts cleanly on host
+        res8 = sc.scan_window(
+            x_mm=0.0, y_mm=10.0, w_mm=53.5, h_mm=20.0, dpi=666, bit_depth=8,
+            include_ir=False, autofocus_first=False, skip_ae=True,
+        )
+        self.assertEqual(res8.rgb.dtype, np.uint8)
+        self.assertEqual(res8.bit_depth, 8)
+
+        # Fast preview uses asymmetric 666x333 hardware readout and returns square 333 DPI (~2x faster)
+        res_fast = sc.scan_window(
+            x_mm=0.0, y_mm=10.0, w_mm=53.5, h_mm=58.5, dpi=666, bit_depth=16,
+            include_ir=False, autofocus_first=False, skip_ae=True, fast_preview=True,
+        )
+        self.assertEqual(res_fast.dpi, 333)
+        self.assertEqual(res_fast.bit_depth, 16)
+        self.assertAlmostEqual(res_fast.w_mm, 53.5, delta=0.5)
+        self.assertAlmostEqual(res_fast.h_mm, 58.5, delta=0.5)
+        self.assertLess(abs(res_fast.width_px / max(1.0, res_fast.w_mm) - res_fast.height_px / max(1.0, res_fast.h_mm)), 0.3)
+
+        # 4. Headless GUI LS-9000 holder presets & medium-format integration
+        QApplication.instance() or QApplication(sys.argv)
+        with tempfile.TemporaryDirectory() as td:
+            ini = str(Path(td) / "ls9000_ui.ini")
+            win = CoolscanMainWindow(
+                initial_simulation=False,
+                auto_connect=False,
+                enable_film_watch=False,
+                settings=QSettings(ini, QSettings.IniFormat),
+            )
+            try:
+                win.real_scanner = sc
+                snap = DiagnosticSnapshot(
+                    usb=tr.summary,
+                    identity=ScannerIdentity("Nikon", "LS-9000 ED", "1.01", b""),
+                    ready_sense=_ok_sense(),
+                    adapter=AdapterInfo("Brownie Strip Film with G", "FH-869G", "FH-869G", {}, 0x18, "SL-1"),
+                    vendor_e1_reads={},
+                )
+                win._on_diagnostics_ready(snap)
+                self.assertFalse(win._ls9000_preset_bar.isHidden())
+                self.assertIn("FH-869G", win._lbl_ls9000_holder.text())
+                self.assertIn("FH-869G", win.windowTitle())
+                self.assertNotIn("SA-21", win.windowTitle())
+                # Auto-applied 6x6 (3 cuts) for FH-869G with trimmed 53.5mm clean film height
+                self.assertEqual(len(win._strip_canvas.frames), 3)
+                self.assertAlmostEqual(win._strip_canvas.frames[0].height_mm, 53.5, places=1)
+
+                # Test exposure-ratio compensation when color/exposure lock is toggled ON for a differently-exposed frame
+                win._raw_strip_result = ov
+                win._strip_locked_cal = {
+                    "film_type": "color_negative",
+                    "base_rgb_norm": [0.20, 0.15, 0.10],
+                    "d_low": [0.05, 0.05, 0.05],
+                    "d_high": [1.20, 1.20, 1.20],
+                    "gamma_blend": [1.0, 1.0, 1.0],
+                }
+                win._set_lock_strip_color_checked(True)
+                ov_exp = ov.exposures or {1: 100000, 2: 200000, 3: 200000}
+                res_3x = ScanResult(
+                    rgb=res16.rgb,
+                    ir=None,
+                    dpi=666,
+                    bit_depth=16,
+                    width_px=res16.width_px,
+                    height_px=res16.height_px,
+                    x_mm=0.0,
+                    y_mm=10.0,
+                    w_mm=53.5,
+                    h_mm=56.5,
+                    exposures={1: ov_exp[1] * 3, 2: ov_exp[2] * 2, 3: ov_exp[3] * 2},
+                )
+                eff_p = win._effective_frame_params(RenderParams(film_type="color_negative"), res=res_3x)
+                assert eff_p.locked_calibration is not None
+                self.assertAlmostEqual(eff_p.locked_calibration["base_rgb_norm"][0], 0.60, places=3)
+                self.assertAlmostEqual(eff_p.locked_calibration["base_rgb_norm"][1], 0.30, places=3)
+                self.assertAlmostEqual(eff_p.locked_calibration["base_rgb_norm"][2], 0.20, places=3)
+                win._set_lock_strip_color_checked(False)
+
+                # Test all holder presets including Stage 3 612/617 medium-format panoramas
+                win._apply_ls9000_preset("mf_645")
+                self.assertEqual(len(win._strip_canvas.frames), 4)
+                win._apply_ls9000_preset("mf_67")
+                self.assertEqual(len(win._strip_canvas.frames), 2)
+                self.assertAlmostEqual(win._strip_canvas.frames[0].length_mm, 71.0, places=1)
+                win._apply_ls9000_preset("mf_68")
+                self.assertEqual(len(win._strip_canvas.frames), 2)
+                win._apply_ls9000_preset("mf_69")
+                self.assertEqual(len(win._strip_canvas.frames), 2)
+                self.assertAlmostEqual(win._strip_canvas.frames[0].length_mm, 83.6, places=1)
+
+                # Hasselblad P27 preset (56x24, pitch 27.2mm, 7 cuts equally spaced on FH-869G/S)
+                win._apply_ls9000_preset("mf_p27")
+                self.assertFalse(win._chk_panorama_mode.isChecked())
+                self.assertEqual(len(win._strip_canvas.frames), 7)
+                self.assertAlmostEqual(win._strip_canvas.frames[0].length_mm, 24.0, places=1)
+                self.assertAlmostEqual(win._strip_canvas.frames[0].height_mm, 53.5, places=1)
+                p27_pitches = [
+                    round(win._strip_canvas.frames[i + 1].y_mm - win._strip_canvas.frames[i].y_mm, 2)
+                    for i in range(6)
+                ]
+                self.assertTrue(all(abs(p - 27.2) < 0.05 for p in p27_pitches))
+
+                win._apply_ls9000_preset("mf_612")
+                self.assertTrue(win._chk_panorama_mode.isChecked())
+                self.assertEqual(len(win._strip_canvas.frames), 1)
+                self.assertAlmostEqual(win._strip_canvas.frames[0].length_mm, 114.0, places=1)
+                self.assertAlmostEqual(win._strip_canvas.frames[0].height_mm, 53.5, places=1)
+
+                win._apply_ls9000_preset("mf_617")
+                self.assertTrue(win._chk_panorama_mode.isChecked())
+                self.assertEqual(len(win._strip_canvas.frames), 1)
+                self.assertAlmostEqual(win._strip_canvas.frames[0].length_mm, 174.5, places=1)
+                self.assertAlmostEqual(win._strip_canvas.frames[0].height_mm, 53.5, places=1)
+
+                # FH-835S 35mm dual-row (up to 12 cuts, 2 rows across 56.9mm width)
+                win._strip_len_mm = 232.0
+                win._apply_ls9000_preset("fh835s_12")
+                self.assertEqual(len(win._strip_canvas.frames), 12)
+                row_xs = sorted({round(f.x_mm, 1) for f in win._strip_canvas.frames})
+                self.assertEqual(len(row_xs), 2)
+
+                # FH-835M 5 slides
+                win._strip_len_mm = 205.0
+                win._apply_ls9000_preset("fh835m_5")
+                self.assertEqual(len(win._strip_canvas.frames), 5)
+
+                # Switching to 35mm simulator cleanly hides LS-9000 preset bar
+                win._chk_sim.setChecked(True)
+                self.assertTrue(win._ls9000_preset_bar.isHidden())
+            finally:
+                win._export_worker.stop()
+                win._export_worker.wait(5000)
+                win._preview_worker.stop()
+                win._preview_worker.wait(5000)
+                win.close()
+
     def test_relayout_button_click_and_small_border_resize_stationary_overlay(self) -> None:
         def _pm_to_rgb(pm) -> np.ndarray:
             img = pm.toImage().convertToFormat(4)  # QImage.Format_RGB32
@@ -3138,6 +3698,240 @@ class TestPanoramaPipeline(unittest.TestCase):
                 win._preview_worker.wait(5000)
                 win.close()
 
+    def test_ls9000_stage3_medium_format_612_and_617_panorama(self) -> None:
+        from coolscan.panorama import choose_panorama_overlap_ratios, plan_panorama_tiles_mm
+
+        # 1. Tile planner invariants for 612 (2 tiles: 66~70mm, overlap 20~24mm) and 617 (3 tiles: 68~72mm, overlap 16~22mm)
+        for length_612 in (112.0, 114.0):
+            t_ov, m_ov = choose_panorama_overlap_ratios(length_612, 72.0)
+            plans_612 = plan_panorama_tiles_mm(4.0, length_612, 72.0, target_overlap_ratio=t_ov, min_overlap_ratio=m_ov)
+            self.assertEqual(len(plans_612), 2)
+            self.assertTrue(all(65.0 <= p.req_h_mm <= 71.0 for p in plans_612))
+            self.assertGreaterEqual(plans_612[1].expected_overlap_prev_mm, 20.0)
+            self.assertLessEqual(plans_612[1].expected_overlap_prev_mm, 24.0)
+
+        for length_617 in (168.0, 170.0, 172.0):
+            t_ov, m_ov = choose_panorama_overlap_ratios(length_617, 72.0)
+            plans_617 = plan_panorama_tiles_mm(6.0, length_617, 72.0, target_overlap_ratio=t_ov, min_overlap_ratio=m_ov)
+            self.assertEqual(len(plans_617), 3)
+            self.assertTrue(all(68.0 <= p.req_h_mm <= 72.0 for p in plans_617))
+            for p in plans_617[1:]:
+                self.assertGreaterEqual(p.expected_overlap_prev_mm, 16.0)
+                self.assertLessEqual(p.expected_overlap_prev_mm, 22.0)
+
+        # 2. Full CoolscanScanner._scan_panorama_tiled end-to-end 16-bit RGB+IR stitch with locked hardware AE
+        vpd_c1_fh869g = bytes.fromhex(
+            "06 C1 00 57 01 00 3B 00 0F 00 00 01 00 01 01 18 42 12 0F A0 0F A0 02 9A "
+            "00 00 23 03 00 00 00 00 00 00 00 00 00 00 23 04 0F A0 0F A0 01 4D 00 00 "
+            "81 CB 00 00 00 00 00 00 00 00 00 00 33 78 00 00 00 00 00 00 00 00 00 53 "
+            "00 53 01 01 00 00 01 C2 00 00 10 27 10 0C 03 00 53 00 1B"
+        )
+
+        # Build a rich 666 DPI synthetic medium-format 185mm strip (56.92 x 185mm) for exact 2D registration check
+        # px=6 -> real_dpi = 666; 185mm -> 4855 lines; width = 1494 px -> downsample test to 666 DPI
+        # Use deterministic 2D multi-frequency texture + dust marks on IR
+        strip_w = 1494
+        strip_h = 4900
+        rng = np.random.default_rng(9000)
+        yy = np.linspace(0.0, 28.0, strip_h, dtype=np.float32)[:, None]
+        xx = np.linspace(0.0, 14.0, strip_w, dtype=np.float32)[None, :]
+        tex = (
+            0.50
+            + 0.18 * np.sin(yy * 1.9 + np.cos(xx * 1.3))
+            + 0.14 * np.cos(yy * 3.7 - xx * 2.1)
+            + 0.10 * np.sin(yy * 7.3 + xx * 5.9)
+        )
+        # Add fine textured patches so NCC has sharp unique peaks everywhere
+        noise_low = rng.normal(0.0, 0.05, size=(strip_h // 8 + 1, strip_w // 8 + 1)).astype(np.float32)
+        noise_up = np.repeat(np.repeat(noise_low, 8, axis=0), 8, axis=1)[:strip_h, :strip_w]
+        tex = np.clip(tex + noise_up, 0.12, 0.88)
+
+        synth_rgb = np.stack([
+            np.clip(tex * 48000.0 + 4000.0, 1000, 62000),
+            np.clip((tex * 0.82 + 0.08) * 44000.0 + 3000.0, 1000, 62000),
+            np.clip((tex * 0.74 + 0.10) * 40000.0 + 2500.0, 1000, 62000),
+        ], axis=-1).astype(np.uint16)
+        synth_ir = np.clip((0.75 + 0.15 * np.sin(yy * 2.3 + xx * 1.7)) * 50000.0, 5000, 60000).astype(np.uint16)
+
+        class _MockLS9000PanoTransport(ScannerTransport):
+            def __init__(self) -> None:
+                super().__init__()
+                self.summary = DeviceSummary(
+                    device_path=r"\\.\Scanner0",
+                    bus_type="firewire",
+                    model_name="Super Coolscan 9000 ED (LS-9000)",
+                    product_code="LS-9000",
+                    revision="1.01",
+                )
+                self._open = True
+                self._windows: dict[int, dict] = {}
+                self._scan_wids: list[int] = []
+                self._cursor_y = 0
+                self.tile_scans: list[dict] = []
+
+            @property
+            def is_open(self) -> bool:
+                return self._open
+
+            def open(self) -> DeviceSummary:
+                self._open = True
+                return self.summary
+
+            def close(self) -> None:
+                self._open = False
+
+            def set_timeouts(self, read_s: int, write_s: int, event_s: int = 5) -> None:
+                pass
+
+            def recover(self) -> None:
+                pass
+
+            def execute_cdb(
+                self,
+                cdb: bytes,
+                direction: int = ScannerTransport.DIR_NONE,
+                data_out: bytes = b"",
+                alloc_len: int = 0,
+                chunk_size: int = 65536,
+            ) -> tuple[bytes, SenseInfo]:
+                op = cdb[0]
+                if op in (0x00, 0x15, 0x16, 0x17, 0xC0, 0xC1, 0xE0):
+                    return b"", _ok_sense()
+                if op == 0xE1:
+                    return bytes(alloc_len), _ok_sense()
+                if op == 0x2A:
+                    return b"", SenseInfo(b"", 0x70, 0x05, 0x24, 0x00)
+                if op == 0x12:
+                    if cdb[1] & 0x01:
+                        pg = cdb[2]
+                        if pg == 0x00:
+                            return bytes([0x06, 0x00, 0x00, 0x04, 0x00, 0x01, 0x18, 0xC1]), _ok_sense()
+                        if pg == 0x01:
+                            return bytes([0x06, 0x01, 0x00, 0x06, 0x05]) + b"SL-1\x00", _ok_sense()
+                        if pg == 0x18:
+                            txt = b"Brownie Strip Film with G\x00"
+                            return bytes([0x06, 0x18, 0x00, len(txt) + 1, len(txt)]) + txt, _ok_sense()
+                        if pg == 0xC1:
+                            return vpd_c1_fh869g[:alloc_len], _ok_sense()
+                        return b"", SenseInfo(b"", 0x70, 0x05, 0x24, 0x00)
+                    inq = bytearray(96)
+                    inq[0] = 0x06
+                    inq[8:16] = b"Nikon   "
+                    inq[16:32] = b"LS-9000 ED      "
+                    inq[32:36] = b"1.01"
+                    return bytes(inq[:alloc_len]), _ok_sense()
+                if op == 0x24:
+                    w = data_out[8:58]
+                    wid = int(w[0])
+                    x_res, y_res = struct.unpack_from(">HH", w, 2)
+                    x_off, y_off, w_mud, h_mud = struct.unpack_from(">IIII", w, 6)
+                    exp = struct.unpack_from(">I", w, 46)[0]
+                    self._windows[wid] = {
+                        "x_res": x_res, "y_res": y_res,
+                        "x_off": x_off, "y_off": y_off, "w_mud": w_mud, "h_mud": h_mud, "exp": exp,
+                    }
+                    return b"", _ok_sense()
+                if op == 0x25:
+                    wid = int(cdb[5])
+                    rec = self._windows.get(wid, {"x_res": 666, "y_res": 666, "x_off": 0, "y_off": 0, "w_mud": 8964, "h_mud": 1000, "exp": 60000})
+                    gw = bytearray(58)
+                    gw[7] = 0x32
+                    gw[8] = wid
+                    struct.pack_into(">HH", gw, 10, rec["x_res"], rec["y_res"])
+                    struct.pack_into(">IIII", gw, 14, rec["x_off"], rec["y_off"], rec["w_mud"], rec["h_mud"])
+                    gw[33] = 0x05
+                    gw[34] = 16
+                    struct.pack_into(">I", gw, 54, rec["exp"])
+                    return bytes(gw[:alloc_len]), _ok_sense()
+                if op == 0x1B:
+                    self._scan_wids = list(data_out)
+                    self._cursor_y = 0
+                    w1 = self._windows[1]
+                    if w1["h_mud"] > 2000:
+                        self.tile_scans.append({
+                            "y_off_mud": w1["y_off"],
+                            "h_mud": w1["h_mud"],
+                            "exps": {wid: self._windows[wid]["exp"] for wid in (1, 2, 3)},
+                        })
+                    return b"", _ok_sense()
+                if op == 0x28:
+                    w1 = self._windows[1]
+                    px = max(1, 4000 // w1["x_res"])
+                    py = max(1, 4000 // w1["y_res"])
+                    lw = max(2, w1["w_mud"] // px)
+                    lh = max(2, w1["h_mud"] // py)
+                    n_c = len(self._scan_wids)
+                    line_b = n_c * lw * 2
+                    n_lines = max(1, min(lh - self._cursor_y, alloc_len // max(1, line_b)))
+                    # Map MUD coordinates to synthetic 666 DPI strip (px_ref = 6)
+                    y_ref0 = (w1["y_off"] + self._cursor_y * py) // 6
+                    y_step = max(1, py // 6)
+                    ys = np.clip(y_ref0 + np.arange(n_lines) * y_step, 0, strip_h - 1)
+                    x_ref0 = w1["x_off"] // 6
+                    xs = np.clip(x_ref0 + np.arange(lw), 0, strip_w - 1)
+                    block = np.zeros((n_lines, n_c, lw), dtype=">u2")
+                    # Notice scanner mirrors X on readout (scanner reverses axis=-1 when unpacking)
+                    for ci, wid in enumerate(self._scan_wids):
+                        if wid in (1, 2, 3):
+                            patch = synth_rgb[np.ix_(ys, xs)][:, :, wid - 1]
+                            block[:, ci, :] = patch[:, ::-1]
+                        elif wid == 9:
+                            block[:, ci, :] = synth_ir[np.ix_(ys, xs)][:, ::-1]
+                    self._cursor_y += n_lines
+                    return block.tobytes()[:alloc_len], _ok_sense()
+                return b"", _ok_sense()
+
+        # Test 612 (2 tiles, RGB+IR, locked AE)
+        tr612 = _MockLS9000PanoTransport()
+        sc612 = CoolscanScanner(transport=tr612)
+        res612 = sc612.scan_window(
+            x_mm=0.5, y_mm=6.0, w_mm=56.0, h_mm=114.0,
+            dpi=666, bit_depth=16, include_ir=True, skip_ae=False,
+        )
+        self.assertEqual(len(tr612.tile_scans), 2)
+        # Hardware AE locked identically across Tile 1 and Tile 2
+        self.assertEqual(tr612.tile_scans[0]["exps"], tr612.tile_scans[1]["exps"])
+        self.assertIsNotNone(res612.ir)
+        self.assertEqual(res612.bit_depth, 16)
+        self.assertAlmostEqual(res612.h_mm, 114.0, delta=1.5)
+        self.assertAlmostEqual(res612.w_mm, 56.0, delta=0.5)
+
+        # Test 617 (3 tiles, RGB+IR, strip-locked AE via skip_ae=True)
+        tr617 = _MockLS9000PanoTransport()
+        sc617 = CoolscanScanner(transport=tr617)
+        sc617._strip_overview_exposures = {1: 180000, 2: 260000, 3: 290000}
+        res617 = sc617.scan_window(
+            x_mm=0.5, y_mm=6.0, w_mm=56.0, h_mm=170.0,
+            dpi=666, bit_depth=16, include_ir=True, skip_ae=True,
+        )
+        self.assertEqual(len(tr617.tile_scans), 3)
+        for ti, t in enumerate(tr617.tile_scans):
+            self.assertEqual(t["exps"], {1: 180000, 2: 260000, 3: 290000})
+            cap_mm = 74.5 if ti == 0 else 63.5
+            self.assertLessEqual(t["h_mud"] * 25.4 / 4000.0, cap_mm)
+        self.assertIsNotNone(res617.ir)
+        self.assertEqual(res617.bit_depth, 16)
+        self.assertAlmostEqual(res617.h_mm, 170.0, delta=2.0)
+        self.assertAlmostEqual(res617.w_mm, 56.0, delta=0.5)
+
+        # Test 617 fast_preview=True uses 666x333 hardware readout -> square 333 DPI (~2x faster)
+        tr617_fast = _MockLS9000PanoTransport()
+        sc617_fast = CoolscanScanner(transport=tr617_fast)
+        sc617_fast._strip_overview_exposures = {1: 180000, 2: 260000, 3: 290000}
+        res617_fast = sc617_fast.scan_window(
+            x_mm=0.0, y_mm=6.0, w_mm=53.5, h_mm=174.5,
+            dpi=666, bit_depth=16, include_ir=False, skip_ae=True, fast_preview=True,
+        )
+        self.assertEqual(res617_fast.dpi, 333)
+        self.assertEqual(res617_fast.tile_count, 3)
+        self.assertLessEqual(tr617_fast.tile_scans[0]["h_mud"] * 25.4 / 4000.0, 74.5)
+        self.assertLessEqual(tr617_fast.tile_scans[1]["h_mud"] * 25.4 / 4000.0, 63.5)
+        self.assertLessEqual(tr617_fast.tile_scans[2]["h_mud"] * 25.4 / 4000.0, 63.5)
+        self.assertIsNone(res617_fast.ir)
+        self.assertAlmostEqual(res617_fast.h_mm, 174.5, delta=2.0)
+        self.assertAlmostEqual(res617_fast.w_mm, 53.5, delta=0.5)
+        self.assertLess(abs(res617_fast.width_px / max(1.0, res617_fast.w_mm) - res617_fast.height_px / max(1.0, res617_fast.h_mm)), 0.3)
+
     def test_ir_global_noise_normalization_sharpness_default_and_shadow_toe(self) -> None:
         from coolscan.processing import _filmic_shadow_toe, apply_unsharp_mask
 
@@ -3228,6 +4022,88 @@ class TestPanoramaPipeline(unittest.TestCase):
         cal = extract_strip_calibration(strip_with_gaps, film_type="color_negative")
         self.assertTrue(np.allclose(cal["base_rgb_norm"], base_true, atol=0.02))
         self.assertGreater(min(cal["d_low"]), 0.12)
+
+    def test_ls9000_overview83_dynamic_gain_calibration(self) -> None:
+        # Build a synthetic physical strip at 83 DPI (pitch=48) and a matching 32-line 666x333 AE probe
+        ov_x_off_mud, ov_y_off_mud = 612, 945
+        ov_px, ov_py = 48, 48
+        h_ov, w_ov = 200, 174
+        yy, xx = np.mgrid[0:h_ov, 0:w_ov].astype(np.float32)
+        # Smooth scene transmittance in [0.15, 0.75] (already X-mirrored as returned by _scan_single_tile)
+        t_r = 0.20 + 0.40 * (0.5 + 0.5 * np.sin(yy * 0.08) * np.cos(xx * 0.05))
+        t_g = 0.18 + 0.35 * (0.5 + 0.5 * np.cos(yy * 0.07) * np.sin(xx * 0.06))
+        t_b = 0.16 + 0.30 * (0.5 + 0.5 * np.sin(yy * 0.05 + 0.4) * np.cos(xx * 0.04))
+        scene_ref = np.stack([t_r * 42000.0, t_g * 40000.0, t_b * 38000.0], axis=-1).astype(np.float32)
+
+        ref_exp = {1: 540000, 2: 1200000, 3: 1400000}
+        tile_exp = {k: int(round(v / CoolscanScanner.LS9000_OVERVIEW83_GAIN)) for k, v in ref_exp.items()}
+        probe_exp = {1: 70389, 2: 60614, 3: 51989}
+
+        # AE probe covers rows r0..r1 in ov_rgb and central 70% X
+        pr_x0 = ov_x_off_mud + int(w_ov * ov_px * 0.15)
+        pr_w = int(w_ov * ov_px * 0.70)
+        pr_y0 = ov_y_off_mud + 80 * ov_py
+        pr_h = 8 * ov_py
+        ov_hw_x_end = ov_x_off_mud + w_ov * ov_px
+        c0 = int(round((ov_hw_x_end - (pr_x0 + pr_w)) / ov_px))
+        c1 = int(round((ov_hw_x_end - pr_x0) / ov_px))
+        probe_patch_ref = scene_ref[80:88, c0:c1, :]
+        # Upsample 4x in Y and 8x in X to mimic 666x333 probe at probe_exp
+        probe_up = np.repeat(np.repeat(probe_patch_ref, 4, axis=0), 8, axis=1)
+        probe_rgb = np.empty_like(probe_up, dtype=np.uint16)
+        for ci, wid in enumerate((1, 2, 3)):
+            probe_rgb[..., ci] = np.clip(
+                np.rint(probe_up[..., ci] * (probe_exp[wid] / ref_exp[wid])), 0, 65535
+            ).astype(np.uint16)
+        ae_probe = {
+            "x_off_mud": pr_x0,
+            "y_off_mud": pr_y0,
+            "w_mud": pr_w,
+            "h_mud": pr_h,
+            "exposures": probe_exp,
+            "rgb": probe_rgb,
+        }
+
+        # Case 1: Firmware runs 83x83 at 1.0x gain (6x6 roll) -> tile_exp = ref_exp/5.82 is 5.82x darker
+        ov_1x = np.empty((h_ov, w_ov, 3), dtype=np.uint16)
+        for ci, wid in enumerate((1, 2, 3)):
+            ov_1x[..., ci] = np.clip(
+                np.rint(scene_ref[..., ci] * (tile_exp[wid] / ref_exp[wid])), 0, 65535
+            ).astype(np.uint16)
+        cal_1x, eq_1x, g_1x = CoolscanScanner._calibrate_ls9000_overview_to_ref(
+            ov_1x, ov_x_off_mud, ov_y_off_mud, ov_px, ov_py, tile_exp, ref_exp, ae_probe
+        )
+        self.assertEqual(eq_1x, ref_exp)
+        for ci, wid in enumerate((1, 2, 3)):
+            self.assertAlmostEqual(g_1x[wid], 1.0, delta=0.05)
+            ratio = float(cal_1x[..., ci].mean()) / float(scene_ref[..., ci].mean())
+            self.assertAlmostEqual(ratio, 1.0, delta=0.02)
+
+        # Case 2: Firmware runs 83x83 at 5.82x gain (P27 roll) -> ov_rgb already matches scene_ref 1:1
+        ov_582x = np.clip(np.rint(scene_ref), 0, 65535).astype(np.uint16)
+        cal_582x, eq_582x, g_582x = CoolscanScanner._calibrate_ls9000_overview_to_ref(
+            ov_582x, ov_x_off_mud, ov_y_off_mud, ov_px, ov_py, tile_exp, ref_exp, ae_probe
+        )
+        self.assertEqual(eq_582x, ref_exp)
+        for ci, wid in enumerate((1, 2, 3)):
+            self.assertAlmostEqual(g_582x[wid], CoolscanScanner.LS9000_OVERVIEW83_GAIN, delta=0.25)
+            ratio = float(cal_582x[..., ci].mean()) / float(scene_ref[..., ci].mean())
+            self.assertAlmostEqual(ratio, 1.0, delta=0.02)
+
+        # Case 3: Asymmetric per-channel gain drift [1.10, 1.35, 0.90]
+        ov_asym = np.empty((h_ov, w_ov, 3), dtype=np.uint16)
+        asym_gains = {1: 1.10, 2: 1.35, 3: 0.90}
+        for ci, wid in enumerate((1, 2, 3)):
+            ov_asym[..., ci] = np.clip(
+                np.rint(scene_ref[..., ci] * asym_gains[wid] * (tile_exp[wid] / ref_exp[wid])), 0, 65535
+            ).astype(np.uint16)
+        cal_asym, _, g_asym = CoolscanScanner._calibrate_ls9000_overview_to_ref(
+            ov_asym, ov_x_off_mud, ov_y_off_mud, ov_px, ov_py, tile_exp, ref_exp, ae_probe
+        )
+        for ci, wid in enumerate((1, 2, 3)):
+            self.assertAlmostEqual(g_asym[wid], asym_gains[wid], delta=0.06)
+            ratio = float(cal_asym[..., ci].mean()) / float(scene_ref[..., ci].mean())
+            self.assertAlmostEqual(ratio, 1.0, delta=0.02)
 
 
 if __name__ == "__main__":
