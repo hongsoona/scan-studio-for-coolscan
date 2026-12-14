@@ -654,6 +654,7 @@ class CoolscanScanner:
         self._profile_loaded: bool = False
         self._ls5000_lut_mode: Optional[str] = None
         self._ls9000_overview_dpi_cache: Optional[tuple[int, int, int]] = None
+        self._last_ls9000_ae_probe: Optional[dict] = None
 
     def default_y_offset_mm(self) -> float:
         if self.profile.model_key == "LS-50":
@@ -717,6 +718,7 @@ class CoolscanScanner:
         """Clear cached per-channel auto-exposure values (e.g., on film swap)."""
         self._cached_exposures = None
         self._strip_overview_exposures = None
+        self._last_ls9000_ae_probe = None
         self._overview_lead_mm = 0.0
 
     def poll_film_state(self) -> tuple[bool, bool, SenseInfo]:
@@ -1953,9 +1955,12 @@ class CoolscanScanner:
         min_exp = 5000
         eff_max_exp = max(min_exp, int(max_exp))
         passes = 0
+        last_probe_rgb: Optional[np.ndarray] = None
+        last_probe_exp: Optional[dict[int, int]] = None
 
         for pass_idx in range(2):
             passes = pass_idx + 1
+            used_exp = dict(exposures)
             probe_rgb, _ = self._scan_single_tile(
                 x_off_mud=probe_x,
                 y_off_mud=probe_y,
@@ -1965,12 +1970,14 @@ class CoolscanScanner:
                 real_dpi=x_dpi,
                 bit_depth=16,
                 include_ir=False,
-                exposures=exposures,
+                exposures=used_exp,
                 cancel_event=cancel_event,
                 y_dpi=y_dpi,
                 pitch_y=py,
                 skip_shading=False,
             )
+            last_probe_rgb = probe_rgb
+            last_probe_exp = used_exp
             h_p, w_p = probe_rgb.shape[:2]
             cx0, cx1 = int(w_p * 0.15), max(int(w_p * 0.15) + 1, int(w_p * 0.85))
             roi = probe_rgb[:, cx0:cx1, :]
@@ -1996,6 +2003,18 @@ class CoolscanScanner:
             if not needs_refine:
                 break
 
+        self._last_ls9000_ae_probe = (
+            {
+                "x_off_mud": probe_x,
+                "y_off_mud": probe_y,
+                "w_mud": lw * px,
+                "h_mud": target_lh * py,
+                "exposures": dict(last_probe_exp),
+                "rgb": last_probe_rgb,
+            }
+            if last_probe_rgb is not None and last_probe_exp is not None
+            else None
+        )
         self._cached_exposures = dict(exposures)
         self._log_debug("measure_auto_exposure", {
             "model": self.profile.model_key,
@@ -3724,6 +3743,125 @@ class CoolscanScanner:
             merged = np.concatenate([merged[:best_cut], nxt], axis=0)
         return merged
 
+    @staticmethod
+    def _calibrate_ls9000_overview_to_ref(
+        ov_rgb: np.ndarray,
+        ov_x_off_mud: int,
+        ov_y_off_mud: int,
+        ov_px: int,
+        ov_py: int,
+        ov_exposures: dict[int, int],
+        ref_exposures: dict[int, int],
+        ae_probe: Optional[dict],
+    ) -> tuple[np.ndarray, dict[int, int], dict[int, float]]:
+        """Normalize LS-9000 83x83 (scan_kind=0x02) raw DN to match calibrated scan_kind=0x01 at ref_exposures.
+
+        LS-9000 firmware can run 83x83 (sk=0x02) at either ~1.0x or ~5.82x analog/LED gain relative to
+        calibrated 666x333..4000 DPI (sk=0x01, w43=0x02) depending on firmware shading state.
+        Comparing the exact overlapping physical ROI between the AE probe (sk=0x01) and the 83x83 overview
+        measures the live per-channel gain ratio with zero extra scan time and scales ov_rgb 1:1 to ref_exposures.
+        """
+        default_gains = {1: 1.0, 2: 1.0, 3: 1.0}
+        if (
+            ae_probe is None
+            or ov_rgb is None
+            or ov_rgb.ndim != 3
+            or ov_rgb.shape[2] < 3
+            or ov_rgb.dtype != np.uint16
+            or ov_px <= 0
+            or ov_py <= 0
+        ):
+            return ov_rgb, dict(ref_exposures), default_gains
+
+        probe_rgb = ae_probe.get("rgb")
+        probe_exp = ae_probe.get("exposures")
+        if (
+            not isinstance(probe_rgb, np.ndarray)
+            or probe_rgb.ndim != 3
+            or probe_rgb.shape[2] < 3
+            or probe_rgb.size == 0
+            or not isinstance(probe_exp, dict)
+        ):
+            return ov_rgb, dict(ref_exposures), default_gains
+
+        h_ov, w_ov = ov_rgb.shape[:2]
+        ov_hw_x_end = int(ov_x_off_mud) + w_ov * int(ov_px)
+        pr_x0 = int(ae_probe.get("x_off_mud", 0))
+        pr_w = max(1, int(ae_probe.get("w_mud", 0)))
+        pr_x1 = pr_x0 + pr_w
+        pr_y0 = int(ae_probe.get("y_off_mud", 0))
+        pr_h = max(1, int(ae_probe.get("h_mud", 0)))
+        pr_y1 = pr_y0 + pr_h
+
+        # Trim 10% on each X side of both ROIs to avoid 1-pixel edge quantization mismatch.
+        # Note: _scan_single_tile mirrors X via ::-1, so col=0 corresponds to high hw_x (ov_hw_x_end / pr_x1).
+        trim_x_mud = int(round(pr_w * 0.10))
+        x_a = pr_x0 + trim_x_mud
+        x_b = pr_x1 - trim_x_mud
+        c0 = max(0, min(w_ov - 1, int(round((ov_hw_x_end - x_b) / float(ov_px)))))
+        c1 = max(c0 + 1, min(w_ov, int(round((ov_hw_x_end - x_a) / float(ov_px)))))
+        r0 = max(0, min(h_ov - 1, int(round((pr_y0 - int(ov_y_off_mud)) / float(ov_py)))))
+        r1 = max(r0 + 1, min(h_ov, int(round((pr_y1 - int(ov_y_off_mud)) / float(ov_py)))))
+
+        w_pr = probe_rgb.shape[1]
+        pc0 = max(0, min(w_pr - 1, int(round(w_pr * 0.10))))
+        pc1 = max(pc0 + 1, min(w_pr, int(round(w_pr * 0.90))))
+
+        ov_roi = ov_rgb[r0:r1, c0:c1, :3]
+        pr_roi = probe_rgb[:, pc0:pc1, :3]
+        if ov_roi.shape[0] < 2 or ov_roi.shape[1] < 4 or pr_roi.shape[0] < 2 or pr_roi.shape[1] < 4:
+            return ov_rgb, dict(ref_exposures), default_gains
+
+        ov_h_roi, ov_w_roi = ov_roi.shape[:2]
+        if cv2 is not None:
+            pr_ds = cv2.resize(
+                pr_roi.astype(np.float32),
+                (ov_w_roi, ov_h_roi),
+                interpolation=cv2.INTER_AREA,
+            )
+        else:
+            ys = np.linspace(0, pr_roi.shape[0] - 1, ov_h_roi).round().astype(np.intp)
+            xs = np.linspace(0, pr_roi.shape[1] - 1, ov_w_roi).round().astype(np.intp)
+            pr_ds = pr_roi[np.ix_(ys, xs)].astype(np.float32)
+
+        ov_f = ov_roi.astype(np.float32)
+        scales: dict[int, float] = {}
+        measured_gains: dict[int, float] = {}
+        for idx, wid in enumerate((1, 2, 3)):
+            p_ch = pr_ds[..., idx]
+            o_ch = ov_f[..., idx]
+            e_ref = float(ref_exposures.get(wid, 0) or 0)
+            e_pr = float(probe_exp.get(wid, 0) or 0)
+            e_ov = float(ov_exposures.get(wid, 0) or 0)
+            if e_ref <= 0.0 or e_pr <= 0.0 or e_ov <= 0.0:
+                scales[wid] = 1.0
+                measured_gains[wid] = 1.0
+                continue
+            valid = (p_ch >= 200.0) & (p_ch <= 58000.0) & (o_ch >= 200.0) & (o_ch <= 58000.0)
+            if int(np.count_nonzero(valid)) < max(8, int(p_ch.size * 0.15)):
+                valid = (p_ch >= 80.0) & (p_ch <= 63000.0) & (o_ch >= 80.0) & (o_ch <= 63000.0)
+            if int(np.count_nonzero(valid)) < 4:
+                scales[wid] = 1.0
+                measured_gains[wid] = round(e_ref / e_ov, 4)
+                continue
+            raw_pr_over_ov = float(np.sum(p_ch[valid])) / max(1.0, float(np.sum(o_ch[valid])))
+            scale_c = raw_pr_over_ov * (e_ref / e_pr)
+            scale_c = float(max(0.15, min(10.0, scale_c)))
+            scales[wid] = scale_c
+            measured_gains[wid] = round(e_ref / max(1.0, e_ov * scale_c), 4)
+
+        if any(abs(scales[w] - 1.0) > 0.02 for w in (1, 2, 3)):
+            out = np.empty_like(ov_rgb)
+            for idx, wid in enumerate((1, 2, 3)):
+                out[..., idx] = np.clip(
+                    np.rint(ov_rgb[..., idx].astype(np.float32) * np.float32(scales[wid])),
+                    0.0,
+                    65535.0,
+                ).astype(np.uint16)
+            return out, dict(ref_exposures), measured_gains
+
+        return ov_rgb, dict(ref_exposures), measured_gains
+
     def _scan_ls9000_holder_overview(
         self,
         length_mm: float,
@@ -3822,6 +3960,7 @@ class CoolscanScanner:
             )
             ae_w_mud = max(px * 4, int(lw * px * 0.70))
             ae_x_mud = min(max(0, hw_x_off_mud + int(lw * px * 0.15)), max(0, max_x_mud - ae_w_mud))
+            self._last_ls9000_ae_probe = None
             exposures = self._measure_ls9000_auto_exposure(
                 x_off_mud=ae_x_mud,
                 y_off_mud=ae_y,
@@ -3833,18 +3972,14 @@ class CoolscanScanner:
             )
             self._strip_overview_exposures = dict(exposures)
             if ov_scan_kind == 0x02:
-                # LS-9000 83x83 (scan_kind=0x02) runs at ~5.82x higher CCD gain than calibrated
-                # scan_kind=0x01 (w43=0x02). Dividing overview exposure by 5.82 matches raw DN 1:1
-                # between the 83 DPI overview and 333/666/2000/4000 DPI scans so '스트립 컬러,노출 잠금'
-                # reproduces identical color and density without shift.
+                # Scan 83x83 (scan_kind=0x02) with conservative /LS9000_OVERVIEW83_GAIN headroom so highlights
+                # never clip if firmware selects the ~5.82x gain step; after readout, dynamically measure the
+                # actual live gain ratio against the sk=0x01 AE probe and normalize raw DN 1:1 to exposures.
                 tile_exposures = {
                     k: max(5000, int(round(v / self.LS9000_OVERVIEW83_GAIN)))
                     for k, v in exposures.items()
                 }
-                equiv_ov_exposures = {
-                    k: int(round(tile_exposures[k] * self.LS9000_OVERVIEW83_GAIN))
-                    for k in exposures
-                }
+                equiv_ov_exposures = dict(exposures)
             else:
                 tile_exposures = dict(exposures)
                 equiv_ov_exposures = dict(exposures)
@@ -3898,6 +4033,18 @@ class CoolscanScanner:
 
             t_merge0 = time.perf_counter()
             full_raw_u16 = self._merge_ls9000_overview_parts(parts_u16, overlap_lines_list)
+            measured_ov83_gain: dict[int, float] = {1: 1.0, 2: 1.0, 3: 1.0}
+            if ov_scan_kind == 0x02:
+                full_raw_u16, equiv_ov_exposures, measured_ov83_gain = self._calibrate_ls9000_overview_to_ref(
+                    ov_rgb=full_raw_u16,
+                    ov_x_off_mud=hw_x_off_mud,
+                    ov_y_off_mud=y_origin_mud,
+                    ov_px=px,
+                    ov_py=py,
+                    ov_exposures=tile_exposures,
+                    ref_exposures=exposures,
+                    ae_probe=self._last_ls9000_ae_probe,
+                )
             actual_w_mm = lw * px * 25.4 / mud
             actual_h_mm = full_raw_u16.shape[0] * py * 25.4 / mud
 
@@ -3925,6 +4072,8 @@ class CoolscanScanner:
                 "out_dpi": disp_dpi,
                 "n_passes": n_tiles,
                 "exposures": exposures,
+                "tile_exposures": tile_exposures,
+                "measured_ov83_gain": measured_ov83_gain,
                 "passes": pass_timings,
                 "merge_resize_s": f"{merge_resize_s:.3f}",
                 "grand_total_s": f"{grand_total_s:.2f}",

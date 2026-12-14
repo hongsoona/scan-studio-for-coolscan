@@ -4023,6 +4023,88 @@ class TestPanoramaPipeline(unittest.TestCase):
         self.assertTrue(np.allclose(cal["base_rgb_norm"], base_true, atol=0.02))
         self.assertGreater(min(cal["d_low"]), 0.12)
 
+    def test_ls9000_overview83_dynamic_gain_calibration(self) -> None:
+        # Build a synthetic physical strip at 83 DPI (pitch=48) and a matching 32-line 666x333 AE probe
+        ov_x_off_mud, ov_y_off_mud = 612, 945
+        ov_px, ov_py = 48, 48
+        h_ov, w_ov = 200, 174
+        yy, xx = np.mgrid[0:h_ov, 0:w_ov].astype(np.float32)
+        # Smooth scene transmittance in [0.15, 0.75] (already X-mirrored as returned by _scan_single_tile)
+        t_r = 0.20 + 0.40 * (0.5 + 0.5 * np.sin(yy * 0.08) * np.cos(xx * 0.05))
+        t_g = 0.18 + 0.35 * (0.5 + 0.5 * np.cos(yy * 0.07) * np.sin(xx * 0.06))
+        t_b = 0.16 + 0.30 * (0.5 + 0.5 * np.sin(yy * 0.05 + 0.4) * np.cos(xx * 0.04))
+        scene_ref = np.stack([t_r * 42000.0, t_g * 40000.0, t_b * 38000.0], axis=-1).astype(np.float32)
+
+        ref_exp = {1: 540000, 2: 1200000, 3: 1400000}
+        tile_exp = {k: int(round(v / CoolscanScanner.LS9000_OVERVIEW83_GAIN)) for k, v in ref_exp.items()}
+        probe_exp = {1: 70389, 2: 60614, 3: 51989}
+
+        # AE probe covers rows r0..r1 in ov_rgb and central 70% X
+        pr_x0 = ov_x_off_mud + int(w_ov * ov_px * 0.15)
+        pr_w = int(w_ov * ov_px * 0.70)
+        pr_y0 = ov_y_off_mud + 80 * ov_py
+        pr_h = 8 * ov_py
+        ov_hw_x_end = ov_x_off_mud + w_ov * ov_px
+        c0 = int(round((ov_hw_x_end - (pr_x0 + pr_w)) / ov_px))
+        c1 = int(round((ov_hw_x_end - pr_x0) / ov_px))
+        probe_patch_ref = scene_ref[80:88, c0:c1, :]
+        # Upsample 4x in Y and 8x in X to mimic 666x333 probe at probe_exp
+        probe_up = np.repeat(np.repeat(probe_patch_ref, 4, axis=0), 8, axis=1)
+        probe_rgb = np.empty_like(probe_up, dtype=np.uint16)
+        for ci, wid in enumerate((1, 2, 3)):
+            probe_rgb[..., ci] = np.clip(
+                np.rint(probe_up[..., ci] * (probe_exp[wid] / ref_exp[wid])), 0, 65535
+            ).astype(np.uint16)
+        ae_probe = {
+            "x_off_mud": pr_x0,
+            "y_off_mud": pr_y0,
+            "w_mud": pr_w,
+            "h_mud": pr_h,
+            "exposures": probe_exp,
+            "rgb": probe_rgb,
+        }
+
+        # Case 1: Firmware runs 83x83 at 1.0x gain (6x6 roll) -> tile_exp = ref_exp/5.82 is 5.82x darker
+        ov_1x = np.empty((h_ov, w_ov, 3), dtype=np.uint16)
+        for ci, wid in enumerate((1, 2, 3)):
+            ov_1x[..., ci] = np.clip(
+                np.rint(scene_ref[..., ci] * (tile_exp[wid] / ref_exp[wid])), 0, 65535
+            ).astype(np.uint16)
+        cal_1x, eq_1x, g_1x = CoolscanScanner._calibrate_ls9000_overview_to_ref(
+            ov_1x, ov_x_off_mud, ov_y_off_mud, ov_px, ov_py, tile_exp, ref_exp, ae_probe
+        )
+        self.assertEqual(eq_1x, ref_exp)
+        for ci, wid in enumerate((1, 2, 3)):
+            self.assertAlmostEqual(g_1x[wid], 1.0, delta=0.05)
+            ratio = float(cal_1x[..., ci].mean()) / float(scene_ref[..., ci].mean())
+            self.assertAlmostEqual(ratio, 1.0, delta=0.02)
+
+        # Case 2: Firmware runs 83x83 at 5.82x gain (P27 roll) -> ov_rgb already matches scene_ref 1:1
+        ov_582x = np.clip(np.rint(scene_ref), 0, 65535).astype(np.uint16)
+        cal_582x, eq_582x, g_582x = CoolscanScanner._calibrate_ls9000_overview_to_ref(
+            ov_582x, ov_x_off_mud, ov_y_off_mud, ov_px, ov_py, tile_exp, ref_exp, ae_probe
+        )
+        self.assertEqual(eq_582x, ref_exp)
+        for ci, wid in enumerate((1, 2, 3)):
+            self.assertAlmostEqual(g_582x[wid], CoolscanScanner.LS9000_OVERVIEW83_GAIN, delta=0.25)
+            ratio = float(cal_582x[..., ci].mean()) / float(scene_ref[..., ci].mean())
+            self.assertAlmostEqual(ratio, 1.0, delta=0.02)
+
+        # Case 3: Asymmetric per-channel gain drift [1.10, 1.35, 0.90]
+        ov_asym = np.empty((h_ov, w_ov, 3), dtype=np.uint16)
+        asym_gains = {1: 1.10, 2: 1.35, 3: 0.90}
+        for ci, wid in enumerate((1, 2, 3)):
+            ov_asym[..., ci] = np.clip(
+                np.rint(scene_ref[..., ci] * asym_gains[wid] * (tile_exp[wid] / ref_exp[wid])), 0, 65535
+            ).astype(np.uint16)
+        cal_asym, _, g_asym = CoolscanScanner._calibrate_ls9000_overview_to_ref(
+            ov_asym, ov_x_off_mud, ov_y_off_mud, ov_px, ov_py, tile_exp, ref_exp, ae_probe
+        )
+        for ci, wid in enumerate((1, 2, 3)):
+            self.assertAlmostEqual(g_asym[wid], asym_gains[wid], delta=0.06)
+            ratio = float(cal_asym[..., ci].mean()) / float(scene_ref[..., ci].mean())
+            self.assertAlmostEqual(ratio, 1.0, delta=0.02)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
