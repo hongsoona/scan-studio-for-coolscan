@@ -3437,6 +3437,90 @@ class TestPanoramaPipeline(unittest.TestCase):
                 win2._preview_worker.wait(5000)
                 win2.close()
 
+    def test_slot_overview_fallback_aligns_8f_origin_all_models(self) -> None:
+        for product in ("LS-50 ED", "LS-4000 ED", "LS-5000 ED"):
+            t = _MockCoolscanTransport(product=product)
+            sc = CoolscanScanner(transport=t)
+            res = sc.scan_strip_overview(prepend_lead=False, use_continuous=False)
+            self.assertGreater(res.height_px, 0)
+            kind1_wins = [w for w in t.set_window_calls if w["scan_kind"] == 0x01 and w["wid"] == 1]
+            self.assertEqual(len(kind1_wins), 6, f"{product} should scan all 6 slots")
+            y_offs = [w["y_off"] for w in kind1_wins]
+            self.assertEqual(y_offs, [0, 5999, 11998, 17997, 24003, 30002])
+            for y_off in y_offs:
+                self.assertEqual(y_off % 7, 0)
+            # Last 6 frame_table_8f_calls correspond to the 6 slots; each y_off must be in the 0x8F table
+            for slot_idx, y_off in enumerate(y_offs):
+                table_8f = t.frame_table_8f_calls[-6 + slot_idx]
+                self.assertIn(y_off, table_8f, f"{product} slot {slot_idx}: {y_off} not in 0x8F {table_8f}")
+
+    def test_develop_tone_stability_with_thick_unexposed_border_ir_and_no_ir(self) -> None:
+        from coolscan.processing import (
+            RenderParams,
+            develop_film_frame,
+            prepare_ir_analysis,
+            restore_from_ir_analysis,
+        )
+
+        H, W = 720, 480
+        yy, xx = np.mgrid[0:H, 0:W].astype(np.float32)
+        base_norm = np.array([0.85, 0.24, 0.14], dtype=np.float32)
+        grad = 0.5 + 0.45 * np.sin(yy * 0.03) * np.cos(xx * 0.04)
+        scene_d = np.stack(
+            [0.25 + 0.55 * grad, 0.22 + 0.50 * grad, 0.20 + 0.48 * grad],
+            axis=-1,
+        )
+        # Add realistic bright highlight and dark shadow patches inside the scene
+        scene_d[180:260, 120:220, :] = 0.16
+        scene_d[420:500, 220:320, :] = 0.85
+
+        for max_dn in (16383.0, 65535.0):
+            # 2% border (inside 4% margin) vs 6% border (exceeds 4% margin, like F19)
+            b_thin = int(round(H * 0.02))
+            b_thick = int(round(H * 0.06))
+            d_thin = scene_d.copy()
+            d_thin[:b_thin, :, :] = 0.005
+            d_thick = scene_d.copy()
+            d_thick[:b_thick, :, :] = 0.005
+
+            raw_thin = np.clip(np.round(base_norm[None, None, :] * np.power(10.0, -d_thin) * max_dn), 1, max_dn).astype(
+                np.uint16
+            )
+            raw_thick = np.clip(np.round(base_norm[None, None, :] * np.power(10.0, -d_thick) * max_dn), 1, max_dn).astype(
+                np.uint16
+            )
+            ir_u16 = np.full((H, W), int(round(0.85 * max_dn)), dtype=np.uint16)
+
+            params = RenderParams(film_type="color_negative", ir_dust_removal=False)
+            out_thin = develop_film_frame(raw_thin, params)
+            out_thick = develop_film_frame(raw_thick, params)
+            roi_sl = (slice(b_thick + 20, H - 40), slice(40, W - 40))
+            self.assertLess(
+                abs(float(np.mean(out_thick[roi_sl])) - float(np.mean(out_thin[roi_sl]))),
+                2.0,
+            )
+            self.assertLess(
+                abs(float(np.percentile(out_thick[roi_sl], 5)) - float(np.percentile(out_thin[roi_sl], 5))),
+                4.0,
+            )
+
+            # IR ON path (density_f32 + base_rgb_norm)
+            an_thin = prepare_ir_analysis(raw_thin, ir_u16, dpi=2000, film_type="color_negative")
+            an_thick = prepare_ir_analysis(raw_thick, ir_u16, dpi=2000, film_type="color_negative")
+            _, _, info_thin = restore_from_ir_analysis(raw_thin, an_thin, sensitivity=0.55)
+            _, _, info_thick = restore_from_ir_analysis(raw_thick, an_thick, sensitivity=0.55)
+            params_ir = RenderParams(film_type="color_negative", ir_dust_removal=True)
+            out_ir_thin = develop_film_frame(raw_thin, params_ir, ir_state=info_thin)
+            out_ir_thick = develop_film_frame(raw_thick, params_ir, ir_state=info_thick)
+            self.assertLess(
+                abs(float(np.mean(out_ir_thick[roi_sl])) - float(np.mean(out_ir_thin[roi_sl]))),
+                2.0,
+            )
+            self.assertLess(
+                abs(float(np.percentile(out_ir_thick[roi_sl], 5)) - float(np.percentile(out_ir_thin[roi_sl], 5))),
+                4.0,
+            )
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

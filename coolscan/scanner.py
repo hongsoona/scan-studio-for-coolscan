@@ -3527,24 +3527,16 @@ class CoolscanScanner:
 
             if cont_result is None:
                 # Fallback: slot-by-slot overview scan when continuous 97-DPI scan is unsupported
-                s_bd = self._retry_on_ua(
-                    lambda: self.set_strip_boundaries(
-                        n_frames=self.profile.max_slots,
-                        frame_step_mud=self.profile.slot_pitch_mud,
-                        max_x_mud=self.profile.max_x_mud,
-                    )
-                )
-                if not s_bd.is_ok:
-                    raise self.ScannerSenseError(s_bd, f"SET BOUNDARY 실패: {s_bd.summary_ko()}")
-
                 slot_step_mud = self.profile.slot_pitch_mud
                 slot_max_h = self.profile.slot_max_h_mud
+                max_span_mud = self.profile.max_slots * slot_step_mud
                 n_slots = max(1, min(self.profile.max_slots, int(np.ceil(total_h_mud / slot_step_mud))))
 
                 rgb_parts: list[np.ndarray] = []
                 for ti in range(n_slots):
-                    ty_mud = ti * slot_step_mud
-                    rem_mud = min(slot_max_h, total_h_mud - ty_mud)
+                    raw_ty_mud = ti * slot_step_mud
+                    ty_mud, _, _ = self._encode_transport_origin(raw_ty_mud)
+                    rem_mud = min(slot_max_h, max_span_mud - ty_mud, total_h_mud - ty_mud)
                     if rem_mud <= pitch * 2:
                         break
                     tlh = max(2, rem_mud // pitch)
@@ -3555,6 +3547,11 @@ class CoolscanScanner:
                             progress_cb(overall, f"통스트립 슬롯 {idx + 1}/{n_slots} ({msg})")
 
                     try:
+                        self._apply_tile_transport_boundaries(
+                            ty_mud,
+                            tlh * pitch,
+                            cancel_event=cancel_event,
+                        )
                         t_rgb, _ = self._scan_single_tile(
                             x_off_mud=x_off_mud,
                             y_off_mud=ty_mud,
