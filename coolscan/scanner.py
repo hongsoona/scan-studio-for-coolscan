@@ -1440,7 +1440,16 @@ class CoolscanScanner:
             if not keep_timeout:
                 self.transport.set_timeouts(read_s=60, write_s=30)
             self._ensure_profile()
-            self.wait_ready(timeout_s=45.0, cancel_event=cancel_event)
+            try:
+                self.wait_ready(timeout_s=45.0, cancel_event=cancel_event)
+            except BaseException as exc:
+                self._log_debug("autofocus", {
+                    "stage": "pre_wait_ready",
+                    "x_mm": round(x_mm, 2),
+                    "y_mm": round(y_mm, 2),
+                    "error": repr(exc),
+                })
+                raise
             if not keep_timeout:
                 s_ms = self._retry_on_sequence_error(
                     lambda: self.mode_select_mud(self.profile.mud),
@@ -1484,7 +1493,18 @@ class CoolscanScanner:
                     "c1": s_t.summary_ko(),
                 })
                 raise self.ScannerSenseError(s_t, f"AF 실행(0xC1) 실패: {s_t.summary_ko()}")
-            self.wait_ready(timeout_s=45.0, cancel_event=cancel_event)
+            try:
+                self.wait_ready(timeout_s=45.0, cancel_event=cancel_event)
+            except BaseException as exc:
+                self._log_debug("autofocus", {
+                    "stage": "post_c1_wait_ready",
+                    "x_mud": x_mud,
+                    "y_mud": y_mud,
+                    "e0_a0": s_w.summary_ko(),
+                    "c1": s_t.summary_ko(),
+                    "error": repr(exc),
+                })
+                raise
 
             data, _ = self.vendor_read_e1(0xC1, alloc_len=13)
             focus_pos = struct.unpack(">I", data[1:5])[0] if len(data) >= 5 else 0
@@ -3133,6 +3153,7 @@ class CoolscanScanner:
         cancel_event: Optional[threading.Event] = None,
         progress_cb: Optional[Callable[[float, str], None]] = None,
         prepend_lead: bool = True,
+        use_continuous: bool = True,
     ) -> ScanResult:
         """Scan 6-slot 35mm strip panorama at fast 100 DPI with shared single-pass AE."""
         t0 = time.perf_counter()
@@ -3147,6 +3168,7 @@ class CoolscanScanner:
         )
 
         cont_result: Optional[ScanResult] = None
+        b4_film_ejected = False
         reserved = False
         try:
             s_res = self._retry_on_sequence_error(self.reserve, cancel_event=cancel_event)
@@ -3171,51 +3193,137 @@ class CoolscanScanner:
             self._strip_overview_exposures = dict(exposures)
 
             # Try continuous 97-DPI strip scan (0xE0/0xB4 -> 0xC1 -> scan_kind=0x02)
-            cont_done = False
-            b4_active = False
-            try:
-                is_ved = self.profile.model_key in ("LS-50", "LS-5000")
-                cont_dpi = _VED_OVERVIEW_DPI
-                cont_pitch = max(1, self.profile.mud // cont_dpi)
-                if is_ved:
-                    cont_lw = _VED_OVERVIEW_WIDTH_PX
-                    cont_w_mud = self.profile.max_x_mud
-                    cont_h_mud = _VED_OVERVIEW_LENGTH_MUD
-                    cont_line_bytes = _VED_OVERVIEW_LINE_BYTES
-                    chunk_bytes = 131072
-                    line_pitch_mud = (
-                        self.LS5000_OVERVIEW_LINE_PITCH_MUD
-                        if self.profile.model_key == "LS-5000"
-                        else self.LS50_OVERVIEW_LINE_PITCH_MUD
-                    )
-                else:
-                    cont_lw = max(2, (self.profile.max_x_mud // cont_pitch) & ~1)
-                    cont_w_mud = self.profile.max_x_mud
-                    cont_h_mud = _VED_OVERVIEW_LENGTH_MUD
-                    cont_line_bytes = cont_lw * 3 * 2
-                    chunk_bytes = cont_lw * 64 * 3 * 2
-                    line_pitch_mud = cont_pitch + 1
-
-                cont_lh = max(2, cont_h_mud // cont_pitch)
-                cont_bpp = self.profile.max_bits
-
-                cont_ok = False
-                for cont_attempt in range(2):
-                    # Both LS-50 and LS-4000 require standard 6-slot boundaries loaded before 0xE0/0xB4
-                    s_pre_bd = self._retry_on_ua(
-                        lambda: self.set_strip_boundaries(
-                            n_frames=self.profile.max_slots,
-                            frame_step_mud=self.profile.slot_pitch_mud,
-                            max_x_mud=self.profile.max_x_mud,
+            if use_continuous:
+                cont_done = False
+                b4_active = False
+                try:
+                    is_ved = self.profile.model_key in ("LS-50", "LS-5000")
+                    cont_dpi = _VED_OVERVIEW_DPI
+                    cont_pitch = max(1, self.profile.mud // cont_dpi)
+                    if is_ved:
+                        cont_lw = _VED_OVERVIEW_WIDTH_PX
+                        cont_w_mud = self.profile.max_x_mud
+                        cont_h_mud = _VED_OVERVIEW_LENGTH_MUD
+                        cont_line_bytes = _VED_OVERVIEW_LINE_BYTES
+                        chunk_bytes = 131072
+                        line_pitch_mud = (
+                            self.LS5000_OVERVIEW_LINE_PITCH_MUD
+                            if self.profile.model_key == "LS-5000"
+                            else self.LS50_OVERVIEW_LINE_PITCH_MUD
                         )
-                    )
-                    if not s_pre_bd.is_ok:
+                    else:
+                        cont_lw = max(2, (self.profile.max_x_mud // cont_pitch) & ~1)
+                        cont_w_mud = self.profile.max_x_mud
+                        cont_h_mud = _VED_OVERVIEW_LENGTH_MUD
+                        cont_line_bytes = cont_lw * 3 * 2
+                        chunk_bytes = cont_lw * 64 * 3 * 2
+                        line_pitch_mud = cont_pitch + 1
+
+                    cont_lh = max(2, cont_h_mud // cont_pitch)
+                    cont_bpp = self.profile.max_bits
+
+                    cont_ok = False
+                    for cont_attempt in range(2):
+                        # Both LS-50 and LS-4000 require standard 6-slot boundaries loaded before 0xE0/0xB4
+                        s_pre_bd = self._retry_on_ua(
+                            lambda: self.set_strip_boundaries(
+                                n_frames=self.profile.max_slots,
+                                frame_step_mud=self.profile.slot_pitch_mud,
+                                max_x_mud=self.profile.max_x_mud,
+                            )
+                        )
+                        if not s_pre_bd.is_ok:
+                            if cont_attempt == 0:
+                                self._log_debug("scan_strip_overview_cont_abort", {
+                                    "stage": "set_strip_boundaries",
+                                    "attempt": cont_attempt,
+                                    "sense": s_pre_bd.summary_ko(),
+                                })
+                                try:
+                                    self.abort()
+                                    self.wait_ready(timeout_s=10.0, poll_interval_s=0.05, cancel_event=cancel_event)
+                                    self._retry_on_ua(lambda: self.mode_select_mud(self.profile.mud))
+                                    self._retry_on_ua(
+                                        lambda: self.set_frame_table_8f(
+                                            [i * self.profile.slot_pitch_mud for i in range(self.profile.max_slots)]
+                                        )
+                                    )
+                                except InterruptedError:
+                                    raise
+                                except Exception:
+                                    pass
+                                continue
+                            raise self.ScannerSenseError(s_pre_bd, f"PRE-BOUNDARY 실패: {s_pre_bd.summary_ko()}")
+
+                        s_b4 = self._retry_on_ua(
+                            lambda: self.vendor_write_e0(0xB4, bytes.fromhex("0000000e1000000001"))
+                        )
+                        s_c1_str = "skipped"
+                        if s_b4.is_ok:
+                            b4_active = True
+                            s_c1 = self.vendor_trigger_c1()
+                            s_c1_str = s_c1.summary_ko()
+                            if s_c1.is_ok or s_c1.is_busy_warming_up:
+                                self.wait_ready(timeout_s=30.0, poll_interval_s=0.05, cancel_event=cancel_event)
+                        self._log_debug("scan_strip_overview_b4", {
+                            "model": self.profile.model_key,
+                            "attempt": cont_attempt,
+                            "s_b4": s_b4.summary_ko(),
+                            "s_c1": s_c1_str,
+                        })
+
+                        cont_ok = s_b4.is_ok
+                        if cont_ok:
+                            for wid in (1, 2, 3):
+                                s_sw = self._retry_on_ua(
+                                    lambda w_id=wid: self.set_window(
+                                        wid=w_id,
+                                        x_res=cont_dpi,
+                                        y_res=cont_dpi,
+                                        x_off_mud=0,
+                                        y_off_mud=0,
+                                        w_mud=cont_w_mud,
+                                        h_mud=cont_h_mud,
+                                        bpp=cont_bpp,
+                                        scan_kind=0x02,
+                                        exposure=exposures.get(w_id, 100000),
+                                    )
+                                )
+                                if not s_sw.is_ok:
+                                    self._log_debug("scan_strip_overview_cont_abort", {
+                                        "stage": "set_window",
+                                        "attempt": cont_attempt,
+                                        "wid": wid,
+                                        "sense": s_sw.summary_ko(),
+                                    })
+                                    cont_ok = False
+                                    break
+                        if cont_ok:
+                            for wid in (1, 2, 3):
+                                s_lut = self.send_linear_lut(wid, bit_depth=cont_bpp)
+                                if not s_lut.is_ok:
+                                    self._log_debug("scan_strip_overview_cont_abort", {
+                                        "stage": "send_linear_lut",
+                                        "attempt": cont_attempt,
+                                        "wid": wid,
+                                        "sense": s_lut.summary_ko(),
+                                    })
+                                    cont_ok = False
+                                    break
+
+                        if cont_ok:
+                            break
                         if cont_attempt == 0:
-                            self._log_debug("scan_strip_overview_cont_abort", {
-                                "stage": "set_strip_boundaries",
-                                "attempt": cont_attempt,
-                                "sense": s_pre_bd.summary_ko(),
-                            })
+                            if b4_active:
+                                try:
+                                    self.vendor_write_e0(0xB4, bytes(9))
+                                    self.vendor_trigger_c1()
+                                    self.wait_ready(timeout_s=15.0, poll_interval_s=0.05, cancel_event=cancel_event)
+                                except InterruptedError:
+                                    raise
+                                except Exception:
+                                    pass
+                                b4_active = False
                             try:
                                 self.abort()
                                 self.wait_ready(timeout_s=10.0, poll_interval_s=0.05, cancel_event=cancel_event)
@@ -3229,215 +3337,193 @@ class CoolscanScanner:
                                 raise
                             except Exception:
                                 pass
-                            continue
-                        raise self.ScannerSenseError(s_pre_bd, f"PRE-BOUNDARY 실패: {s_pre_bd.summary_ko()}")
 
-                    s_b4 = self._retry_on_ua(
-                        lambda: self.vendor_write_e0(0xB4, bytes.fromhex("0000000e1000000001"))
-                    )
-                    s_c1_str = "skipped"
-                    if s_b4.is_ok:
-                        b4_active = True
-                        s_c1 = self.vendor_trigger_c1()
-                        s_c1_str = s_c1.summary_ko()
-                        if s_c1.is_ok or s_c1.is_busy_warming_up:
-                            self.wait_ready(timeout_s=30.0, poll_interval_s=0.05, cancel_event=cancel_event)
-                    self._log_debug("scan_strip_overview_b4", {
-                        "model": self.profile.model_key,
-                        "attempt": cont_attempt,
-                        "s_b4": s_b4.summary_ko(),
-                        "s_c1": s_c1_str,
-                    })
-
-                    cont_ok = s_b4.is_ok
+                    d87_24 = b""
                     if cont_ok:
-                        for wid in (1, 2, 3):
-                            s_sw = self._retry_on_ua(
-                                lambda w_id=wid: self.set_window(
-                                    wid=w_id,
-                                    x_res=cont_dpi,
-                                    y_res=cont_dpi,
-                                    x_off_mud=0,
-                                    y_off_mud=0,
-                                    w_mud=cont_w_mud,
-                                    h_mud=cont_h_mud,
-                                    bpp=cont_bpp,
-                                    scan_kind=0x02,
-                                    exposure=exposures.get(w_id, 100000),
-                                )
+                        s_sc = self._issue_scan([1, 2, 3])
+                        is_d87_handshake = (
+                            s_sc.sense_key == 0x09 and s_sc.asc == 0x80 and s_sc.ascq == 0x01
+                        )
+                        if s_sc.is_ok or is_d87_handshake:
+                            _, s_d87_6 = self.transport.execute_cdb(
+                                bytes([0x28, 0x00, 0x87, 0x00, 0x00, 0x00, 0x00, 0x00, 0x06, 0x80]),
+                                direction=ScannerTransport.DIR_IN,
+                                alloc_len=6,
                             )
-                            if not s_sw.is_ok:
-                                self._log_debug("scan_strip_overview_cont_abort", {
-                                    "stage": "set_window",
-                                    "attempt": cont_attempt,
-                                    "wid": wid,
-                                    "sense": s_sw.summary_ko(),
+                            d87_24, s_d87_24 = self.transport.execute_cdb(
+                                bytes([0x28, 0x00, 0x87, 0x00, 0x00, 0x00, 0x00, 0x00, 0x18, 0x80]),
+                                direction=ScannerTransport.DIR_IN,
+                                alloc_len=24,
+                            )
+                            if is_d87_handshake:
+                                s_sc = self._issue_scan([1, 2, 3])
+                                self._log_debug("scan_strip_overview_d87_handshake", {
+                                    "model": self.profile.model_key,
+                                    "s_d87_6": s_d87_6.summary_ko(),
+                                    "s_d87_24": s_d87_24.summary_ko(),
+                                    "reissued_sense": s_sc.summary_ko(),
                                 })
-                                cont_ok = False
-                                break
-                    if cont_ok:
-                        for wid in (1, 2, 3):
-                            s_lut = self.send_linear_lut(wid, bit_depth=cont_bpp)
-                            if not s_lut.is_ok:
-                                self._log_debug("scan_strip_overview_cont_abort", {
-                                    "stage": "send_linear_lut",
-                                    "attempt": cont_attempt,
-                                    "wid": wid,
-                                    "sense": s_lut.summary_ko(),
-                                })
-                                cont_ok = False
-                                break
+                        else:
+                            self._log_debug("scan_strip_overview_cont_abort", {
+                                "stage": "issue_scan",
+                                "sense": s_sc.summary_ko(),
+                            })
+                    else:
+                        s_sc = None
 
-                    if cont_ok:
-                        break
-                    if cont_attempt == 0:
-                        if b4_active:
-                            try:
-                                self.vendor_write_e0(0xB4, bytes(9))
-                                self.vendor_trigger_c1()
-                                self.wait_ready(timeout_s=15.0, poll_interval_s=0.05, cancel_event=cancel_event)
-                            except InterruptedError:
-                                raise
-                            except Exception:
-                                pass
-                            b4_active = False
+                    if s_sc is not None and s_sc.is_ok:
+                        if progress_cb:
+                            progress_cb(0.15, "고속 연속 스트립 스캔 중 (97 DPI)...")
+                        self.wait_ready(timeout_s=30.0, poll_interval_s=0.05, cancel_event=cancel_event)
+                        gw1 = b""
+                        for wid in (1, 2, 3):
+                            gw = self.get_window(wid)
+                            if wid == 1:
+                                gw1 = gw
+
+                        total_bytes = cont_lh * cont_line_bytes
+                        buf = bytearray()
+                        read_chunks = 0
+                        last_read_sense: Optional[SenseInfo] = None
+                        t_read0 = time.perf_counter()
+                        while len(buf) < total_bytes:
+                            if cancel_event is not None and cancel_event.is_set():
+                                raise InterruptedError("사용자 중단")
+                            want = min(chunk_bytes, total_bytes - len(buf))
+                            cdb = bytes([
+                                0x28, 0x00, 0x00, 0x00, 0x00, 0x00,
+                                (want >> 16) & 0xFF, (want >> 8) & 0xFF, want & 0xFF, 0x80,
+                            ])
+                            d, s_r = self.transport.execute_cdb(cdb, direction=ScannerTransport.DIR_IN, alloc_len=want)
+                            read_chunks += 1
+                            last_read_sense = s_r
+                            if d:
+                                buf.extend(d)
+                            if not s_r.is_ok or len(d) == 0:
+                                break
+                            if progress_cb:
+                                scale_span = 0.70 if prepend_lead else 0.80
+                                progress_cb(0.15 + scale_span * (len(buf) / max(1, total_bytes)), "연속 스트립 수신 중...")
+
+                        gw1_info = ""
+                        if len(gw1) >= 30:
+                            gx_res, gy_res = struct.unpack_from(">HH", gw1, 10)
+                            gx_off, gy_off, gw_mud, gh_mud = struct.unpack_from(">IIII", gw1, 14)
+                            gw1_info = f"res={gx_res}x{gy_res}, off=({gx_off},{gy_off}), size=({gw_mud}x{gh_mud})"
+
+                        self._log_debug("scan_strip_overview_ved97", {
+                            "expected_bytes": total_bytes,
+                            "received_bytes": len(buf),
+                            "mod_1024": len(buf) % 1024,
+                            "read_chunks": read_chunks,
+                            "read_s": f"{time.perf_counter() - t_read0:.2f}",
+                            "last_read_sense": last_read_sense.summary_ko() if last_read_sense is not None else "none",
+                            "line_pitch_mud": line_pitch_mud,
+                            "gw1": gw1_info,
+                            "d87_24_hex": d87_24.hex(" ") if d87_24 else "",
+                            "mid_32_hex": bytes(buf[len(buf)//2 : len(buf)//2 + 32]).hex(" ") if len(buf) >= 32 else "",
+                        })
+
+                        if is_ved:
+                            n_lines = len(buf) // _VED_OVERVIEW_LINE_BYTES
+                            if n_lines >= 10:
+                                full_rgb = _decode_ved_overview_data(
+                                    bytes(buf[: n_lines * _VED_OVERVIEW_LINE_BYTES]),
+                                    n_lines,
+                                    max_bits=self.profile.max_bits,
+                                )
+                        else:
+                            n_lines = len(buf) // (cont_lw * 6)
+                            if n_lines >= 10:
+                                arr16 = np.frombuffer(buf[: n_lines * cont_lw * 6], dtype=">u2").reshape(n_lines, 3, cont_lw)
+                                full_rgb = np.clip(
+                                    (arr16.transpose(0, 2, 1).astype(np.float32) / float((1 << cont_bpp) - 1)) * 255.0,
+                                    0.0,
+                                    255.0,
+                                ).astype(np.uint8)
+                                full_rgb = np.ascontiguousarray(full_rgb[:, ::-1, :])
+
+                        if n_lines >= 10:
+                            non_empty = np.where(full_rgb.max(axis=(1, 2)) > 4)[0]
+                            if len(non_empty) > 0:
+                                keep_lines = max(min(n_lines, 200), min(n_lines, int(non_empty[-1]) + 12))
+                                full_rgb = full_rgb[:keep_lines]
+                            cont_done = True
+                            cont_result = ScanResult(
+                                rgb=full_rgb,
+                                ir=None,
+                                dpi=cont_dpi,
+                                bit_depth=8,
+                                width_px=int(full_rgb.shape[1]),
+                                height_px=int(full_rgb.shape[0]),
+                                x_mm=0.0,
+                                y_mm=0.0,
+                                w_mm=full_rgb.shape[1] * cont_pitch * 25.4 / self.profile.mud,
+                                h_mm=full_rgb.shape[0] * line_pitch_mud * 25.4 / self.profile.mud,
+                                elapsed_s=time.perf_counter() - t0,
+                            )
+                except InterruptedError:
+                    raise
+                except TransportError as exc:
+                    if self._is_cancel_exception(exc, cancel_event):
+                        raise InterruptedError("사용자 요청으로 통스트립 프리뷰가 중단되었습니다.") from exc
+                    self._log_debug("scan_strip_overview_cont_fallback", {"reason": repr(exc)})
+                except Exception as exc:
+                    self._log_debug("scan_strip_overview_cont_fallback", {"reason": repr(exc)})
+                finally:
+                    needs_rec = bool(getattr(self._transport, "needs_recovery", False))
+                    if not cont_done or needs_rec:
                         try:
-                            self.abort()
-                            self.wait_ready(timeout_s=10.0, poll_interval_s=0.05, cancel_event=cancel_event)
-                            self._retry_on_ua(lambda: self.mode_select_mud(self.profile.mud))
-                            self._retry_on_ua(
-                                lambda: self.set_frame_table_8f(
-                                    [i * self.profile.slot_pitch_mud for i in range(self.profile.max_slots)]
-                                )
-                            )
-                        except InterruptedError:
-                            raise
+                            self._cleanup_after_abort(needs_transport_recover=needs_rec)
                         except Exception:
                             pass
-
-                d87_24 = b""
-                if cont_ok:
-                    s_sc = self._issue_scan([1, 2, 3])
-                    self.transport.execute_cdb(
-                        bytes([0x28, 0x00, 0x87, 0x00, 0x00, 0x00, 0x00, 0x00, 0x06, 0x80]),
-                        direction=ScannerTransport.DIR_IN,
-                        alloc_len=6,
-                    )
-                    d87_24, _ = self.transport.execute_cdb(
-                        bytes([0x28, 0x00, 0x87, 0x00, 0x00, 0x00, 0x00, 0x00, 0x18, 0x80]),
-                        direction=ScannerTransport.DIR_IN,
-                        alloc_len=24,
-                    )
-                    if not s_sc.is_ok:
-                        s_sc = self._issue_scan([1, 2, 3])
-                else:
-                    s_sc = None
-
-                if s_sc is not None and s_sc.is_ok:
-                    if progress_cb:
-                        progress_cb(0.15, "고속 연속 스트립 스캔 중 (97 DPI)...")
-                    self.wait_ready(timeout_s=30.0, poll_interval_s=0.05, cancel_event=cancel_event)
-                    gw1 = b""
-                    for wid in (1, 2, 3):
-                        gw = self.get_window(wid)
-                        if wid == 1:
-                            gw1 = gw
-
-                    total_bytes = cont_lh * cont_line_bytes
-                    buf = bytearray()
-                    while len(buf) < total_bytes:
-                        if cancel_event is not None and cancel_event.is_set():
-                            raise InterruptedError("사용자 중단")
-                        want = min(chunk_bytes, total_bytes - len(buf))
-                        cdb = bytes([
-                            0x28, 0x00, 0x00, 0x00, 0x00, 0x00,
-                            (want >> 16) & 0xFF, (want >> 8) & 0xFF, want & 0xFF, 0x80,
-                        ])
-                        d, s_r = self.transport.execute_cdb(cdb, direction=ScannerTransport.DIR_IN, alloc_len=want)
-                        if d:
-                            buf.extend(d)
-                        if not s_r.is_ok or len(d) == 0:
-                            break
-                        if progress_cb:
-                            scale_span = 0.70 if prepend_lead else 0.80
-                            progress_cb(0.15 + scale_span * (len(buf) / max(1, total_bytes)), "연속 스트립 수신 중...")
-
-                    gw1_info = ""
-                    if len(gw1) >= 30:
-                        gx_res, gy_res = struct.unpack_from(">HH", gw1, 10)
-                        gx_off, gy_off, gw_mud, gh_mud = struct.unpack_from(">IIII", gw1, 14)
-                        gw1_info = f"res={gx_res}x{gy_res}, off=({gx_off},{gy_off}), size=({gw_mud}x{gh_mud})"
-
-                    self._log_debug("scan_strip_overview_ved97", {
-                        "expected_bytes": total_bytes,
-                        "received_bytes": len(buf),
-                        "mod_1024": len(buf) % 1024,
-                        "line_pitch_mud": line_pitch_mud,
-                        "gw1": gw1_info,
-                        "d87_24_hex": d87_24.hex(" ") if d87_24 else "",
-                        "mid_32_hex": bytes(buf[len(buf)//2 : len(buf)//2 + 32]).hex(" ") if len(buf) >= 32 else "",
-                    })
-
-                    if is_ved:
-                        n_lines = len(buf) // _VED_OVERVIEW_LINE_BYTES
-                        if n_lines >= 10:
-                            full_rgb = _decode_ved_overview_data(
-                                bytes(buf[: n_lines * _VED_OVERVIEW_LINE_BYTES]),
-                                n_lines,
-                                max_bits=self.profile.max_bits,
-                            )
-                    else:
-                        n_lines = len(buf) // (cont_lw * 6)
-                        if n_lines >= 10:
-                            arr16 = np.frombuffer(buf[: n_lines * cont_lw * 6], dtype=">u2").reshape(n_lines, 3, cont_lw)
-                            full_rgb = np.clip(
-                                (arr16.transpose(0, 2, 1).astype(np.float32) / float((1 << cont_bpp) - 1)) * 255.0,
-                                0.0,
-                                255.0,
-                            ).astype(np.uint8)
-                            full_rgb = np.ascontiguousarray(full_rgb[:, ::-1, :])
-
-                    if n_lines >= 10:
-                        non_empty = np.where(full_rgb.max(axis=(1, 2)) > 4)[0]
-                        if len(non_empty) > 0:
-                            keep_lines = max(min(n_lines, 200), min(n_lines, int(non_empty[-1]) + 12))
-                            full_rgb = full_rgb[:keep_lines]
-                        cont_done = True
-                        cont_result = ScanResult(
-                            rgb=full_rgb,
-                            ir=None,
-                            dpi=cont_dpi,
-                            bit_depth=8,
-                            width_px=int(full_rgb.shape[1]),
-                            height_px=int(full_rgb.shape[0]),
-                            x_mm=0.0,
-                            y_mm=0.0,
-                            w_mm=full_rgb.shape[1] * cont_pitch * 25.4 / self.profile.mud,
-                            h_mm=full_rgb.shape[0] * line_pitch_mud * 25.4 / self.profile.mud,
-                            elapsed_s=time.perf_counter() - t0,
-                        )
-            except InterruptedError:
-                raise
-            except TransportError as exc:
-                if self._is_cancel_exception(exc, cancel_event):
-                    raise InterruptedError("사용자 요청으로 통스트립 프리뷰가 중단되었습니다.") from exc
-                self._log_debug("scan_strip_overview_cont_fallback", {"reason": repr(exc)})
-            except Exception as exc:
-                self._log_debug("scan_strip_overview_cont_fallback", {"reason": repr(exc)})
-            finally:
-                needs_rec = bool(getattr(self._transport, "needs_recovery", False))
-                if not cont_done or needs_rec:
-                    try:
-                        self._cleanup_after_abort(needs_transport_recover=needs_rec)
-                    except Exception:
-                        pass
-                if b4_active:
-                    try:
-                        self.vendor_write_e0(0xB4, bytes(9))
-                        self.vendor_trigger_c1()
-                        self.wait_ready(timeout_s=15.0, poll_interval_s=0.05)
-                    except Exception:
-                        pass
+                    if b4_active:
+                        if cont_done and progress_cb:
+                            progress_cb(0.86 if prepend_lead else 0.96, "필름 원점 복귀 대기 중...")
+                        t_off = time.perf_counter()
+                        s_b4_off_str = "skipped"
+                        s_c1_off_str = "skipped"
+                        post_tur_str = "none"
+                        b4_off_err: Optional[str] = None
+                        e1_c0_hex = ""
+                        try:
+                            s_b4_off = self.vendor_write_e0(0xB4, bytes(9))
+                            s_b4_off_str = s_b4_off.summary_ko()
+                            s_c1_off = self.vendor_trigger_c1()
+                            s_c1_off_str = s_c1_off.summary_ko()
+                            s_post = self.wait_ready(timeout_s=15.0, poll_interval_s=0.05)
+                            post_tur_str = s_post.summary_ko()
+                        except self.ScannerSenseError as exc:
+                            post_tur_str = exc.sense.summary_ko()
+                            b4_off_err = repr(exc)
+                            if exc.sense.sense_key == 0x02 and exc.sense.asc == 0x3A:
+                                b4_film_ejected = True
+                        except Exception as exc:
+                            b4_off_err = repr(exc)
+                            try:
+                                s_chk = self.test_unit_ready()
+                                post_tur_str = s_chk.summary_ko()
+                                if s_chk.sense_key == 0x02 and s_chk.asc == 0x3A:
+                                    b4_film_ejected = True
+                            except Exception:
+                                pass
+                        if b4_off_err:
+                            try:
+                                d_c0, _ = self.vendor_read_e1(0xC0)
+                                e1_c0_hex = d_c0.hex(" ") if d_c0 else ""
+                            except Exception:
+                                pass
+                        self._log_debug("scan_strip_overview_b4_off", {
+                            "model": self.profile.model_key,
+                            "cont_done": cont_done,
+                            "s_b4_off": s_b4_off_str,
+                            "s_c1_off": s_c1_off_str,
+                            "elapsed_s": f"{time.perf_counter() - t_off:.2f}",
+                            "post_tur": post_tur_str,
+                            "ejected": b4_film_ejected,
+                            "error": b4_off_err,
+                            "e1_c0_hex": e1_c0_hex,
+                        })
 
             if cont_result is None:
                 # Fallback: slot-by-slot overview scan when continuous 97-DPI scan is unsupported
@@ -3527,7 +3613,8 @@ class CoolscanScanner:
                     pass
 
         assert cont_result is not None
-        if prepend_lead:
+        cont_result.film_ejected_after_overview = b4_film_ejected
+        if prepend_lead and not b4_film_ejected:
             cont_result = self._prepend_overview_leading_edge(
                 cont_result,
                 cancel_event=cancel_event,
@@ -3535,7 +3622,10 @@ class CoolscanScanner:
             )
             cont_result.elapsed_s = time.perf_counter() - t0
         if progress_cb:
-            progress_cb(1.0, "통스트립 프리뷰 완료")
+            if b4_film_ejected:
+                progress_cb(1.0, "통스트립 프리뷰 완료 (주의: SA-21 필름 자체 배출 감지)")
+            else:
+                progress_cb(1.0, "통스트립 프리뷰 완료")
         self._last_overview_result = cont_result
         return cont_result
 
@@ -3562,3 +3652,4 @@ class ScanResult:
     lead_prepended_mm: float = 0.0
     measured_y_offset_mm: Optional[float] = None
     y_offset_confidence: float = 0.0
+    film_ejected_after_overview: bool = False

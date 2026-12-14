@@ -3229,6 +3229,214 @@ class TestPanoramaPipeline(unittest.TestCase):
         self.assertTrue(np.allclose(cal["base_rgb_norm"], base_true, atol=0.02))
         self.assertGreater(min(cal["d_low"]), 0.12)
 
+    def test_ls50_overview_d87_handshake_and_no_blind_retry_on_fatal_error(self) -> None:
+        from coolscan.sense_codes import decode_sense
+
+        class _D87HandshakeMock(_MockCoolscanTransport):
+            def __init__(self, fail_sense: Optional[bytes] = None) -> None:
+                super().__init__(product="LS-50 ED", bcd_device=0x0102)
+                self._fail_sense = fail_sense
+                self._kind2_scan_calls = 0
+
+            def execute_cdb(
+                self,
+                cdb: bytes,
+                direction: int = ScannerTransport.DIR_NONE,
+                data_out: bytes = b"",
+                alloc_len: int = 0,
+                chunk_size: int = 65536,
+            ) -> tuple[bytes, SenseInfo]:
+                op = cdb[0]
+                if op == 0x1B:
+                    w1 = self._active_windows.get(1, {})
+                    if w1.get("scan_kind") == 0x02:
+                        self.cdbs.append((op, cdb, data_out))
+                        self._kind2_scan_calls += 1
+                        if self._fail_sense is not None:
+                            return b"", decode_sense(self._fail_sense)
+                        if self._kind2_scan_calls == 1:
+                            return b"", decode_sense(b"\x00\x09\x80\x06")
+                        if self._kind2_scan_calls == 2:
+                            return b"", decode_sense(b"\x00\x09\x80\x01")
+                        self._last_scan_windows = list(data_out)
+                        self._read_cursor_y = 0
+                        return b"", _ok_sense()
+                if op == 0x28:
+                    if cdb[2] == 0x87:
+                        self.cdbs.append((op, cdb, data_out))
+                        return bytes(alloc_len), _ok_sense()
+                    w1 = self._active_windows.get(1, {})
+                    if w1.get("scan_kind") == 0x02:
+                        self.cdbs.append((op, cdb, data_out))
+                        n_lines = max(1, alloc_len // 1024)
+                        raw = bytearray(n_lines * 1024)
+                        for r in range(n_lines):
+                            vals = np.full((3, 96), 4000, dtype=">u2").tobytes()
+                            raw[r * 1024 + 6 : r * 1024 + 6 + len(vals)] = vals
+                        return bytes(raw[:alloc_len]), _ok_sense()
+                return super().execute_cdb(
+                    cdb, direction=direction, data_out=data_out, alloc_len=alloc_len, chunk_size=chunk_size
+                )
+
+        # 1) Normal LS-50 handshake: 0x09/80/06 -> 0x09/80/01 -> 0x28/0x87 -> 2nd SCAN OK
+        t_ok = _D87HandshakeMock()
+        sc_ok = CoolscanScanner(transport=t_ok)
+        res = sc_ok.scan_strip_overview(prepend_lead=False)
+        self.assertEqual(res.dpi, 97)
+        self.assertFalse(res.film_ejected_after_overview)
+        self.assertEqual(t_ok._kind2_scan_calls, 3)
+
+        # 2) Fatal error (0x02/3A/00 or 0x03/53/00) must NOT trigger blind 2nd SCAN or 0x28/0x87
+        for err_bytes in (b"\x00\x02\x3A\x00", b"\x00\x03\x53\x00"):
+            t_err = _D87HandshakeMock(fail_sense=err_bytes)
+            sc_err = CoolscanScanner(transport=t_err)
+            # Slot fallback will also see 0x02/3A/00 or proceed on slot 0; override _scan_single_tile to stop cleanly
+            with unittest.mock.patch.object(
+                sc_err, "_scan_single_tile", side_effect=CoolscanScanner.ScannerSenseError(decode_sense(err_bytes), "err")
+            ):
+                with self.assertRaises(CoolscanScanner.ScannerSenseError):
+                    sc_err.scan_strip_overview(prepend_lead=False)
+            self.assertEqual(t_err._kind2_scan_calls, 1)
+            d87_ops = [cdb for op, cdb, _ in t_err.cdbs if op == 0x28 and cdb[2] == 0x87]
+            self.assertEqual(len(d87_ops), 0)
+
+    def test_ls50_overview_b4_off_detects_self_eject_and_skips_lead_probe(self) -> None:
+        from coolscan.sense_codes import decode_sense
+
+        class _B4SelfEjectMock(_MockCoolscanTransport):
+            def __init__(self) -> None:
+                super().__init__(product="LS-50 ED", bcd_device=0x0102)
+                self._b4_off_seen = False
+
+            def execute_cdb(
+                self,
+                cdb: bytes,
+                direction: int = ScannerTransport.DIR_NONE,
+                data_out: bytes = b"",
+                alloc_len: int = 0,
+                chunk_size: int = 65536,
+            ) -> tuple[bytes, SenseInfo]:
+                op = cdb[0]
+                if op == 0xE0 and len(cdb) > 2 and cdb[2] == 0xB4 and data_out == bytes(9):
+                    self._b4_off_seen = True
+                    return super().execute_cdb(cdb, direction=direction, data_out=data_out, alloc_len=alloc_len, chunk_size=chunk_size)
+                if op == 0x00 and self._b4_off_seen:
+                    self.cdbs.append((op, cdb, data_out))
+                    return b"", decode_sense(b"\x00\x02\x3A\x00")
+                if op == 0x28:
+                    if cdb[2] == 0x87:
+                        self.cdbs.append((op, cdb, data_out))
+                        return bytes(alloc_len), _ok_sense()
+                    w1 = self._active_windows.get(1, {})
+                    if w1.get("scan_kind") == 0x02:
+                        self.cdbs.append((op, cdb, data_out))
+                        n_lines = max(1, alloc_len // 1024)
+                        raw = bytearray(n_lines * 1024)
+                        for r in range(n_lines):
+                            vals = np.full((3, 96), 4500, dtype=">u2").tobytes()
+                            raw[r * 1024 + 6 : r * 1024 + 6 + len(vals)] = vals
+                        return bytes(raw[:alloc_len]), _ok_sense()
+                return super().execute_cdb(
+                    cdb, direction=direction, data_out=data_out, alloc_len=alloc_len, chunk_size=chunk_size
+                )
+
+        t = _B4SelfEjectMock()
+        sc = CoolscanScanner(transport=t)
+        prog_msgs: list[tuple[float, str]] = []
+        debug_events: list[tuple[str, dict]] = []
+        orig_log = sc._log_debug
+
+        def _cap_log(func_name: str, details: dict) -> None:
+            debug_events.append((func_name, dict(details)))
+            orig_log(func_name, details)
+
+        with unittest.mock.patch.object(sc, "_log_debug", side_effect=_cap_log), \
+             unittest.mock.patch.object(sc, "_prepend_overview_leading_edge", wraps=sc._prepend_overview_leading_edge) as spy_lead:
+            res = sc.scan_strip_overview(
+                prepend_lead=True,
+                progress_cb=lambda f, m: prog_msgs.append((f, m)),
+            )
+
+        self.assertTrue(res.film_ejected_after_overview)
+        spy_lead.assert_not_called()
+        self.assertTrue(any("필름 원점 복귀 대기 중..." in m for _, m in prog_msgs))
+        b4_off_logs = [d for name, d in debug_events if name == "scan_strip_overview_b4_off"]
+        self.assertEqual(len(b4_off_logs), 1)
+        self.assertTrue(b4_off_logs[0]["ejected"])
+        self.assertIn("0x02/3A/00", b4_off_logs[0]["post_tur"])
+
+    def test_overview_use_continuous_false_uses_slot_fallback_all_models(self) -> None:
+        for product in ("LS-50 ED", "LS-4000 ED", "LS-5000 ED"):
+            t = _MockCoolscanTransport(product=product)
+            sc = CoolscanScanner(transport=t)
+            res = sc.scan_strip_overview(prepend_lead=False, use_continuous=False)
+            self.assertGreater(res.height_px, 0)
+            self.assertFalse(res.film_ejected_after_overview)
+            b4_ops = [cdb for op, cdb, _ in t.cdbs if op == 0xE0 and len(cdb) > 2 and cdb[2] == 0xB4]
+            self.assertEqual(len(b4_ops), 0, f"{product} should not issue 0xE0/0xB4 when use_continuous=False")
+            kind1_wins = [w for w in t.set_window_calls if w["scan_kind"] == 0x01]
+            self.assertGreaterEqual(len(kind1_wins), 3, f"{product} should run slot-based scan_kind=0x01 preview")
+
+    def test_gui_strip_overview_never_calls_eject_and_handles_self_eject(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            ini_path = str(Path(tmp) / "self_eject.ini")
+            win = CoolscanMainWindow(
+                initial_simulation=True,
+                auto_connect=False,
+                enable_film_watch=False,
+                settings=QSettings(ini_path, QSettings.IniFormat),
+            )
+            try:
+                self.assertLessEqual(win.minimumSizeHint().width(), 1340)
+                self.assertFalse(win._chk_safe_slot_preview.isChecked())
+                win._chk_auto_eject.setChecked(True)
+                win._chk_safe_slot_preview.setChecked(True)
+                win._save_settings()
+
+                with unittest.mock.patch.object(win, "_start_worker") as spy_worker:
+                    win._on_worker_finished("strip_overview", True, "통스트립 프리뷰 완료", None)
+                spy_worker.assert_not_called()
+
+                win._last_film_ready = True
+                fake_ov = ScanResult(
+                    rgb=np.full((120, 96, 3), 120, dtype=np.uint8),
+                    ir=None,
+                    dpi=97,
+                    bit_depth=8,
+                    width_px=96,
+                    height_px=120,
+                    x_mm=0.0,
+                    y_mm=0.0,
+                    w_mm=24.0,
+                    h_mm=195.0,
+                    elapsed_s=13.7,
+                    film_ejected_after_overview=True,
+                )
+                win._on_strip_ready(fake_ov)
+                self.assertFalse(win._last_film_ready)
+                self.assertIn("자체 배출", win._log_box.toPlainText())
+            finally:
+                win._export_worker.stop()
+                win._export_worker.wait(5000)
+                win._preview_worker.stop()
+                win._preview_worker.wait(5000)
+                win.close()
+
+            win2 = CoolscanMainWindow(
+                initial_simulation=True,
+                auto_connect=False,
+                enable_film_watch=False,
+                settings=QSettings(ini_path, QSettings.IniFormat),
+            )
+            try:
+                self.assertTrue(win2._chk_safe_slot_preview.isChecked())
+            finally:
+                win2._export_worker.stop()
+                win2._export_worker.wait(5000)
+                win2._preview_worker.stop()
+                win2._preview_worker.wait(5000)
+                win2.close()
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

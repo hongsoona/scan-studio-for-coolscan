@@ -767,8 +767,9 @@ class SimulatedCoolscanScanner:
         cancel_event: Optional[threading.Event] = None,
         progress_cb: Optional[Callable[[float, str], None]] = None,
         prepend_lead: bool = False,
+        use_continuous: bool = True,
     ) -> ScanResult:
-        del prepend_lead
+        del prepend_lead, use_continuous
         t0 = time.perf_counter()
         rgb_u16, _ = self._render_region(
             x_mm=0.0,

@@ -41,7 +41,7 @@ ASC_TABLE: dict[tuple[int, int], tuple[str, str]] = {
     (0x60, 0x00): ("Lamp failure", "광원(LED) 이상 감지"),
     (0x62, 0x00): ("Scan head positioning error", "스캔 캐리지(광학 헤드) 이동 오류"),
     (0x80, 0x00): ("Vendor error (0x80/0x00)", "벤더 전용 기구/센서 오류 (어댑터 또는 필름 센서 이상)"),
-    (0x80, 0x01): ("Vendor film jam / feed timeout", "SA-21 필름 이송 시간 초과 (롤러 헛돎 또는 퍼포레이션 센서 미감지)"),
+    (0x80, 0x01): ("Vendor status 0x80/0x01 (handshake / feed timeout)", "벤더 상태 0x80/01 (연속 프리뷰 0x28/0x87 핸드셰이크 또는 SA-21 필름 이송 시간 초과)"),
     (0x80, 0x02): ("Vendor film strip sensor error", "SA-21 필름 진입/끝단 광학 센서 감지 불일치"),
     (0x80, 0x03): ("Vendor adapter interlock error", "어댑터(SA-21) 장착 접점 불량 또는 미장착"),
     (0x80, 0x06): ("Cooperative action / REISSUE", "스캔 실행 확인(REISSUE) — 동일 SCAN 명령 재전송 필요"),
