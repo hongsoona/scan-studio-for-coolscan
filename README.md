@@ -2,7 +2,7 @@
 
 # Scan Studio for coolscan
 
-실기기 검증을 마친 **Coolscan V ED (LS-50 · USB)**, **Coolscan 4000 ED (LS-4000 · FireWire)** 및 **Super Coolscan 5000 ED (LS-5000 · USB)** 필름 스캐너와 **SA-21** 35mm 자동 필름 스트립 어댑터를 직접 제어하기 위해 Python(PyQt5)으로 제작한 독립 오픈소스 스캔·현상 워크플로우 애플리케이션입니다.
+실기기 검증을 마친 **Coolscan V ED (LS-50 · USB)**, **Coolscan 4000 ED (LS-4000 · FireWire)**, **Super Coolscan 5000 ED (LS-5000 · USB)** 및 **Super Coolscan 9000 ED (LS-9000 · FireWire)** 필름 스캐너와 **SA-21** / **LS-9000 필름 홀더 (`FH-869G` · `FH-869S` · `FH-869GR` · `FH-835S` · `FH-835M`)**를 직접 제어하기 위해 Python(PyQt5)으로 제작한 독립 오픈소스 스캔·현상 워크플로우 애플리케이션입니다.
 
 레거시 드라이버 의존성 없이 SANE `coolscan3` 프로토콜 참조를 바탕으로 Windows 네이티브 `usbscan.sys` / `scsiscan.sys` 및 macOS `PyUSB` + `libusb-1.0` Raw SCSI over USB 경로를 통해 표준 SCSI CDB 및 스캐너 제어 커맨드를 직접 전송합니다.
 
@@ -10,21 +10,23 @@
 
 ## 주요 기능
 
-- **통스트립 연속 프리뷰 (97 DPI 고속 스캔) 및 자동 프레임 정렬:**
+- **통스트립 연속 프리뷰 (97 DPI / LS-9000 83 DPI 고속 스캔) 및 자동 프레임 정렬:**
   - SA-21에 필름 삽입 시 자동 감지(TUR 폴링) 후 6컷 전체 파노라마를 한 번에 연속 스캔(`scan_kind=0x02`)합니다. (`LS-50` / `LS-5000` 전용 97 DPI 패딩 디코더 및 슬롯별 순차 프리뷰 자동 폴백 지원)
-  - 스트립 오른쪽 끝의 긴 빈 여백을 자동 정리(`y_mm=0` 및 `px/mm` 불변 유지)하며, 컷 간 어두운 경계선을 분석해 프레임 박스를 피치 중앙에 대칭 정렬하는 **`자동 위치 맞춤`**(35mm 6컷 `38.0 mm` 및 XPan 3컷 `66.5 mm` 피치, 네거티브·슬라이드 포지티브 Dmax 경계 지원)을 제공합니다.
-  - 스트립 캔버스 확대/축소율 표시, 컷 추가/삭제, 단일 패스 최대 길이(`37.84 mm`) 가드 및 TX-1 등 선단 여백이 짧은 필름을 위한 선택형 **`선단 보강`** 옵션(`hw_y=0` 선단 추가 스캔 병합)을 제공합니다.
+  - **LS-9000 ED 홀더 전체 고속 프리뷰 (`83×83 DPI` 단일 패스, ~25초):** `VPD 0xC1 (0x0053)` 네이티브 썸네일 모드(`scan_kind=0x02`)로 `FH-869*` 홀더 유효 영역(`53.5 × 202.0 mm`) 전체를 1회 연속 스캔합니다(미지원 환경 시 비네팅 방지 3패스 `666×333` 자동 폴백). 직전 `666×333` AE 프로브와 동일 ROI를 비교해 83 DPI 오버뷰의 실시간 채널별 게인(`1.0×` / `5.82×` 등)을 추가 스캔 없이 동적 보정합니다.
+  - 스트립 오른쪽 끝의 긴 빈 여백을 자동 정리(`y_mm=0` 및 `px/mm` 불변 유지)하며, 컷 간 어두운 경계선을 분석해 프레임 박스를 피치 중앙에 대칭 정렬하는 **`자동 위치 맞춤`**(35mm 6컷 `38.0 mm`, XPan 3컷 `66.5 mm`, 중형 6×4.5~6×9 및 P27 7컷, 네거티브·슬라이드 포지티브 Dmax 경계 지원)을 제공합니다.
+  - 스트립 캔버스 확대/축소율 표시, 컷 추가/삭제, 모델별 단일 패스 최대 길이(`37.84 mm` / LS-9000 `83.67 mm`) 가드 및 TX-1 등 선단 여백이 짧은 필름을 위한 선택형 **`선단 보강`** 옵션(`hw_y=0` 선단 추가 스캔 병합)을 제공합니다.
 - **단일 패스 · 무이음새 파노라마 고해상도 스캔 (최대 4000 DPI · 14-bit / 16-bit):**
-  - `400 / 500 / 666 / 800 / 1000 / 1333 / 2000 / 4000 DPI` 하드웨어 네이티브 해상도와 최대 원샷 스캔 영역(`5959 × 3946 px` / `37.84 × 25.06 mm`)을 단일 패스로 스캔합니다. (**`LS-5000` 네이티브 16-bit** 출력, `LS-50` / `LS-4000` 14-bit 출력 지원)
-  - **`파노라마 모드` (`XPan 65mm` 프리셋 · `66.5 mm` 피치 등 최대 `100 mm`):** `37.84 mm`를 넘는 와이드 포맷은 자동 오버랩 타일 분할 스캔 후 2D 상호상관 정합·이음새 블렌딩(`coolscan/panorama.py`) 및 정지 스캔라인 감지기(`detect_frozen_scanlines`)로 무이음새 합성합니다.
+  - `400 / 500 / 666 / 800 / 1000 / 1333 / 2000 / 4000 DPI` 하드웨어 네이티브 해상도와 모델별 최대 원샷 스캔 영역(35mm `5959 × 3946 px` / `37.84 × 25.06 mm`, **LS-9000 중형 `56.9 × 83.7 mm`**)을 단일 패스로 스캔합니다. (**`LS-5000` · `LS-9000` 네이티브 16-bit** 출력, `LS-50` / `LS-4000` 14-bit 출력 지원)
+  - **LS-9000 홀더별 포맷 프리셋:** VPD `0x10..0x1F`로 장착 홀더를 자동 판별하며, 중형 120/220(`6×4.5` 4컷, `6×6` 3컷, `6×7`·`6×8`·`6×9` 2컷, **핫셀블라드 `P27` 56×24 7컷**), `FH-835S`(35mm 2줄 12컷), `FH-835M`(35mm 슬라이드 5컷) 원클릭 배치를 지원합니다.
+  - **`파노라마 모드` (`XPan 65mm` · LS-9000 중형 `612` 2타일 / `617` 3타일):** 단일 패스 한계를 넘는 와이드 포맷은 자동 오버랩 타일 분할 스캔(LS-9000은 Zone 1/2 광학 비네팅 방지를 위해 `Tile 1 <= 74 mm`, `Tile 2..N <= 63 mm` 상한 및 `333 DPI` 정방형 고속 프리뷰 지원) 후 2D 상호상관 정합·이음새 블렌딩(`coolscan/panorama.py`) 및 정지 스캔라인 감지기(`detect_frozen_scanlines`)로 16-bit RGB+IR 무이음새 합성합니다.
   - 멀티라인 청크 `READ(0x28)` 전송 및 **Windows USB `IOCTL_CANCEL_IO` / FireWire `FILE_FLAG_OVERLAPPED` + `CancelIoEx` / macOS `libusb` 협조적 취소** 기반 즉시 작업 중단 및 `0x05/2C/00` 자동 복구를 지원합니다.
 - **SA-21 슬롯 경계 안전 제어 및 Y 오프셋 보정:**
   - `SET BOUNDARY (0x2A/0x88)` 6슬롯 구조(`6000 MUD` 단위) 및 `0x8F` 프레임 이송 테이블을 일원화해, `LS-50`·`LS-4000`·`LS-5000` 전 기종에서 단일·파노라마·자동 Y보정 좌표 정합과 `0x02/04/02` 초기화·배출 자동 복구를 제공합니다.
   - **기본 활성 자동 Y 오프셋 보정 (`프리뷰 시 자동 Y보정`):** 통스트립 프리뷰 직후 저해상도 프로브(`LS-5000` 400 DPI / `LS-50`·`LS-4000` 200 DPI) 교차상관과 모델별 오버뷰 라인 피치(`LS-5000` 전용 `LS5000_OVERVIEW_LINE_PITCH_MUD`)로 현재 스트립 삽입 오프셋(mm)을 자동 측정·적용합니다.
   - **수동 미세조정 & 빠른 프레임 프리뷰(미저장):** 모델별 `Y보정(mm)` UI 설정(구버전 `LS-4000` 설정 스키마 v2 자동 마이그레이션 포함)과 400 DPI 1패스 미저장 구도 확인 프리뷰(`선택 프레임 빠른 프리뷰`)를 지원합니다.
 - **하드웨어 오토포커스(AF) · 자동 노출(AE) · 멀티샘플링:**
-  - 프레임 중심 좌표 기반 광학 오토포커스(`0xE0/0xA0` + `0xC1`)와 중앙 30% 영역 측광 기반 RGB 채널별 자동 노출(`scan_kind=0x40`)을 지원합니다.
-  - **Coolscan 4000 ED (`LS-4000`)** 및 **Super Coolscan 5000 ED (`LS-5000`)**에서 `1x / 2x / 4x / 8x / 16x` 반복 스캔 평균화(메모리 절감형 `uint32` 누적)로 암부 노이즈를 저감합니다.
+  - 프레임 중심 좌표 기반 광학 오토포커스(`0xE0/0xA0` + `0xC1`, LS-9000 Zone 0 안전 클램핑 포함)와 중앙 30% 영역 측광 기반 RGB 채널별 자동 노출(`scan_kind=0x40`, LS-9000 `666×333` 선형 프로브 AE)을 지원합니다.
+  - **Coolscan 4000 ED (`LS-4000`)**, **Super Coolscan 5000 ED (`LS-5000`)** 및 **Super Coolscan 9000 ED (`LS-9000`)**에서 `1x / 2x / 4x / 8x / 16x` 반복 스캔 평균화(메모리 절감형 `uint32` 누적)로 암부 노이즈를 저감합니다.
 - **노리츠(Noritsu) 스타일 컷별 CMY·D · 회전 워크플로우 & `스트립 컬러,노출 잠금`:**
   - **컷별 CMY·D 색·농도 및 회전 보정:** Tab 2의 3×3 노리츠 CMY·D 키패드·실시간 상태 배지 및 키보드 단축키(`1~9`: 1스텝, `Shift+1~9`: 5스텝, `2`: CMY·D 초기화)와 Tab 1 스트립 캔버스 하단의 컴팩트 컷별 CMY·D·회전 바를 양방향 연동합니다. Tab 1 스트립 썸네일 위에 컷별 보정 오버레이·`SLD`·회전 배지가 실시간 표시되며, 프리뷰/스캔 완료 컷을 더블클릭하면 즉시 Tab 2로 이동합니다.
   - **Tab 1 / Tab 2 양방향 동기화 `스트립 컬러,노출 잠금`:**
@@ -48,10 +50,13 @@
   - **Coolscan V ED** (`LS-50`, USB — Windows / macOS)
   - **Coolscan 4000 ED** (`LS-4000`, FireWire / IEEE 1394 — Windows)
   - **Super Coolscan 5000 ED** (`LS-5000`, USB — macOS / Windows)
+  - **Super Coolscan 9000 ED** (`LS-9000`, FireWire / IEEE 1394 — Windows, `scsiscan.sys` 드라이버 공용)
 - **인터페이스:**
-  - **Windows:** FireWire / IEEE 1394 (`scsiscan.sys` SBP-2 Raw SCSI) 및 USB (`usbscan.sys` 벌크/패킷 Raw SCSI)
+  - **Windows:** FireWire / IEEE 1394 (`scsiscan.sys` SBP-2 Raw SCSI — SilverFast 9 `scsiscan.sys` INF 환경과 드라이버 교체 없이 공용 가능, 동시 실행만 주의) 및 USB (`usbscan.sys` 벌크/패킷 Raw SCSI)
   - **macOS:** USB (`PyUSB` + `libusb-1.0` Raw SCSI over USB)
-- **필름 어댑터:** **SA-21** (35mm 스트립 자동 급지, 2~6컷 / XPan 2~3컷)
+- **필름 어댑터 및 홀더:**
+  - **35mm 어댑터:** **SA-21** (35mm 스트립 자동 급지, 2~6컷 / XPan 2~3컷)
+  - **LS-9000 홀더 (`SL-1` 전동 트레이):** **FH-869G** / **FH-869S** / **FH-869GR** (중형 120/220 스트립 — 6×4.5~6×9, P27 7컷, 612/617 파노라마), **FH-835S** (35mm 스트립 12컷), **FH-835M** (35mm 슬라이드 5컷)
 
 ---
 
@@ -122,7 +127,7 @@ scan-studio-for-coolscan/
 ├── build_macos.sh               # macOS PyInstaller .app 번들 빌드 스크립트
 ├── build_version_info.py        # Windows PE 버전 메타데이터(VSVersionInfo) 생성기
 ├── requirements.txt             # Python 의존성 패키지 목록 (PyQt5, numpy, opencv-python-headless, Pillow, 비Windows용 pyusb)
-├── AGENTS.md                    # LS-50 / LS-4000 / LS-5000 전 기종 및 Windows/macOS 호환·회귀 검증 개발 지침
+├── AGENTS.md                    # LS-50 / LS-4000 / LS-5000 / LS-9000 전 기종 및 Windows/macOS 호환·회귀 검증 개발 지침
 ├── LICENSE                      # GNU General Public License v3.0 (GPL-3.0-or-later)
 ├── NOTICE                       # 프로젝트 저작권 및 독립 프로젝트 고지
 ├── THIRD_PARTY_LICENSES.md      # 서드파티 오픈소스 라이선스 고지
@@ -145,7 +150,7 @@ scan-studio-for-coolscan/
 │       ├── strip_canvas.py      # 통스트립 파노라마 캔버스 및 프레임 영역 편집기
 │       └── histogram_widget.py  # 실시간 히스토그램 위젯
 ├── tests/
-│   └── test_panorama.py         # LS-50 / LS-4000 / LS-5000 모의 하드웨어 프로토콜, 파노라마 및 GUI 회귀 테스트
+│   └── test_panorama.py         # LS-50 / LS-4000 / LS-5000 / LS-9000 모의 하드웨어 프로토콜, 파노라마 및 GUI 회귀 테스트
 └── logs/
     └── scan_debug.log           # SET WINDOW / SCAN / 모터 좌표 / IR 진단 텔레메트리 로그
 ```
@@ -173,4 +178,4 @@ scan-studio-for-coolscan/
 
 ## 상표권 및 비공식 프로젝트 고지 (Disclaimer)
 
-본 소프트웨어는 독립적으로 개발된 오픈소스 프로젝트이며, 어떠한 스캐너 제조사와도 제휴, 후원 또는 보증 관계가 없습니다. 본 문서 및 소프트웨어에 언급된 제품명 및 모델명(`Coolscan V ED`, `LS-50`, `Coolscan 4000 ED`, `LS-4000`, `Super Coolscan 5000 ED`, `LS-5000`, `SA-21` 등)은 각 소유자의 상표 또는 제품 식별 명칭이며, 오직 하드웨어 호환성 식별 목적으로만 사용됩니다.
+본 소프트웨어는 독립적으로 개발된 오픈소스 프로젝트이며, 어떠한 스캐너 제조사와도 제휴, 후원 또는 보증 관계가 없습니다. 본 문서 및 소프트웨어에 언급된 제품명 및 모델명(`Coolscan V ED`, `LS-50`, `Coolscan 4000 ED`, `LS-4000`, `Super Coolscan 5000 ED`, `LS-5000`, `Super Coolscan 9000 ED`, `LS-9000`, `SA-21`, `FH-869G`, `FH-869S`, `FH-835S`, `FH-835M` 등)은 각 소유자의 상표 또는 제품 식별 명칭이며, 오직 하드웨어 호환성 식별 목적으로만 사용됩니다.
