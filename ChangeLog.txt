@@ -1,5 +1,19 @@
 # Scan Studio for coolscan ChangeLog
 
+## [v1.1.2] - 2026-12-13
+### Added / Fixed / Changed
+- **Tab 1 프레임 `재배치` 1컷 축소 및 경계 드래그 프리뷰 왜곡 버그 수정 (`coolscan/gui/main_window.py`)**:
+  - `재배치` 버튼의 PyQt5 `clicked(bool)` 시그널 인자가 `count_override`에 전달되어 프레임이 1컷으로 축소되던 버그를 수정했습니다.
+  - `_get_strip_cut_raw_patch()`의 스캔 좌표 허용 오차를 `0.02 mm`로 엄격화하여, 이미 프리뷰/스캔한 프레임의 경계를 미세 드래그할 때 고해상도 컷 이미지가 압축되며 함께 딸려 오던 현상을 수정했습니다.
+- **IR 글로벌 노이즈 바닥 정규화 및 `>22%` 안전장치 안내 강화 (`coolscan/processing.py`, `coolscan/gui/main_window.py`)**:
+  - `_compute_local_noise_damp()`에 글로벌 노이즈 바닥 기준(`_REF_IR_NOISE_BASE_ABS = 0.0048`) 정규화를 도입하고 점 결함 맵(`det_pt`)에도 동일 스케일을 반영해, `LS-5000` 등 IR 노이즈 바닥이 높은 환경에서도 기본값(`0.55`)~최대(`1.00`) 구간에서 배경 오탐 및 `>22%` 조기 안전장치 생략이 발생하지 않도록 개선했습니다 (`LS-50` 기존 동작 유지).
+  - `>22%` 과검출 안전장치가 실제로 발동할 경우 Tab 2 메타 배지 강조 및 상태바 안내 문구를 표시합니다.
+- **4000 DPI 입자감 개선 및 스트립 잠금 암부 캘리브레이션 보정 (`coolscan/processing.py`, `coolscan/gui/main_window.py`)**:
+  - `RenderParams.sharpness` 기본값과 GUI 선명도 슬라이더 초기값을 `0.20 → 0.00`으로 낮추고, 수동 선명도 적용 시 평탄부 입자를 보호하도록 USM 코어링 데드밴드를 `0.015..0.045`로 상향했습니다.
+  - C¹ 연속 필름 암부 토(`_filmic_shadow_toe`)를 추가하고 `extract_strip_calibration()`에서 컷 간 투명 필름 베이스 틈을 제외해, 스트립 컬러·노출 잠금 시 암부가 들뜨며 입자가 과장되던 현상을 개선했습니다.
+- **macOS arm64 자동 릴리즈 빌드 및 회귀 테스트 보강 (`.github/workflows/release.yml`, `tests/test_panorama.py`)**:
+  - GitHub Actions에 macOS arm64 `.app` 번들 자동 빌드·릴리즈 패키징을 추가하고, `재배치` 버튼 클릭·경계 미세 드래그·IR 글로벌 노이즈 정규화·선명도 기본값·암부 토·스트립 공백 제외 회귀 테스트를 포함해 총 22종 단위·GUI 테스트를 정비했습니다.
+
 ## [v1.1.1] - 2026-12-13
 ### Added / Fixed / Changed
 - **커뮤니티 · 후원 · 릴리즈 안내 정비 (`.github/FUNDING.yml`, `.github/ISSUE_TEMPLATE/`, `README.md`, `README_EN.md`, `coolscan/gui/main_window.py`, `.github/workflows/release.yml`)**:

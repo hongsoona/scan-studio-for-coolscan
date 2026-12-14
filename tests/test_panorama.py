@@ -3560,6 +3560,144 @@ class TestPanoramaPipeline(unittest.TestCase):
                 win._preview_worker.wait(5000)
                 win.close()
 
+    def test_relayout_button_click_and_small_border_resize_stationary_overlay(self) -> None:
+        def _pm_to_rgb(pm) -> np.ndarray:
+            img = pm.toImage().convertToFormat(4)  # QImage.Format_RGB32
+            ptr = img.bits()
+            ptr.setsize(img.byteCount())
+            arr = np.frombuffer(ptr, dtype=np.uint8).reshape(img.height(), img.width(), 4)
+            return arr[:, :, [2, 1, 0]].copy()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ini_path = str(Path(tmp) / "relayout_and_resize.ini")
+            win = CoolscanMainWindow(
+                initial_simulation=True,
+                auto_connect=False,
+                enable_film_watch=False,
+                settings=QSettings(ini_path, QSettings.IniFormat),
+            )
+            try:
+                # Wait for initial simulation strip overview worker to finish so controls are enabled
+                deadline = time.monotonic() + 5.0
+                while win._is_busy and time.monotonic() < deadline:
+                    QCoreApplication.processEvents()
+                    time.sleep(0.01)
+                self.assertFalse(win._is_busy)
+                self.assertTrue(win._btn_relayout.isEnabled())
+
+                # 1) Relayout button click() must preserve frame count (not collapse to 1 via clicked(bool=False))
+                win._apply_preset(6, reset_offset=True)
+                self.assertEqual(len(win._strip_canvas.frames), 6)
+                win._spin_offset.setValue(2.0)
+                win._spin_pitch.setValue(37.5)
+                win._spin_flen.setValue(36.0)
+                win._btn_relayout.click()
+                QCoreApplication.processEvents()
+
+                self.assertEqual(len(win._strip_canvas.frames), 6)
+                for i in range(5):
+                    self.assertAlmostEqual(
+                        win._strip_canvas.frames[i + 1].y_mm - win._strip_canvas.frames[i].y_mm,
+                        37.5,
+                        places=2,
+                    )
+
+                # Explicit count_override still works when passed as keyword argument
+                win._on_relayout_clicked(count_override=4)
+                self.assertEqual(len(win._strip_canvas.frames), 4)
+
+                # 2) Small border resize / move on a previewed cut must NOT stretch the high-res preview
+                win._chk_lock_strip_color.setChecked(False)
+                h_mm = 232.0
+                n_y, n_x = 464, 100  # 2.0 px/mm along Y, ~4.0 px/mm across strip height
+                # Build synthetic overview with vertical gradient across film height (x_mm):
+                # top (small x_mm) is dense (bright positive), bottom (large x_mm) is thin (dark positive)
+                ov_rgb = np.zeros((n_y, n_x, 3), dtype=np.uint8)
+                x_grad = np.linspace(0.32, 0.04, n_x, dtype=np.float32)[None, :]
+                ov_val = np.clip(220.0 * np.power(10.0, -x_grad), 15.0, 240.0).astype(np.uint8)
+                ov_rgb[:, :, :] = ov_val[:, :, None]
+                ov_res = ScanResult(
+                    rgb=ov_rgb, ir=None, dpi=100, bit_depth=8,
+                    width_px=n_x, height_px=n_y, x_mm=0.0, y_mm=0.0, w_mm=25.06, h_mm=h_mm,
+                )
+                win._on_strip_ready(ov_res)
+
+                f1_box = win._strip_canvas.frames[0]
+                orig_geom = (f1_box.x_mm, f1_box.y_mm, f1_box.height_mm, f1_box.length_mm)
+                f1_h_px, f1_w_px = 160, 100
+                f1_raw = np.zeros((f1_h_px, f1_w_px, 3), dtype=np.uint16)
+                x_grad_hi = np.linspace(0.32, 0.04, f1_w_px, dtype=np.float32)[None, :]
+                hi_val = np.clip(60000.0 * np.power(10.0, -x_grad_hi), 2000.0, 64000.0).astype(np.uint16)
+                f1_raw[:, :, :] = hi_val[:, :, None]
+                f1_res = ScanResult(
+                    rgb=f1_raw, ir=None, dpi=400, bit_depth=16,
+                    width_px=f1_w_px, height_px=f1_h_px,
+                    x_mm=f1_box.x_mm, y_mm=f1_box.y_mm, w_mm=f1_box.height_mm, h_mm=f1_box.length_mm,
+                )
+                win._on_frame_previewed(1, f1_res, req_length_mm=f1_box.length_mm)
+
+                assert win._strip_landscape_raw is not None
+                ls_h, ls_w = win._strip_landscape_raw.shape[:2]
+                c0 = int(round(f1_box.y_mm / h_mm * ls_w))
+                c1 = int(round(f1_box.end_mm() / h_mm * ls_w))
+
+                # Exact match -> high-res uint16 patch
+                exact_patch = win._get_strip_cut_raw_patch(
+                    f1_box, win._strip_landscape_raw, 0, ls_h, c0, c1
+                )
+                self.assertEqual(exact_patch.dtype, np.uint16)
+
+                # Small bottom-border drag up by 1.5 mm (within old 2.5 mm tolerance) -> stationary uint8 overview
+                try:
+                    f1_box.height_mm = round(orig_geom[2] - 1.5, 2)
+                    r1_shrunk = int(round((f1_box.x_mm + f1_box.height_mm) / win._strip_height_mm * ls_h))
+                    shrunk_patch = win._get_strip_cut_raw_patch(
+                        f1_box, win._strip_landscape_raw, 0, r1_shrunk, c0, c1
+                    )
+                    self.assertEqual(shrunk_patch.dtype, np.uint8)
+
+                    # Also verify rendered strip pixels inside the shrunk box match the stationary overview slice
+                    # rather than pulling the darker bottom edge upward
+                    win._apply_strip_frame_overlays()
+                    rendered = _pm_to_rgb(win._strip_canvas._pixmap)
+                    top_band_mean = float(rendered[: r1_shrunk // 3, c0 + 2 : c1 - 2].mean())
+                    bot_band_mean = float(rendered[(2 * r1_shrunk) // 3 : r1_shrunk, c0 + 2 : c1 - 2].mean())
+                    self.assertGreater(top_band_mean - bot_band_mean, 40.0)
+
+                    # Small x_mm, y_mm, length_mm adjustments also fall back to uint8 overview
+                    f1_box.height_mm = orig_geom[2]
+                    f1_box.x_mm = round(orig_geom[0] + 0.5, 2)
+                    self.assertEqual(
+                        win._get_strip_cut_raw_patch(f1_box, win._strip_landscape_raw, 2, ls_h, c0, c1).dtype,
+                        np.uint8,
+                    )
+                    f1_box.x_mm = orig_geom[0]
+                    f1_box.y_mm = round(orig_geom[1] + 1.0, 2)
+                    self.assertEqual(
+                        win._get_strip_cut_raw_patch(f1_box, win._strip_landscape_raw, 0, ls_h, c0 + 2, c1 + 2).dtype,
+                        np.uint8,
+                    )
+                    f1_box.y_mm = orig_geom[1]
+                    f1_box.length_mm = round(orig_geom[3] - 1.2, 2)
+                    self.assertEqual(
+                        win._get_strip_cut_raw_patch(f1_box, win._strip_landscape_raw, 0, ls_h, c0, c1 - 2).dtype,
+                        np.uint8,
+                    )
+                finally:
+                    f1_box.x_mm, f1_box.y_mm, f1_box.height_mm, f1_box.length_mm = orig_geom
+
+                # Restoring exact geometry resumes using high-res uint16 patch
+                restored_patch = win._get_strip_cut_raw_patch(
+                    f1_box, win._strip_landscape_raw, 0, ls_h, c0, c1
+                )
+                self.assertEqual(restored_patch.dtype, np.uint16)
+            finally:
+                win._export_worker.stop()
+                win._export_worker.wait(5000)
+                win._preview_worker.stop()
+                win._preview_worker.wait(5000)
+                win.close()
+
     def test_ls9000_stage3_medium_format_612_and_617_panorama(self) -> None:
         from coolscan.panorama import choose_panorama_overlap_ratios, plan_panorama_tiles_mm
 
@@ -3793,6 +3931,97 @@ class TestPanoramaPipeline(unittest.TestCase):
         self.assertAlmostEqual(res617_fast.h_mm, 174.5, delta=2.0)
         self.assertAlmostEqual(res617_fast.w_mm, 53.5, delta=0.5)
         self.assertLess(abs(res617_fast.width_px / max(1.0, res617_fast.w_mm) - res617_fast.height_px / max(1.0, res617_fast.h_mm)), 0.3)
+
+    def test_ir_global_noise_normalization_sharpness_default_and_shadow_toe(self) -> None:
+        from coolscan.processing import _filmic_shadow_toe, apply_unsharp_mask
+
+        # 1) IR global noise-floor normalization (LS-5000 elevated IR noise vs LS-50 low noise)
+        H, W = 600, 900
+        rng = np.random.default_rng(1234)
+        rgb_base = np.full((H, W, 3), 26000, dtype=np.uint16)
+
+        # High global IR noise (noise_base_abs ~ 0.0095) + real horizontal scratch + real dust blob
+        noise_hi = rng.normal(0.0, 0.020, size=(H, W)).astype(np.float32)
+        ir_d_hi = np.clip(0.015 + noise_hi, 0.0, 0.5)
+        ir_d_hi[240:242, 180:400] += 0.14  # real horizontal scratch
+        ir_d_hi[380:385, 520:525] += 0.30  # real dust blob
+        ir_hi = np.clip(np.round(48000.0 * np.power(10.0, -ir_d_hi)), 100, 65000).astype(np.uint16)
+
+        an_hi = prepare_ir_analysis(rgb_base, ir_hi, dpi=4000, film_type="color_negative")
+        self.assertGreater(an_hi["meta"]["noise_global_damp"], 1.5)
+
+        _, mask_55, st_55 = restore_from_ir_analysis(rgb_base, an_hi, sensitivity=0.55)
+        _, mask_100, st_100 = restore_from_ir_analysis(rgb_base, an_hi, sensitivity=1.00)
+        self.assertIsNone(st_55["diag"]["skipped_reason"])
+        self.assertIsNone(st_100["diag"]["skipped_reason"])
+        self.assertLess(st_55["diag"]["defect_ratio"], 0.02)
+        self.assertLess(st_100["diag"]["defect_ratio"], 0.08)
+        assert mask_55 is not None and mask_100 is not None
+        self.assertTrue(np.any(mask_55[236:246, 220:360] > 0))
+        self.assertTrue(np.any(mask_55[377:388, 517:528] > 0))
+        self.assertTrue(np.any(mask_100[236:246, 220:360] > 0))
+        self.assertTrue(np.any(mask_100[377:388, 517:528] > 0))
+
+        # Low-noise LS-50-like IR frame keeps global_damp == 1.0
+        noise_lo = rng.normal(0.0, 0.004, size=(H, W)).astype(np.float32)
+        ir_lo = np.clip(np.round(30000.0 * np.power(10.0, -np.clip(0.01 + noise_lo, 0.0, 0.5))), 100, 65000).astype(
+            np.uint16
+        )
+        an_lo = prepare_ir_analysis(rgb_base, ir_lo, dpi=4000, film_type="color_negative")
+        self.assertEqual(an_lo["meta"]["noise_global_damp"], 1.0)
+
+        # 2) Default sharpness == 0.0 and upgraded USM coring
+        self.assertEqual(RenderParams().sharpness, 0.0)
+        flat_noise = (0.5 + rng.uniform(-0.008, 0.008, size=(120, 120, 3))).astype(np.float32)
+        flat_usm = apply_unsharp_mask(flat_noise, amount=0.40, in_place=False)
+        self.assertLessEqual(float(np.max(np.abs(flat_usm - flat_noise))), 1e-5)
+
+        step_edge = np.full((120, 120, 3), 0.25, dtype=np.float32)
+        step_edge[:, 60:, :] = 0.75
+        edge_usm = apply_unsharp_mask(step_edge, amount=0.40, in_place=False)
+        self.assertGreater(float(np.max(np.abs(edge_usm - step_edge))), 0.05)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ini_path = str(Path(tmp) / "sharp_default.ini")
+            win = CoolscanMainWindow(
+                initial_simulation=True,
+                auto_connect=False,
+                enable_film_watch=False,
+                settings=QSettings(ini_path, QSettings.IniFormat),
+            )
+            try:
+                self.assertEqual(win._sld_sharp.value(), 0)
+                self.assertEqual(win._lbl_sharp.text(), "0.00")
+            finally:
+                win._export_worker.stop()
+                win._export_worker.wait(5000)
+                win._preview_worker.stop()
+                win._preview_worker.wait(5000)
+                win.close()
+
+        # 3) Filmic shadow toe monotonicity & gap-excluded strip calibration
+        grid = np.linspace(0.0, 1.0, 101, dtype=np.float32)
+        toe_vals = _filmic_shadow_toe(grid, toe_knee=0.36, toe_strength=0.32)
+        self.assertEqual(float(toe_vals[0]), 0.0)
+        self.assertEqual(float(toe_vals[-1]), 1.0)
+        self.assertTrue(np.all(np.diff(toe_vals) >= 0.0))
+        self.assertLess(float(_filmic_shadow_toe(np.array([0.10], dtype=np.float32))[0]), 0.09)
+        self.assertAlmostEqual(float(_filmic_shadow_toe(np.array([0.50], dtype=np.float32))[0]), 0.50, places=6)
+
+        base_true = np.array([0.86, 0.62, 0.42], dtype=np.float32)
+        yy, xx = np.mgrid[0:96, 0:96].astype(np.float32)
+        grad = 0.5 + 0.5 * np.sin(yy * 0.11) * np.cos(xx * 0.13)
+        d_frame = np.stack([0.18 + 0.45 * grad, 0.16 + 0.42 * grad, 0.15 + 0.40 * grad], axis=-1)
+        frame_u16 = np.clip(np.round(base_true[None, None, :] * np.power(10.0, -d_frame) * 65535.0), 1, 65535).astype(
+            np.uint16
+        )
+        border_u16 = np.clip(np.round(base_true[None, None, :] * np.ones((96, 36, 3)) * 65535.0), 1, 65535).astype(
+            np.uint16
+        )
+        strip_with_gaps = np.concatenate([border_u16, frame_u16, border_u16, frame_u16, border_u16], axis=1)
+        cal = extract_strip_calibration(strip_with_gaps, film_type="color_negative")
+        self.assertTrue(np.allclose(cal["base_rgb_norm"], base_true, atol=0.02))
+        self.assertGreater(min(cal["d_low"]), 0.12)
 
 
 if __name__ == "__main__":

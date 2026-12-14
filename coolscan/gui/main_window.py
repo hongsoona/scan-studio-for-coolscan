@@ -1363,7 +1363,7 @@ class CoolscanMainWindow(QMainWindow):
 
         self._btn_relayout = QPushButton("재배치")
         self._btn_relayout.setStyleSheet("padding: 4px 10px;")
-        self._btn_relayout.clicked.connect(self._on_relayout_clicked)
+        self._btn_relayout.clicked.connect(lambda _=False: self._on_relayout_clicked())
         row2.addWidget(self._btn_relayout)
 
         row2.addStretch(1)
@@ -1510,7 +1510,7 @@ class CoolscanMainWindow(QMainWindow):
         self._sld_temp, self._lbl_temp = self._make_slider(-100, 100, 0, fl, "색온도:", debounced=True)
         self._sld_tint, self._lbl_tint = self._make_slider(-100, 100, 0, fl, "틴트:", debounced=True)
         self._sld_sat, self._lbl_sat = self._make_slider(0, 180, 92, fl, "채도:", debounced=True)
-        self._sld_sharp, self._lbl_sharp = self._make_slider(0, 150, 20, fl, "선명도:", debounced=True)
+        self._sld_sharp, self._lbl_sharp = self._make_slider(0, 150, 0, fl, "선명도:", debounced=True)
 
         self._chk_ir_remove = QCheckBox("IR 먼지/스크래치 자동 복구")
         self._chk_ir_remove.setChecked(True)
@@ -2652,11 +2652,17 @@ class CoolscanMainWindow(QMainWindow):
             f"단일 패스 최대 스캔 길이는 {limit_mm:.2f} mm입니다.\n{wide_hint}",
         )
 
-    def _on_relayout_clicked(self, count_override: Optional[int] = None) -> None:
+    def _on_relayout_clicked(
+        self,
+        _checked: bool = False,
+        *,
+        count_override: Optional[int] = None,
+    ) -> None:
         start = self._spin_offset.value()
         pitch = self._spin_pitch.value()
         flen = min(self._spin_flen.value(), self._active_max_frame_length_mm())
-        count = max(1, int(count_override) if count_override is not None else len(self._strip_canvas.frames))
+        has_override = count_override is not None and not isinstance(count_override, bool)
+        count = max(1, int(count_override) if has_override else len(self._strip_canvas.frames))
         full_h = round(self._strip_height_mm, 2)
         boxes: list[FrameBox] = []
         for i in range(count):
@@ -3643,20 +3649,24 @@ class CoolscanMainWindow(QMainWindow):
             if geom is not None:
                 gx, gy, gw, gh = geom
                 geom_ok = (
-                    abs(gx - float(box.x_mm)) <= 2.0
-                    and abs(gy - float(box.y_mm)) <= 2.5
-                    and abs(gw - float(box.height_mm)) <= 2.5
-                    and abs(gh - float(box.length_mm)) <= 3.0
+                    abs(gx - float(box.x_mm)) <= 0.02
+                    and abs(gy - float(box.y_mm)) <= 0.02
+                    and abs(gw - float(box.height_mm)) <= 0.02
+                    and abs(gh - float(box.length_mm)) <= 0.02
+                )
+                size_ok = (
+                    abs(float(res.w_mm) - gw) <= 2.5
+                    and abs(float(res.h_mm) - gh) <= 3.0
                 )
             else:
                 geom_ok = (
-                    abs(float(res.x_mm) - float(box.x_mm)) <= 2.0
-                    and abs(float(res.y_mm) - float(box.y_mm)) <= 2.5
+                    abs(float(res.x_mm) - float(box.x_mm)) <= 0.02
+                    and abs(float(res.y_mm) - float(box.y_mm)) <= 0.02
                 )
-            size_ok = (
-                abs(float(res.w_mm) - float(box.height_mm)) <= 2.5
-                and abs(float(res.h_mm) - float(box.length_mm)) <= 3.0
-            )
+                size_ok = (
+                    abs(float(res.w_mm) - float(box.height_mm)) <= 0.25
+                    and abs(float(res.h_mm) - float(box.length_mm)) <= 0.25
+                )
             if geom_ok and size_ok:
                 scan_gen = int(self._frame_scan_gen.get(box.index, 0))
                 cached = self._strip_cut_raw_cache.get(box.index)
@@ -4287,6 +4297,13 @@ class CoolscanMainWindow(QMainWindow):
             f"F{fidx} · {orig_w}x{orig_h} px · {res.dpi} DPI · {res.bit_depth}-bit{ms_tag}{pano_tag} · {ir_state_label}{lock_tag}{preview_tag}"
         )
         self._lbl_dev_meta.setToolTip(self._lbl_dev_meta.text())
+        if ">22%" in ir_state_label:
+            self._lbl_dev_meta.setStyleSheet("color: #fbbf24; font-weight: bold; padding: 1px 4px;")
+            self._lbl_progress.setText(
+                "IR 과검출(>22%)로 안전장치가 작동해 마스크가 생략되었습니다. IR 민감도를 낮춰 주세요."
+            )
+        else:
+            self._lbl_dev_meta.setStyleSheet("color: #94a3b8; padding: 1px 4px;")
 
     def _on_preview_ready(self, gen: int, result: dict[str, Any]) -> None:
         if result.get("error"):
