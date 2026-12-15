@@ -449,6 +449,7 @@ class ScanWorker(QThread):
                 use_frame_ae = bool(self.scan_cfg.get("use_frame_ae", True))
                 film_type = str(self.scan_cfg.get("film_type", "color_negative"))
                 is_ma21_scan = bool(getattr(self.scanner, "is_single_slide_adapter", False))
+                use_continuous = bool(self.scan_cfg.get("use_continuous", True))
                 ov_extra: dict[str, Any] = {}
                 if is_ma21_scan:
                     ov_extra["skip_ae"] = not use_frame_ae
@@ -461,15 +462,21 @@ class ScanWorker(QThread):
                         cancel_event=self.cancel_event,
                         progress_cb=self._emit_prog,
                         prepend_lead=prepend_lead,
+                        use_continuous=use_continuous,
                         **ov_extra,
                     )
                     self.stripReady.emit(res)
+                    ejected = bool(getattr(res, "film_ejected_after_overview", False))
                     lead_mm = float(getattr(res, "lead_prepended_mm", 0.0) or 0.0)
                     lead_suffix = f", 선단 +{lead_mm:.1f} mm 복구" if lead_mm > 0.0 else ""
+                    if ejected:
+                        done_msg = f"통스트립 프리뷰 완료 (주의: SA-21이 복귀 중 필름을 자체 배출했습니다 · {res.elapsed_s:.2f}s)"
+                    else:
+                        done_msg = f"통스트립 프리뷰 완료 ({res.width_px}x{res.height_px}{lead_suffix}, {res.elapsed_s:.2f}s)"
                     self.finishedTask.emit(
                         self.action,
                         True,
-                        f"통스트립 프리뷰 완료 ({res.width_px}x{res.height_px}{lead_suffix}, {res.elapsed_s:.2f}s)",
+                        done_msg,
                         None,
                     )
                 else:
@@ -480,28 +487,39 @@ class ScanWorker(QThread):
                         cancel_event=self.cancel_event,
                         progress_cb=lambda frac, msg: self._emit_prog(0.65 * frac, msg),
                         prepend_lead=prepend_lead,
+                        use_continuous=use_continuous,
                         **ov_extra,
                     )
                     self.stripReady.emit(res)
-                    lead_mm = float(getattr(res, "lead_prepended_mm", 0.0) or 0.0)
-                    measured, conf, used_frame = self.scanner.calibrate_strip_y_offset(
-                        res,
-                        cancel_event=self.cancel_event,
-                        progress_cb=lambda frac, msg: self._emit_prog(0.65 + 0.35 * frac, msg),
-                    )
-                    self.yOffsetCalibrated.emit(measured, float(conf), int(used_frame))
-                    lead_suffix = f" · 선단 +{lead_mm:.1f} mm 복구" if lead_mm > 0.0 else ""
-                    if measured is not None:
-                        done_msg = (
-                            f"통스트립 프리뷰 및 자동 Y보정 완료 "
-                            f"({measured:+.2f} mm, 신뢰도 {conf:.2f}, F{used_frame}{lead_suffix} · {res.elapsed_s:.2f}s)"
+                    ejected = bool(getattr(res, "film_ejected_after_overview", False))
+                    if ejected:
+                        self._emit_prog(1.0, "통스트립 프리뷰 완료 (SA-21 필름 자체 배출 감지)")
+                        self.finishedTask.emit(
+                            self.action,
+                            True,
+                            f"통스트립 프리뷰 완료 (주의: SA-21 필름 자체 배출로 자동 Y보정 생략 · {res.elapsed_s:.2f}s)",
+                            None,
                         )
                     else:
-                        done_msg = (
-                            f"통스트립 프리뷰 완료 (자동 Y보정 신뢰도 낮음 {conf:.2f} — 기존 오프셋 유지{lead_suffix})"
+                        lead_mm = float(getattr(res, "lead_prepended_mm", 0.0) or 0.0)
+                        measured, conf, used_frame = self.scanner.calibrate_strip_y_offset(
+                            res,
+                            cancel_event=self.cancel_event,
+                            progress_cb=lambda frac, msg: self._emit_prog(0.65 + 0.35 * frac, msg),
                         )
-                    self._emit_prog(1.0, "통스트립 프리뷰 완료")
-                    self.finishedTask.emit(self.action, True, done_msg, None)
+                        self.yOffsetCalibrated.emit(measured, float(conf), int(used_frame))
+                        lead_suffix = f" · 선단 +{lead_mm:.1f} mm 복구" if lead_mm > 0.0 else ""
+                        if measured is not None:
+                            done_msg = (
+                                f"통스트립 프리뷰 및 자동 Y보정 완료 "
+                                f"({measured:+.2f} mm, 신뢰도 {conf:.2f}, F{used_frame}{lead_suffix} · {res.elapsed_s:.2f}s)"
+                            )
+                        else:
+                            done_msg = (
+                                f"통스트립 프리뷰 완료 (자동 Y보정 신뢰도 낮음 {conf:.2f} — 기존 오프셋 유지{lead_suffix})"
+                            )
+                        self._emit_prog(1.0, "통스트립 프리뷰 완료")
+                        self.finishedTask.emit(self.action, True, done_msg, None)
 
             elif self.action == "preview_frame":
                 box = self.frames[0]
@@ -1343,6 +1361,14 @@ class CoolscanMainWindow(QMainWindow):
         self._chk_lock_strip_color.toggled.connect(self._on_lock_strip_color_toggled)
         row1_opts.addWidget(self._chk_lock_strip_color)
 
+        self._chk_safe_slot_preview = QCheckBox("슬롯 프리뷰")
+        self._chk_safe_slot_preview.setChecked(False)
+        self._chk_safe_slot_preview.setToolTip(
+            "체크 시 고속 연속 프리뷰(97 DPI) 대신 슬롯별 분할 프리뷰(100 DPI)를 사용합니다. "
+            "6컷 고밀도 필름 등에서 SA-21이 필름을 자체 배출하는 경우 우회용으로 사용하세요."
+        )
+        row1_opts.addWidget(self._chk_safe_slot_preview)
+
         row1_opts.addStretch(1)
         lay.addLayout(row1_opts)
 
@@ -2161,6 +2187,7 @@ class CoolscanMainWindow(QMainWindow):
             self._chk_auto_y_cal,
             self._chk_prepend_lead,
             self._chk_lock_strip_color,
+            self._chk_safe_slot_preview,
             self._chk_lock_strip_color_dev,
             self._spin_offset,
             self._spin_pitch,
@@ -2666,6 +2693,8 @@ class CoolscanMainWindow(QMainWindow):
         is_ls9000 = self._scanner_model_key(scanner) == "LS-9000"
         if hasattr(self, "_ls9000_preset_bar"):
             self._ls9000_preset_bar.setVisible(is_ls9000)
+        if hasattr(self, "_chk_safe_slot_preview"):
+            self._chk_safe_slot_preview.setVisible(not is_ls9000)
         if hasattr(self, "_btn_scan_strip"):
             self._btn_scan_strip.setText(
                 "홀더 전체 프리뷰 스캔 (LS-9000)" if is_ls9000 else "통스트립 프리뷰 스캔 (100 DPI)"
@@ -2760,6 +2789,7 @@ class CoolscanMainWindow(QMainWindow):
             for name in (
                 "_chk_auto_y_cal",
                 "_chk_prepend_lead",
+                "_chk_safe_slot_preview",
                 "_chk_lock_strip_color",
                 "_chk_lock_strip_color_dev",
                 "_chk_panorama_mode",
@@ -3863,19 +3893,22 @@ class CoolscanMainWindow(QMainWindow):
         if is_ma21:
             auto_cal = False
             prepend_lead = False
+            safe_slot = False
             self._log("MA-21 슬라이드 프리뷰 스캔 시작...")
             full_strip_len = float(self._max_single_pass_mm())
         else:
             auto_cal = self._chk_auto_y_cal.isChecked() if hasattr(self, "_chk_auto_y_cal") else True
             prepend_lead = self._chk_prepend_lead.isChecked() if hasattr(self, "_chk_prepend_lead") else False
+            safe_slot = self._chk_safe_slot_preview.isChecked() if hasattr(self, "_chk_safe_slot_preview") else False
+            mode_suffix = " (슬롯 분할 모드)" if safe_slot else ""
             if auto_cal and prepend_lead:
-                self._log("통스트립 전체 프리뷰 + 선단 보강 + 자동 Y보정 시작 (100 DPI)...")
+                self._log(f"통스트립 전체 프리뷰 + 선단 보강 + 자동 Y보정 시작 (100 DPI){mode_suffix}...")
             elif auto_cal:
-                self._log("통스트립 전체 프리뷰 + 자동 Y보정 프로브 시작 (100 DPI)...")
+                self._log(f"통스트립 전체 프리뷰 + 자동 Y보정 프로브 시작 (100 DPI){mode_suffix}...")
             elif prepend_lead:
-                self._log("통스트립 전체 프리뷰 + 선단 보강 스캔 시작 (100 DPI)...")
+                self._log(f"통스트립 전체 프리뷰 + 선단 보강 스캔 시작 (100 DPI){mode_suffix}...")
             else:
-                self._log("통스트립 전체 프리뷰 스캔 시작 (100 DPI)...")
+                self._log(f"통스트립 전체 프리뷰 스캔 시작 (100 DPI){mode_suffix}...")
             full_strip_len = float(
                 getattr(self._active_scanner(), "strip_length_mm", 232.0)
             )
@@ -3889,6 +3922,7 @@ class CoolscanMainWindow(QMainWindow):
                 "prepend_lead": prepend_lead,
                 "use_frame_ae": bool(self._chk_frame_ae.isChecked()) if hasattr(self, "_chk_frame_ae") else True,
                 "film_type": self._active_film_type(),
+                "use_continuous": not safe_slot,
             },
         )
 
@@ -3938,6 +3972,19 @@ class CoolscanMainWindow(QMainWindow):
 
     def _on_strip_ready(self, res: ScanResult) -> None:
         is_ma21 = self._is_ma21_adapter()
+        if (not is_ma21) and getattr(res, "film_ejected_after_overview", False):
+            self._last_film_ready = False
+            self._active_scanner().clear_exposure_cache()
+            self._set_status_indicator(
+                "필름 배출됨",
+                "#f59e0b",
+                "프리뷰 복귀 중 SA-21 자체 배출 감지 — 필름 재삽입 필요",
+            )
+            self._log(
+                "[주의] 통스트립 프리뷰 원점 복귀 중 스캐너(SA-21)가 필름을 자체 배출했습니다. "
+                "썸네일은 수신되었으나 본 스캔 전 필름을 다시 삽입해 주세요. "
+                "반복 시 '슬롯 프리뷰' 체크 또는 '필름 삽입 시 자동 프리뷰' 해제를 시도해 주세요."
+            )
         if is_ma21:
             trimmed_mm = 0.0
         else:
@@ -5396,6 +5443,8 @@ class CoolscanMainWindow(QMainWindow):
             self._chk_auto_y_cal.setChecked(s.value("strip/auto_y_calibrate", True, type=bool))
         if s.contains("strip/prepend_lead"):
             self._chk_prepend_lead.setChecked(s.value("strip/prepend_lead", False, type=bool))
+        if s.contains("strip/safe_slot_preview"):
+            self._chk_safe_slot_preview.setChecked(s.value("strip/safe_slot_preview", False, type=bool))
         if s.contains("develop/lock_strip_color"):
             self._set_lock_strip_color_checked(s.value("develop/lock_strip_color", False, type=bool))
         self._update_frame_ae_ui()
@@ -5502,6 +5551,7 @@ class CoolscanMainWindow(QMainWindow):
             s.setValue("strip/flen", float(self._spin_flen.value()))
         s.setValue("strip/auto_y_calibrate", self._chk_auto_y_cal.isChecked())
         s.setValue("strip/prepend_lead", self._chk_prepend_lead.isChecked())
+        s.setValue("strip/safe_slot_preview", self._chk_safe_slot_preview.isChecked())
         s.setValue(self._Y_OFFSET_SCHEMA_KEY, self._Y_OFFSET_SCHEMA_VERSION)
         for model_key, val in self._saved_y_offsets.items():
             s.setValue(f"strip/y_offset_{model_key}", float(val))

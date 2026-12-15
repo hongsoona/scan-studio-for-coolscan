@@ -4052,6 +4052,298 @@ class TestPanoramaPipeline(unittest.TestCase):
         self.assertTrue(np.allclose(cal["base_rgb_norm"], base_true, atol=0.02))
         self.assertGreater(min(cal["d_low"]), 0.12)
 
+    def test_ls50_overview_d87_handshake_and_no_blind_retry_on_fatal_error(self) -> None:
+        from coolscan.sense_codes import decode_sense
+
+        class _D87HandshakeMock(_MockCoolscanTransport):
+            def __init__(self, fail_sense: Optional[bytes] = None) -> None:
+                super().__init__(product="LS-50 ED", bcd_device=0x0102)
+                self._fail_sense = fail_sense
+                self._kind2_scan_calls = 0
+
+            def execute_cdb(
+                self,
+                cdb: bytes,
+                direction: int = ScannerTransport.DIR_NONE,
+                data_out: bytes = b"",
+                alloc_len: int = 0,
+                chunk_size: int = 65536,
+            ) -> tuple[bytes, SenseInfo]:
+                op = cdb[0]
+                if op == 0x1B:
+                    w1 = self._active_windows.get(1, {})
+                    if w1.get("scan_kind") == 0x02:
+                        self.cdbs.append((op, cdb, data_out))
+                        self._kind2_scan_calls += 1
+                        if self._fail_sense is not None:
+                            return b"", decode_sense(self._fail_sense)
+                        if self._kind2_scan_calls == 1:
+                            return b"", decode_sense(b"\x00\x09\x80\x06")
+                        if self._kind2_scan_calls == 2:
+                            return b"", decode_sense(b"\x00\x09\x80\x01")
+                        self._last_scan_windows = list(data_out)
+                        self._read_cursor_y = 0
+                        return b"", _ok_sense()
+                if op == 0x28:
+                    if cdb[2] == 0x87:
+                        self.cdbs.append((op, cdb, data_out))
+                        return bytes(alloc_len), _ok_sense()
+                    w1 = self._active_windows.get(1, {})
+                    if w1.get("scan_kind") == 0x02:
+                        self.cdbs.append((op, cdb, data_out))
+                        n_lines = max(1, alloc_len // 1024)
+                        raw = bytearray(n_lines * 1024)
+                        for r in range(n_lines):
+                            vals = np.full((3, 96), 4000, dtype=">u2").tobytes()
+                            raw[r * 1024 + 6 : r * 1024 + 6 + len(vals)] = vals
+                        return bytes(raw[:alloc_len]), _ok_sense()
+                return super().execute_cdb(
+                    cdb, direction=direction, data_out=data_out, alloc_len=alloc_len, chunk_size=chunk_size
+                )
+
+        # 1) Normal LS-50 handshake: 0x09/80/06 -> 0x09/80/01 -> 0x28/0x87 -> 2nd SCAN OK
+        t_ok = _D87HandshakeMock()
+        sc_ok = CoolscanScanner(transport=t_ok)
+        res = sc_ok.scan_strip_overview(prepend_lead=False)
+        self.assertEqual(res.dpi, 97)
+        self.assertFalse(res.film_ejected_after_overview)
+        self.assertEqual(t_ok._kind2_scan_calls, 3)
+
+        # 2) Fatal error (0x02/3A/00 or 0x03/53/00) must NOT trigger blind 2nd SCAN or 0x28/0x87
+        for err_bytes in (b"\x00\x02\x3A\x00", b"\x00\x03\x53\x00"):
+            t_err = _D87HandshakeMock(fail_sense=err_bytes)
+            sc_err = CoolscanScanner(transport=t_err)
+            # Slot fallback will also see 0x02/3A/00 or proceed on slot 0; override _scan_single_tile to stop cleanly
+            with unittest.mock.patch.object(
+                sc_err, "_scan_single_tile", side_effect=CoolscanScanner.ScannerSenseError(decode_sense(err_bytes), "err")
+            ):
+                with self.assertRaises(CoolscanScanner.ScannerSenseError):
+                    sc_err.scan_strip_overview(prepend_lead=False)
+            self.assertEqual(t_err._kind2_scan_calls, 1)
+            d87_ops = [cdb for op, cdb, _ in t_err.cdbs if op == 0x28 and cdb[2] == 0x87]
+            self.assertEqual(len(d87_ops), 0)
+
+    def test_ls50_overview_b4_off_detects_self_eject_and_skips_lead_probe(self) -> None:
+        from coolscan.sense_codes import decode_sense
+
+        class _B4SelfEjectMock(_MockCoolscanTransport):
+            def __init__(self) -> None:
+                super().__init__(product="LS-50 ED", bcd_device=0x0102)
+                self._b4_off_seen = False
+
+            def execute_cdb(
+                self,
+                cdb: bytes,
+                direction: int = ScannerTransport.DIR_NONE,
+                data_out: bytes = b"",
+                alloc_len: int = 0,
+                chunk_size: int = 65536,
+            ) -> tuple[bytes, SenseInfo]:
+                op = cdb[0]
+                if op == 0xE0 and len(cdb) > 2 and cdb[2] == 0xB4 and data_out == bytes(9):
+                    self._b4_off_seen = True
+                    return super().execute_cdb(cdb, direction=direction, data_out=data_out, alloc_len=alloc_len, chunk_size=chunk_size)
+                if op == 0x00 and self._b4_off_seen:
+                    self.cdbs.append((op, cdb, data_out))
+                    return b"", decode_sense(b"\x00\x02\x3A\x00")
+                if op == 0x28:
+                    if cdb[2] == 0x87:
+                        self.cdbs.append((op, cdb, data_out))
+                        return bytes(alloc_len), _ok_sense()
+                    w1 = self._active_windows.get(1, {})
+                    if w1.get("scan_kind") == 0x02:
+                        self.cdbs.append((op, cdb, data_out))
+                        n_lines = max(1, alloc_len // 1024)
+                        raw = bytearray(n_lines * 1024)
+                        for r in range(n_lines):
+                            vals = np.full((3, 96), 4500, dtype=">u2").tobytes()
+                            raw[r * 1024 + 6 : r * 1024 + 6 + len(vals)] = vals
+                        return bytes(raw[:alloc_len]), _ok_sense()
+                return super().execute_cdb(
+                    cdb, direction=direction, data_out=data_out, alloc_len=alloc_len, chunk_size=chunk_size
+                )
+
+        t = _B4SelfEjectMock()
+        sc = CoolscanScanner(transport=t)
+        prog_msgs: list[tuple[float, str]] = []
+        debug_events: list[tuple[str, dict]] = []
+        orig_log = sc._log_debug
+
+        def _cap_log(func_name: str, details: dict) -> None:
+            debug_events.append((func_name, dict(details)))
+            orig_log(func_name, details)
+
+        with unittest.mock.patch.object(sc, "_log_debug", side_effect=_cap_log), \
+             unittest.mock.patch.object(sc, "_prepend_overview_leading_edge", wraps=sc._prepend_overview_leading_edge) as spy_lead:
+            res = sc.scan_strip_overview(
+                prepend_lead=True,
+                progress_cb=lambda f, m: prog_msgs.append((f, m)),
+            )
+
+        self.assertTrue(res.film_ejected_after_overview)
+        spy_lead.assert_not_called()
+        self.assertTrue(any("필름 원점 복귀 대기 중..." in m for _, m in prog_msgs))
+        b4_off_logs = [d for name, d in debug_events if name == "scan_strip_overview_b4_off"]
+        self.assertEqual(len(b4_off_logs), 1)
+        self.assertTrue(b4_off_logs[0]["ejected"])
+        self.assertIn("0x02/3A/00", b4_off_logs[0]["post_tur"])
+
+    def test_overview_use_continuous_false_uses_slot_fallback_all_models(self) -> None:
+        for product in ("LS-50 ED", "LS-4000 ED", "LS-5000 ED"):
+            t = _MockCoolscanTransport(product=product)
+            sc = CoolscanScanner(transport=t)
+            res = sc.scan_strip_overview(prepend_lead=False, use_continuous=False)
+            self.assertGreater(res.height_px, 0)
+            self.assertFalse(res.film_ejected_after_overview)
+            b4_ops = [cdb for op, cdb, _ in t.cdbs if op == 0xE0 and len(cdb) > 2 and cdb[2] == 0xB4]
+            self.assertEqual(len(b4_ops), 0, f"{product} should not issue 0xE0/0xB4 when use_continuous=False")
+            kind1_wins = [w for w in t.set_window_calls if w["scan_kind"] == 0x01]
+            self.assertGreaterEqual(len(kind1_wins), 3, f"{product} should run slot-based scan_kind=0x01 preview")
+
+    def test_gui_strip_overview_never_calls_eject_and_handles_self_eject(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            ini_path = str(Path(tmp) / "self_eject.ini")
+            win = CoolscanMainWindow(
+                initial_simulation=True,
+                auto_connect=False,
+                enable_film_watch=False,
+                settings=QSettings(ini_path, QSettings.IniFormat),
+            )
+            try:
+                self.assertLessEqual(win.minimumSizeHint().width(), 1340)
+                self.assertFalse(win._chk_safe_slot_preview.isChecked())
+                win._chk_auto_eject.setChecked(True)
+                win._chk_safe_slot_preview.setChecked(True)
+                win._save_settings()
+
+                with unittest.mock.patch.object(win, "_start_worker") as spy_worker:
+                    win._on_worker_finished("strip_overview", True, "통스트립 프리뷰 완료", None)
+                spy_worker.assert_not_called()
+
+                win._last_film_ready = True
+                fake_ov = ScanResult(
+                    rgb=np.full((120, 96, 3), 120, dtype=np.uint8),
+                    ir=None,
+                    dpi=97,
+                    bit_depth=8,
+                    width_px=96,
+                    height_px=120,
+                    x_mm=0.0,
+                    y_mm=0.0,
+                    w_mm=24.0,
+                    h_mm=195.0,
+                    elapsed_s=13.7,
+                    film_ejected_after_overview=True,
+                )
+                win._on_strip_ready(fake_ov)
+                self.assertFalse(win._last_film_ready)
+                self.assertIn("자체 배출", win._log_box.toPlainText())
+            finally:
+                win._export_worker.stop()
+                win._export_worker.wait(5000)
+                win._preview_worker.stop()
+                win._preview_worker.wait(5000)
+                win.close()
+
+            win2 = CoolscanMainWindow(
+                initial_simulation=True,
+                auto_connect=False,
+                enable_film_watch=False,
+                settings=QSettings(ini_path, QSettings.IniFormat),
+            )
+            try:
+                self.assertTrue(win2._chk_safe_slot_preview.isChecked())
+            finally:
+                win2._export_worker.stop()
+                win2._export_worker.wait(5000)
+                win2._preview_worker.stop()
+                win2._preview_worker.wait(5000)
+                win2.close()
+
+    def test_slot_overview_fallback_aligns_8f_origin_all_models(self) -> None:
+        for product in ("LS-50 ED", "LS-4000 ED", "LS-5000 ED"):
+            t = _MockCoolscanTransport(product=product)
+            sc = CoolscanScanner(transport=t)
+            res = sc.scan_strip_overview(prepend_lead=False, use_continuous=False)
+            self.assertGreater(res.height_px, 0)
+            kind1_wins = [w for w in t.set_window_calls if w["scan_kind"] == 0x01 and w["wid"] == 1]
+            self.assertEqual(len(kind1_wins), 6, f"{product} should scan all 6 slots")
+            y_offs = [w["y_off"] for w in kind1_wins]
+            self.assertEqual(y_offs, [0, 5999, 11998, 17997, 24003, 30002])
+            for y_off in y_offs:
+                self.assertEqual(y_off % 7, 0)
+            # Last 6 frame_table_8f_calls correspond to the 6 slots; each y_off must be in the 0x8F table
+            for slot_idx, y_off in enumerate(y_offs):
+                table_8f = t.frame_table_8f_calls[-6 + slot_idx]
+                self.assertIn(y_off, table_8f, f"{product} slot {slot_idx}: {y_off} not in 0x8F {table_8f}")
+
+    def test_develop_tone_stability_with_thick_unexposed_border_ir_and_no_ir(self) -> None:
+        from coolscan.processing import (
+            RenderParams,
+            develop_film_frame,
+            prepare_ir_analysis,
+            restore_from_ir_analysis,
+        )
+
+        H, W = 720, 480
+        yy, xx = np.mgrid[0:H, 0:W].astype(np.float32)
+        base_norm = np.array([0.85, 0.24, 0.14], dtype=np.float32)
+        grad = 0.5 + 0.45 * np.sin(yy * 0.03) * np.cos(xx * 0.04)
+        scene_d = np.stack(
+            [0.25 + 0.55 * grad, 0.22 + 0.50 * grad, 0.20 + 0.48 * grad],
+            axis=-1,
+        )
+        # Add realistic bright highlight and dark shadow patches inside the scene
+        scene_d[180:260, 120:220, :] = 0.16
+        scene_d[420:500, 220:320, :] = 0.85
+
+        for max_dn in (16383.0, 65535.0):
+            # 2% border (inside 4% margin) vs 6% border (exceeds 4% margin, like F19)
+            b_thin = int(round(H * 0.02))
+            b_thick = int(round(H * 0.06))
+            d_thin = scene_d.copy()
+            d_thin[:b_thin, :, :] = 0.005
+            d_thick = scene_d.copy()
+            d_thick[:b_thick, :, :] = 0.005
+
+            raw_thin = np.clip(np.round(base_norm[None, None, :] * np.power(10.0, -d_thin) * max_dn), 1, max_dn).astype(
+                np.uint16
+            )
+            raw_thick = np.clip(np.round(base_norm[None, None, :] * np.power(10.0, -d_thick) * max_dn), 1, max_dn).astype(
+                np.uint16
+            )
+            ir_u16 = np.full((H, W), int(round(0.85 * max_dn)), dtype=np.uint16)
+
+            params = RenderParams(film_type="color_negative", ir_dust_removal=False)
+            out_thin = develop_film_frame(raw_thin, params)
+            out_thick = develop_film_frame(raw_thick, params)
+            roi_sl = (slice(b_thick + 20, H - 40), slice(40, W - 40))
+            self.assertLess(
+                abs(float(np.mean(out_thick[roi_sl])) - float(np.mean(out_thin[roi_sl]))),
+                2.0,
+            )
+            self.assertLess(
+                abs(float(np.percentile(out_thick[roi_sl], 5)) - float(np.percentile(out_thin[roi_sl], 5))),
+                4.0,
+            )
+
+            # IR ON path (density_f32 + base_rgb_norm)
+            an_thin = prepare_ir_analysis(raw_thin, ir_u16, dpi=2000, film_type="color_negative")
+            an_thick = prepare_ir_analysis(raw_thick, ir_u16, dpi=2000, film_type="color_negative")
+            _, _, info_thin = restore_from_ir_analysis(raw_thin, an_thin, sensitivity=0.55)
+            _, _, info_thick = restore_from_ir_analysis(raw_thick, an_thick, sensitivity=0.55)
+            params_ir = RenderParams(film_type="color_negative", ir_dust_removal=True)
+            out_ir_thin = develop_film_frame(raw_thin, params_ir, ir_state=info_thin)
+            out_ir_thick = develop_film_frame(raw_thick, params_ir, ir_state=info_thick)
+            self.assertLess(
+                abs(float(np.mean(out_ir_thick[roi_sl])) - float(np.mean(out_ir_thin[roi_sl]))),
+                2.0,
+            )
+            self.assertLess(
+                abs(float(np.percentile(out_ir_thick[roi_sl], 5)) - float(np.percentile(out_ir_thin[roi_sl], 5))),
+                4.0,
+            )
+
     def test_ls9000_overview83_dynamic_gain_calibration(self) -> None:
         # Build a synthetic physical strip at 83 DPI (pitch=48) and a matching 32-line 666x333 AE probe
         ov_x_off_mud, ov_y_off_mud = 612, 945

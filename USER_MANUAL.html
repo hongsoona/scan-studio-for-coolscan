@@ -3,10 +3,10 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Scan Studio for coolscan v1.1.0 — 사용자 매뉴얼</title>
+  <title>Scan Studio for coolscan v1.1.3 — 사용자 매뉴얼</title>
   <style>
 /* ==========================================================================
-   Scan Studio for coolscan v1.1.0 — Offline Manual Design System
+   Scan Studio for coolscan v1.1.3 — Offline Manual Design System
    Dark Studio Theme (Default) + Light Reading Mode + Print Styles
    ========================================================================== */
 
@@ -1306,7 +1306,7 @@ tbody tr:hover {
 <body>
   <header class="mobile-header">
     <button id="sidebar-toggle" class="icon-btn" type="button" aria-label="목차 열기">☰ 목차</button>
-    <span class="mobile-title">Scan Studio for coolscan <small>v1.1.0</small></span>
+    <span class="mobile-title">Scan Studio for coolscan <small>v1.1.3</small></span>
   </header>
 
   <div id="sidebar-backdrop" class="sidebar-backdrop"></div>
@@ -1316,7 +1316,7 @@ tbody tr:hover {
       <div class="sidebar-header">
         <div class="brand-badge">USER MANUAL</div>
         <h1 class="brand-title">Scan Studio for coolscan</h1>
-        <p class="brand-sub">v1.1.0 · V ED (LS-50) / 5000 ED (LS-5000) / 4000 ED (LS-4000) · SA-21</p>
+        <p class="brand-sub">v1.1.3 · LS-50 / LS-4000 / LS-5000 / LS-9000 · SA-21 &amp; 중형 홀더</p>
       </div>
 
       <div class="sidebar-tools">
@@ -1350,13 +1350,13 @@ tbody tr:hover {
     <main class="main-content">
       <div class="hero-banner">
         <div class="hero-kicker">INDEPENDENT OPEN-SOURCE FILM SCANNING STUDIO</div>
-        <h1>Scan Studio for coolscan v1.1.0 사용자 매뉴얼</h1>
+        <h1>Scan Studio for coolscan v1.1.3 사용자 매뉴얼</h1>
         <p class="hero-desc">
-          실기기 검증을 마친 <strong>Coolscan V ED (LS-50 · USB)</strong>, <strong>Super Coolscan 5000 ED (LS-5000 · USB)</strong> 및 <strong>Coolscan 4000 ED (LS-4000 · FireWire)</strong>와
-          <strong>SA-21</strong> 35mm 스트립 어댑터를 처음 사용하는 분도 바로 따라 할 수 있는 인터랙티브 가이드입니다.
+          실기기 검증을 마친 <strong>Coolscan V ED (LS-50 · USB)</strong>, <strong>Super Coolscan 5000 ED (LS-5000 · USB)</strong>, <strong>Coolscan 4000 ED (LS-4000 · FireWire)</strong> 및 <strong>Super Coolscan 9000 ED (LS-9000 · FireWire)</strong>와
+          <strong>SA-21</strong> / <strong>LS-9000 필름 홀더</strong>를 처음 사용하는 분도 바로 따라 할 수 있는 인터랙티브 가이드입니다.
         </p>
         <div class="hero-pills">
-          <span class="pill">97 DPI 통스트립 프리뷰</span>
+          <span class="pill">97 DPI / LS-9000 83 DPI 프리뷰</span>
           <span class="pill">자동/수동 Y보정</span>
           <span class="pill">IR v3 먼지·스크래치 복원</span>
           <span class="pill">4000 DPI · 14/16-bit</span>
@@ -1367,7 +1367,7 @@ tbody tr:hover {
 <section id="sec-quickstart" class="manual-section">
   <h2>1. 시작하기 &amp; 5분 퀵스타트</h2>
   <p>
-    <strong>Scan Studio for coolscan v1.1.0</strong>은 35mm 필름 스트립을 빠르고 정확하게 디지털화할 수 있는 전용 스캔 워크스테이션입니다.
+    <strong>Scan Studio for coolscan v1.1.3</strong>은 35mm 및 중형(120/220) 필름을 빠르고 정확하게 디지털화할 수 있는 전용 스캔 워크스테이션입니다.
     복잡한 드라이버 설정 없이 직관적인 2단계 탭 구조(통스트립 프레임 지정 &rarr; 고해상도 현상/리터칭)로 초보자도 손쉽게 고화질 스캔을 시작할 수 있습니다.
   </p>
 
@@ -1375,7 +1375,7 @@ tbody tr:hover {
   <ul>
     <li>
       <strong>설치 없이 바로 실행 (Python 미설치 환경):</strong>
-      배포 폴더 내 <code>ScanStudioForCoolscan_v1.1.0.exe</code> 파일을 더블 클릭하여 실행합니다.
+      배포 폴더 내 <code>ScanStudioForCoolscan_v1.1.3.exe</code> 파일을 더블 클릭하여 실행합니다.
     </li>
     <li>
       <strong>개발 / 소스 실행 환경 (Windows):</strong>
@@ -1411,12 +1411,22 @@ tbody tr:hover {
       <tr>
         <td><strong>Coolscan 4000 ED (LS-4000)</strong></td>
         <td>FireWire (IEEE 1394)</td>
-        <td>멀티샘플링(최대 16x) 지원, FireWire 카드/케이블 필요</td>
+        <td>14-bit · 멀티샘플링(최대 16x) 지원, FireWire 카드/케이블 필요</td>
+      </tr>
+      <tr>
+        <td><strong>Super Coolscan 9000 ED (LS-9000)</strong></td>
+        <td>FireWire (IEEE 1394)</td>
+        <td>16-bit · 멀티샘플링 · 중형 120/220 홀더 · 83 DPI 프리뷰 · 612/617 파노라마</td>
       </tr>
       <tr>
         <td><strong>SA-21</strong></td>
-        <td>전용 슬롯 장착형</td>
+        <td>35mm 전용 슬롯 어댑터</td>
         <td>35mm 자동 필름 스트립 어댑터 (2~6컷 연속 급지 지원)</td>
+      </tr>
+      <tr>
+        <td><strong>LS-9000 필름 홀더</strong></td>
+        <td>SL-1 전동 트레이 장착</td>
+        <td><code>FH-869G/S/GR</code> (중형 120/220), <code>FH-835S</code> (35mm 12컷), <code>FH-835M</code> (슬라이드 5컷)</td>
       </tr>
     </tbody>
   </table>
@@ -1452,7 +1462,7 @@ tbody tr:hover {
   <div class="widget-card" id="widget-ui-overview">
   <div class="widget-header">
     <div>
-      <div class="widget-title">Scan Studio for coolscan v1.1.0 — 인터랙티브 화면 구성도</div>
+      <div class="widget-title">Scan Studio for coolscan v1.1.3 — 인터랙티브 화면 구성도</div>
       <div class="widget-sub">번호 핀(①~⑩)을 클릭하면 해당 영역의 기능 요약과 본문 바로가기 링크가 표시됩니다.</div>
     </div>
   </div>
@@ -1549,8 +1559,8 @@ tbody tr:hover {
   <h3>통스트립 프리뷰 및 보기 옵션</h3>
   <ul>
     <li>
-      <strong><code>통스트립 프리뷰 스캔 (100 DPI)</code>:</strong>
-      필름 스트립 전체를 약 <strong>97 DPI</strong> 해상도의 연속 파노라마 이미지로 빠르게 스캔합니다. 스트립 길이 전체의 컷 간격과 노출 상태를 한눈에 파악할 수 있습니다.
+      <strong><code>통스트립 프리뷰 스캔 (100 DPI)</code> / <code>홀더 전체 프리뷰 스캔 (LS-9000)</code>:</strong>
+      35mm 스트립 전체를 약 <strong>97 DPI</strong> 연속 파노라마로 빠르게 스캔하며, <code>LS-9000</code> 연결 시에는 <code>83×83 DPI</code> 단일 패스로 홀더 유효 영역 전체를 약 25초 만에 스캔(동적 게인 캘리브레이션 포함)합니다.
     </li>
     <li>
       <strong><code>보기: 반전 컬러</code>:</strong>
@@ -1572,18 +1582,22 @@ tbody tr:hover {
       <strong><code>스트립 컬러,노출 잠금</code> (체크박스 · Tab 2와 양방향 동기화):</strong>
       선택 시 통스트립 전체 기준으로 필름 베이스·화이트밸런스와 스캐너 노출(AE)을 고정해 개별 컷 프리뷰·스캔·보정 전체에 일관되게 적용합니다. 해제 시 각 컷마다 자동 노출 및 개별 색보정을 적용합니다.
     </li>
+    <li>
+      <strong><code>슬롯 프리뷰</code> (체크박스 · 기본 해제 · LS-9000 연결 시 자동 숨김):</strong>
+      체크 시 고속 연속 프리뷰(97 DPI) 대신 6개 슬롯을 100 DPI로 순차 분할 스캔합니다. 6컷 고밀도 필름 등에서 연속 프리뷰 직후 <code>SA-21</code>이 필름을 자체 배출하는 경우 우회용으로 사용하세요.
+    </li>
   </ul>
 
   <h3>프레임 프리셋 및 수치 제어</h3>
   <p>필름 규격에 맞는 프리셋 버튼을 누르거나 수치를 직접 입력해 프레임 박스를 일괄 배치할 수 있습니다.</p>
   <ul>
-    <li><strong>프리셋 버튼:</strong> <code>35mm 6컷</code> (표준 풀프레임 6장), <code>35mm 4컷</code> (짧은 스트립 4장), <code>하프 12컷</code> (하프프레임 카메라용 12장), <code>XPan (65mm)</code> (파노라마 모드 자동 활성화 및 65 mm 배치)를 원클릭으로 배치합니다.</li>
-    <li><strong><code>파노라마 모드</code> (체크박스):</strong> 켜면 단일 패스 한계(<code>37.84 mm</code>)를 넘어 최대 <strong><code>100.0 mm</code></strong> 길이까지 다중 타일로 분할 스캔 후 2D 무이음새 자동 스티칭을 수행합니다.</li>
+    <li><strong>프리셋 버튼:</strong> 35mm 기본(<code>35mm 6컷</code>, <code>35mm 4컷</code>, <code>하프 12컷</code>, <code>XPan (65mm)</code>) 및 <code>LS-9000</code> 홀더 프리셋(중형 <code>6×4.5</code>~<code>6×9</code>, 핫셀블라드 <code>P27</code> 7컷, <code>612</code>/<code>617</code> 파노라마, <code>FH-835S</code> 12컷, <code>FH-835M</code> 5컷)을 원클릭으로 배치합니다.</li>
+    <li><strong><code>파노라마 모드</code> (체크박스):</strong> 켜면 단일 패스 한계(35mm <code>37.84 mm</code> / LS-9000 <code>83.67 mm</code>)를 넘어 와이드 포맷(XPan 65mm, 중형 612/617 등)을 다중 타일로 분할 스캔 후 2D 무이음새 자동 스티칭을 수행합니다.</li>
     <li><strong><code>시작(mm)</code> (기본값: <code>2.5</code>):</strong> 필름 스트립 선단에서 첫 번째 프레임(F1)이 시작되는 거리입니다.</li>
     <li><strong><code>피치(mm)</code> (기본값: <code>38.0</code>):</strong> 인접한 프레임 시작점 간의 간격입니다. 카메라의 필름 이송 간격에 따라 미세 조정할 수 있습니다.</li>
     <li>
       <strong><code>길이(mm)</code> (기본값: <code>37.84</code>):</strong>
-      각 프레임 박스의 가로 길이입니다. 일반 모드에서는 하드웨어 단일 패스 한계로 최대 <strong><code>37.84 mm</code></strong>, <code>파노라마 모드</code>에서는 최대 <strong><code>100.0 mm</code></strong>까지 지정할 수 있습니다.
+      각 프레임 박스의 가로 길이입니다. 일반 모드에서는 하드웨어 단일 패스 한계(35mm <strong><code>37.84 mm</code></strong> / LS-9000 <strong><code>83.67 mm</code></strong>)까지, <code>파노라마 모드</code>에서는 더 긴 파노라마까지 지정할 수 있습니다.
     </li>
     <li><strong><code>재배치</code>:</strong> 입력한 <code>시작(mm)</code>, <code>피치(mm)</code>, <code>길이(mm)</code> 수치에 맞춰 모든 프레임을 다시 정렬합니다.</li>
     <li><strong><code>컷 추가</code> / <code>컷 삭제</code>:</strong> 현재 스트립에 프레임을 1개 추가하거나, 현재 선택된 프레임을 목록에서 제거합니다.</li>
@@ -1754,7 +1768,7 @@ tbody tr:hover {
   <p>자동 보정 후에도 1~2 mm 수준의 미세한 구도 조정이 필요하거나, 특정 필름 스트립의 특성을 직접 맞추고 싶을 때 사용합니다.</p>
   <ul>
     <li><strong>설정 범위:</strong> <code>Y보정(mm)</code> 입력란은 <strong><code>-15.00 ~ +15.00 mm</code></strong> 범위에서 <strong><code>0.2 mm</code></strong> 단위로 미세 조절할 수 있습니다.</li>
-    <li><strong>모델별 자동 분리 저장:</strong> 조정한 Y보정값은 현재 연결된 스캐너 모델(<code>LS-50</code> / <code>LS-5000</code> / <code>LS-4000</code>)별로 자동 분리 저장되므로, 기기를 바꿔 연결해도 이전 보정값이 섞이지 않습니다.</li>
+    <li><strong>모델별 자동 분리 저장:</strong> 조정한 Y보정값은 현재 연결된 스캐너 모델(<code>LS-50</code> / <code>LS-5000</code> / <code>LS-4000</code> / <code>LS-9000</code>)별로 자동 분리 저장되므로, 기기를 바꿔 연결해도 이전 보정값이 섞이지 않습니다.</li>
   </ul>
 
   <div class="callout callout-warn">
@@ -1782,7 +1796,7 @@ tbody tr:hover {
 
   <p class="section-intro">
     필름 표면에 붙은 미세 먼지, 보풀, 얇은 스크래치는 고해상도 스캔에서 크게 도드라집니다.
-    <strong>Scan Studio for coolscan v1.1.0</strong>은 필름 전용 하드웨어의 적외선(IR) 채널을 직접 읽어
+    <strong>Scan Studio for coolscan v1.1.3</strong>은 필름 전용 하드웨어의 적외선(IR) 채널을 직접 읽어
     소프트웨어 레벨에서 정밀하게 결함만 찾아 복원하는 자체 <strong>IR v3 엔진</strong>을 내장하고 있습니다.
   </p>
 
@@ -1931,11 +1945,11 @@ tbody tr:hover {
     </li>
     <li>
       <strong><code>색 깊이</code>:</strong>
-      후보정(노출/색감 리터칭) 시 계조 손실을 막기 위해 <strong><code>14-bit</code> (<code>LS-5000</code>은 <code>16-bit</code> 지원 · 권장)</strong> 선택을 추천합니다. 용량 절약 및 단순 확인용으로는 <code>8-bit</code>를 선택할 수 있습니다.
+      후보정(노출/색감 리터칭) 시 계조 손실을 막기 위해 <strong><code>14-bit</code> (<code>LS-5000</code> · <code>LS-9000</code>은 <code>16-bit</code> 지원 · 권장)</strong> 선택을 추천합니다. 용량 절약 및 단순 확인용으로는 <code>8-bit</code>를 선택할 수 있습니다.
     </li>
     <li>
       <strong><code>멀티샘플링</code> (<code>1x / 2x / 4x / 8x / 16x</code>):</strong>
-      <strong>Coolscan 4000 ED (`LS-4000`) 및 Super Coolscan 5000 ED (`LS-5000`) 전용 기능</strong>입니다. 한 라인을 여러 번 반복 측정해 평균화함으로써 어두운 암부(Shadow) 영역의 노이즈를 획기적으로 줄여줍니다. (배수가 높을수록 스캔 시간이 길어집니다.)
+      <strong>Coolscan 4000 ED (<code>LS-4000</code>), Super Coolscan 5000 ED (<code>LS-5000</code>) 및 Super Coolscan 9000 ED (<code>LS-9000</code>) 전용 기능</strong>입니다. 한 라인을 여러 번 반복 측정해 평균화함으로써 어두운 암부(Shadow) 영역의 노이즈를 획기적으로 줄여줍니다. (배수가 높을수록 스캔 시간이 길어집니다.)
     </li>
     <li>
       <strong><code>IR 적외선 동시 스캔 (컬러 전용 · 흑백 해제)</code>:</strong>
@@ -2383,6 +2397,7 @@ tbody tr:hover {
         <li>Tab 1의 <code>SA-21 진단</code> 버튼을 눌러 센서 인식 상태와 어댑터 응답을 먼저 확인하세요.</li>
         <li>어댑터 안에 필름이 물려 있다면 <code>필름 배출</code> 버튼을 눌러 안전하게 빼낸 뒤 다시 삽입합니다.</li>
         <li>필름 스트립의 앞뒤 끝단이 너무 심하게 말려 있거나 꺾여 있다면 평평하게 펴준 뒤 재삽입하고, 2~6컷 규격 스트립인지 확인하세요.</li>
+        <li><strong>6컷 고밀도 필름 통스트립 프리뷰 직후 자체 배출되는 경우:</strong> Tab 1 상단의 <strong><code>슬롯 프리뷰</code></strong> 옵션을 체크하고 프리뷰를 다시 실행하거나, 상단 <code>자동 프리뷰</code> 체크를 해제한 뒤 원하는 프레임만 직접 스캔하세요.</li>
       </ul>
     </article>
 
@@ -2393,7 +2408,7 @@ tbody tr:hover {
       </p>
       <ul>
         <li><strong>SmartScreen 경고</strong>: 창의 <strong><code>추가 정보</code></strong> → <strong><code>실행</code></strong> 버튼을 클릭하세요.</li>
-        <li><strong>백신(AhnLab V3 등) 차단 시</strong>: 단일 실행 파일 대신 <strong>포터블 ZIP(<code>ScanStudioForCoolscan_v1.1.0_win64_portable.zip</code>)</strong> 사용을 권장하며, 백신 설정에서 해당 폴더 또는 <code>.exe</code> 파일을 <strong>예외(허용) 처리</strong>하고 파일 우클릭 → 속성 하단의 <code>차단 해제</code>를 체크하세요.</li>
+        <li><strong>백신(AhnLab V3 등) 차단 시</strong>: 단일 실행 파일 대신 <strong>포터블 ZIP(<code>ScanStudioForCoolscan_v1.1.3_win64_portable.zip</code>)</strong> 사용을 권장하며, 백신 설정에서 해당 폴더 또는 <code>.exe</code> 파일을 <strong>예외(허용) 처리</strong>하고 파일 우클릭 → 속성 하단의 <code>차단 해제</code>를 체크하세요.</li>
         <li><strong>진단 로그 확인</strong>: 실행 오류가 발생하면 같은 폴더의 <code>logs\startup_diag.log</code>(또는 <code>%TEMP%\ScanStudioForCoolscan_logs\startup_diag.log</code>)가 자동 생성되므로, 해당 로그를 전달하면 정확한 원인 파악이 가능합니다.</li>
         <li><strong>무결성 검증</strong>: 배포 페이지에서 함께 제공하는 <code>.sha256</code> 체크섬 파일과 로컬 파일의 SHA-256 해시값을 비교하세요.</li>
       </ul>
@@ -2402,11 +2417,11 @@ tbody tr:hover {
     <article class="faq-item">
       <h4>Q6. 저작권·라이선스 및 공식 지원 기기는 어떻게 되나요?</h4>
       <p>
-        <strong>Scan Studio for coolscan v1.1.0</strong>은 제조사 공식 소프트웨어가 아닌 <strong>독립 오픈소스 프로젝트</strong>이며,
+        <strong>Scan Studio for coolscan v1.1.3</strong>은 제조사 공식 소프트웨어가 아닌 <strong>독립 오픈소스 프로젝트</strong>이며,
         라이선스는 <strong><code>GPL-3.0-or-later</code></strong>를 따릅니다.
       </p>
       <ul>
-        <li><strong>실기 검증 완료 기종</strong>: <code>Coolscan V ED [LS-50]</code>, <code>Coolscan 4000 ED [LS-4000]</code>, 그리고 스트립 필름 어댑터 <code>SA-21</code>.</li>
+        <li><strong>실기 검증 완료 기종</strong>: <code>Coolscan V ED [LS-50]</code>, <code>Coolscan 4000 ED [LS-4000]</code>, <code>Super Coolscan 5000 ED [LS-5000]</code>, <code>Super Coolscan 9000 ED [LS-9000]</code> 및 <code>SA-21</code> / <code>LS-9000 홀더 (FH-869G/S/GR · FH-835S · FH-835M)</code>.</li>
         <li>소스 코드 열람, 버그 리포트 및 기여는 프로젝트 저장소를 통해 자유롭게 참여할 수 있습니다.</li>
       </ul>
     </article>
@@ -2414,7 +2429,7 @@ tbody tr:hover {
 </section>
 
       <footer class="manual-footer">
-        <p><strong>Scan Studio for coolscan v1.1.0</strong> — Copyright &copy; 2026 presstheshutter (GNU GPL v3.0 or later)</p>
+        <p><strong>Scan Studio for coolscan v1.1.3</strong> — Copyright &copy; 2026 presstheshutter (GNU GPL v3.0 or later)</p>
         <p>본 문서는 인터넷 연결 없이 브라우저에서 단독 실행되며, 독립 오픈소스 프로젝트 안내를 위해 작성되었습니다.</p>
       </footer>
     </main>
@@ -2422,7 +2437,7 @@ tbody tr:hover {
 
   <script>
 /* ==========================================================================
-   Scan Studio for coolscan v1.1.0 — Offline Manual Interactive Controller
+   Scan Studio for coolscan v1.1.3 — Offline Manual Interactive Controller
    Pure Vanilla ES6+ (No external dependencies)
    ========================================================================== */
 
@@ -2612,7 +2627,7 @@ function initHotspots() {
     },
     "4": {
       title: "④ 정보 / 라이선스",
-      desc: "Scan Studio for coolscan v1.1.0 버전 정보, 드라이버 상태 및 라이선스 안내를 확인합니다.",
+      desc: "Scan Studio for coolscan v1.1.3 버전 정보, 드라이버 상태 및 라이선스 안내를 확인합니다.",
       href: "#sec-layout",
     },
     "5": {

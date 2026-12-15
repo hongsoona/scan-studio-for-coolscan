@@ -395,6 +395,103 @@ def _compute_valid_film_mask(
     return valid_film_mask, vs, ds, ir_base
 
 
+def _compute_stats_roi_bounds(
+    src_rgb: Optional[np.ndarray],
+    density_f32: Optional[np.ndarray],
+    film_type: str,
+    margin_frac: float = 0.04,
+    max_border_frac: float = 0.12,
+) -> tuple[int, int, int, int]:
+    """Compute central ROI bounds (y0, y1, x0, x1), trimming contiguous unexposed negative borders beyond 4%."""
+    if density_f32 is not None:
+        H, W = density_f32.shape[:2]
+    elif src_rgb is not None and src_rgb.size > 0:
+        H, W = src_rgb.shape[:2]
+    else:
+        return 0, 1, 0, 1
+
+    base_y0 = int(H * margin_frac)
+    base_y1 = max(base_y0 + 1, int(H * (1.0 - margin_frac)))
+    base_x0 = int(W * margin_frac)
+    base_x1 = max(base_x0 + 1, int(W * (1.0 - margin_frac)))
+    if film_type not in ("color_negative", "bw_negative") or min(H, W) < 64:
+        return base_y0, base_y1, base_x0, base_x1
+
+    cx0, cx1 = int(W * 0.15), max(int(W * 0.15) + 1, int(W * 0.85))
+    cy0, cy1 = int(H * 0.15), max(int(H * 0.15) + 1, int(H * 0.85))
+    c_step = 4 if min(H, W) >= 1000 else 1
+
+    if density_f32 is not None:
+        def _row_d_stats(r0: int, r1: int) -> tuple[np.ndarray, np.ndarray]:
+            dm = density_f32[r0:r1, cx0:cx1:c_step].mean(axis=2)
+            return np.median(dm, axis=1), np.std(dm, axis=1)
+
+        def _col_d_stats(c0: int, c1: int) -> tuple[np.ndarray, np.ndarray]:
+            dm = density_f32[cy0:cy1:c_step, c0:c1].mean(axis=2)
+            return np.median(dm, axis=0), np.std(dm, axis=0)
+    else:
+        assert src_rgb is not None
+        rgb_3 = np.repeat(src_rgb[..., None], 3, axis=2) if src_rgb.ndim == 2 else src_rgb[..., :3]
+        max_dn = 65535.0 if rgb_3.dtype == np.uint16 else 255.0
+        s_step = max(2, c_step * 2)
+        sample = rgb_3[base_y0:base_y1:s_step, base_x0:base_x1:s_step].astype(np.float32)
+        if sample.size == 0:
+            return base_y0, base_y1, base_x0, base_x1
+        ref_rgb = np.maximum(np.percentile(sample.reshape(-1, 3), 99.6, axis=0), 0.03 * max_dn).astype(np.float32)
+
+        def _row_d_stats(r0: int, r1: int) -> tuple[np.ndarray, np.ndarray]:
+            blk = rgb_3[r0:r1, cx0:cx1:c_step].astype(np.float32)
+            dm = -np.log10(np.clip(blk / ref_rgb[None, None, :], 1e-4, 1.0)).mean(axis=2)
+            return np.median(dm, axis=1), np.std(dm, axis=1)
+
+        def _col_d_stats(c0: int, c1: int) -> tuple[np.ndarray, np.ndarray]:
+            blk = rgb_3[cy0:cy1:c_step, c0:c1].astype(np.float32)
+            dm = -np.log10(np.clip(blk / ref_rgb[None, None, :], 1e-4, 1.0)).mean(axis=2)
+            return np.median(dm, axis=0), np.std(dm, axis=0)
+
+    def _contiguous_lead(is_gap: np.ndarray) -> int:
+        cnt = 0
+        for flag in is_gap:
+            if not bool(flag):
+                break
+            cnt += 1
+        return cnt
+
+    max_y0 = min(base_y1 - 16, int(H * max_border_frac))
+    min_y1 = max(base_y0 + 16, int(H * (1.0 - max_border_frac)))
+    max_x0 = min(base_x1 - 16, int(W * max_border_frac))
+    min_x1 = max(base_x0 + 16, int(W * (1.0 - max_border_frac)))
+
+    y0, y1, x0, x1 = base_y0, base_y1, base_x0, base_x1
+    pad_y = max(2, int(H * 0.003))
+    pad_x = max(2, int(W * 0.003))
+
+    if max_y0 > base_y0:
+        med, std = _row_d_stats(base_y0, max_y0)
+        n_top = _contiguous_lead((med < 0.055) & (std < 0.040))
+        if n_top > 0:
+            y0 = min(max_y0, base_y0 + n_top + pad_y)
+    if base_y1 > min_y1:
+        med, std = _row_d_stats(min_y1, base_y1)
+        n_bot = _contiguous_lead(((med < 0.055) & (std < 0.040))[::-1])
+        if n_bot > 0:
+            y1 = max(min_y1, base_y1 - n_bot - pad_y)
+    if max_x0 > base_x0:
+        med, std = _col_d_stats(base_x0, max_x0)
+        n_left = _contiguous_lead((med < 0.055) & (std < 0.040))
+        if n_left > 0:
+            x0 = min(max_x0, base_x0 + n_left + pad_x)
+    if base_x1 > min_x1:
+        med, std = _col_d_stats(min_x1, base_x1)
+        n_right = _contiguous_lead(((med < 0.055) & (std < 0.040))[::-1])
+        if n_right > 0:
+            x1 = max(min_x1, base_x1 - n_right - pad_x)
+
+    if (y1 - y0) < max(16, int(H * 0.50)) or (x1 - x0) < max(16, int(W * 0.50)):
+        return base_y0, base_y1, base_x0, base_x1
+    return y0, y1, x0, x1
+
+
 def _compute_log_density_and_crosstalk(
     raw_rgb: np.ndarray,
     ir_aligned: np.ndarray,
@@ -407,8 +504,7 @@ def _compute_log_density_and_crosstalk(
     is_u16 = rgb_3.dtype == np.uint16
     max_dn = 65535.0 if is_u16 else 255.0
 
-    y0, y1 = int(H * 0.04), max(int(H * 0.04) + 1, int(H * 0.96))
-    x0, x1 = int(W * 0.04), max(int(W * 0.04) + 1, int(W * 0.96))
+    y0, y1, x0, x1 = _compute_stats_roi_bounds(rgb_3, None, film_type=film_type)
     stride = 4 if min(H, W) >= 1000 else 1
 
     roi_rgb = rgb_3[y0:y1:stride, x0:x1:stride]
@@ -1859,11 +1955,10 @@ def _develop_to_pos_f32(
     else:
         return None
 
-    y0, y1 = int(H * 0.04), max(int(H * 0.04) + 1, int(H * 0.96))
-    x0, x1 = int(W * 0.04), max(int(W * 0.04) + 1, int(W * 0.96))
+    film_type = str(params.film_type)
+    y0, y1, x0, x1 = _compute_stats_roi_bounds(raw_rgb, density_f32, film_type=film_type)
     stride = 4 if min(H, W) >= 1000 else 1
 
-    film_type = str(params.film_type)
     exposure_ev = float(params.exposure_ev)
     contrast = float(params.contrast)
     temperature = float(params.temperature)

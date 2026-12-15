@@ -1,7 +1,13 @@
 # Scan Studio for coolscan ChangeLog
 
-## [Unreleased]
+## [v1.1.3] - 2026-12-15
 ### Added / Fixed / Changed
+- **SA-21 연속 프리뷰(`0xE0/0xB4`) 진단·자체 배출 감지 및 `슬롯 프리뷰` 우회 옵션 (`coolscan/scanner.py`, `coolscan/sense_codes.py`, `coolscan/simulator.py`, `coolscan/gui/main_window.py`)**:
+  - `autofocus()`의 `pre_wait_ready` / `post_c1_wait_ready` 실패 상세 로그 추가 및 `02/04/02` 초기화 복구 유지, 연속 프리뷰에서 `0x09/80/01` 핸드셰이크에 한해 2차 `SCAN`을 허용해 `0x02/3A/00`·`0x03/53/00` 등 치명 오류 시 무분별한 재시도를 방지했습니다.
+  - `0xE0/0xB4` 종료(`96% 필름 원점 복귀 대기 중...`) 단계에서 SA-21 자체 배출(`0x02/3A/00`)을 감지하면 선단 보강·자동 Y보정 추가 프로브를 건너뛰고 UI 상태/로그에 안내합니다.
+  - Tab 1에 **`슬롯 프리뷰`** 체크박스(`use_continuous=False`, `LS-9000` 활성 시 자동 숨김)를 추가하고, 슬롯 분할 프리뷰 시 `_encode_transport_origin()` 기준 `7 MUD` 원점 정렬·`rem_mud` 클램핑·`_apply_tile_transport_boundaries()`를 적용해 5·6번 컷 라인 정지 현상을 수정했습니다.
+- **프레임 상하단 미노광 여백(>4%) 톤 커브 안정화 (`coolscan/processing.py`)**:
+  - `_compute_stats_roi_bounds()`로 4% 기본 마진 안쪽의 연속적이고 균일한 미노광 테두리만 최대 12%까지 자동 제외해 동일 스트립 내 톤 일관성을 높였습니다 (`<=4%` 기존 동작 유지).
 - **Nikon Super Coolscan 9000 ED (`LS-9000`) 지원 및 홀더 자동 판별 (`coolscan/scanner.py`, `coolscan/transport.py`, `coolscan/scsi_transport.py`, `coolscan/sense_codes.py`)**:
   - Windows FireWire(`scsiscan.sys`) 경로에서 `LS-9000 ED` 탐색·통신(SilverFast 9 `scsiscan.sys` 드라이버 공용, 13바이트 `0xE1` 텔레메트리) 및 `4000 DPI` · 네이티브 `16-bit` · IR 채널 · 멀티샘플링 · 단일 패스 최대 `56.9 × 83.7 mm` 프로파일을 추가했습니다.
   - VPD `0x10..0x1F` 및 `0xC1` 디코딩으로 장착된 필름 홀더(`FH-869G`, `FH-869S`, `FH-869GR`, `FH-835S`, `FH-835M`)를 자동 식별하고, `FH-869*` 유효 영역(`53.5 × 202.0 mm`, 선단 금속 바 `6 mm` 및 하단 레일 제외) 및 Zone 0 AF 안전 클램핑(`<= 12,776 MUD`)을 적용했습니다.
@@ -11,8 +17,8 @@
 - **중형 · 핫셀블라드 P27 · 35mm 홀더 프리셋 및 중형 612/617 무이음새 파노라마 (`coolscan/gui/main_window.py`, `coolscan/panorama.py`, `coolscan/scanner.py`)**:
   - 중형 120/220(`6×4.5` 4컷, `6×6` 3컷, `6×7`·`6×8`·`6×9` 2컷, **핫셀블라드 `P27` 56×24 7컷**), `FH-835S`(35mm 2줄 12컷), `FH-835M`(35mm 슬라이드 5컷) 원클릭 프리셋을 추가했습니다.
   - 중형 파노라마 **`612` (2타일)** 및 **`617` (3타일)** 자동 분할 스캔과 16-bit RGB+IR 무이음새 스티칭을 지원하며, Zone 1/2 광학 비네팅 방지를 위한 타일 길이 상한(`Tile 1 <= 74 mm`, `Tile 2..N <= 63 mm`) 및 `333 DPI` 정방형 고속 파노라마 프리뷰(`fast_preview=True`)를 적용했습니다.
-- **문서화 및 4기종 회귀 테스트 확장 (`README.md`, `README_EN.md`, `AGENTS.md`, `tests/test_panorama.py`)**:
-  - `LS-9000` 1·2·3단계 프로토콜·83 DPI 동적 게인 보정·P27·612/617 파노라마·333 DPI 고속 프리뷰 단위 테스트를 추가해 총 26종 회귀 테스트를 정비하고, 한/영 README 및 4기종 개발 지침(`AGENTS.md`)에 반영했습니다.
+- **문서화 · 개발 지침 및 4기종 회귀 테스트 확장 (`README.md`, `README_EN.md`, `USER_MANUAL.html`, `AGENTS.md`, `tests/test_panorama.py`)**:
+  - `LS-9000` 프로토콜·83 DPI 동적 게인 보정·P27·612/617 파노라마·`LS-50` `0xE0/0xB4` 자체 배출·`슬롯 프리뷰` `0x8F` 정렬·미노광 여백 톤 안정화 단위 테스트를 포함해 총 32종 회귀 테스트를 정비하고, 한/영 README, `USER_MANUAL.html` 및 4기종 개발 지침(`AGENTS.md` 브랜치/`git revert` 원칙 포함)에 반영했습니다.
 
 ## [v1.1.2] - 2026-12-13
 ### Added / Fixed / Changed

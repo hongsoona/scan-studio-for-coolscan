@@ -881,8 +881,9 @@ class SimulatedCoolscanScanner:
         prepend_lead: bool = False,
         skip_ae: bool = False,
         film_type: str = "color_negative",
+        use_continuous: bool = True,
     ) -> ScanResult:
-        del prepend_lead, skip_ae, film_type
+        del prepend_lead, skip_ae, film_type, use_continuous
         t0 = time.perf_counter()
         if self.is_single_slide_adapter:
             eff_len = min(float(length_mm), self.MAX_SINGLE_PASS_MM) if float(length_mm) > 0.0 else self.MAX_SINGLE_PASS_MM
