@@ -11,7 +11,7 @@
 ## 주요 기능
 
 - **통스트립 연속 프리뷰 (97 DPI / LS-9000 83 DPI 고속 스캔) 및 자동 프레임 정렬:**
-  - SA-21에 필름 삽입 시 자동 감지(TUR 폴링) 후 6컷 전체 파노라마를 한 번에 연속 스캔(`scan_kind=0x02`)합니다. (`LS-50` / `LS-5000` 전용 97 DPI 패딩 디코더 및 슬롯별 순차 프리뷰 자동 폴백 지원)
+  - SA-21에 필름 삽입 시 자동 감지(TUR 폴링) 후 6컷 전체 파노라마를 한 번에 연속 스캔(`scan_kind=0x02`)합니다. (`LS-50` / `LS-5000` 전용 97 DPI 패딩 디코더, `0xE0/0xB4` 종료 시 SA-21 자체 배출 감지·안내 및 `7 MUD` `0x8F` 원점 정렬 기반 선택형 **`슬롯 프리뷰`** 우회 옵션 지원)
   - **LS-9000 ED 홀더 전체 고속 프리뷰 (`83×83 DPI` 단일 패스, ~25초):** `VPD 0xC1 (0x0053)` 네이티브 썸네일 모드(`scan_kind=0x02`)로 `FH-869*` 홀더 유효 영역(`53.5 × 202.0 mm`) 전체를 1회 연속 스캔합니다(미지원 환경 시 비네팅 방지 3패스 `666×333` 자동 폴백). 직전 `666×333` AE 프로브와 동일 ROI를 비교해 83 DPI 오버뷰의 실시간 채널별 게인(`1.0×` / `5.82×` 등)을 추가 스캔 없이 동적 보정합니다.
   - 스트립 오른쪽 끝의 긴 빈 여백을 자동 정리(`y_mm=0` 및 `px/mm` 불변 유지)하며, 컷 간 어두운 경계선을 분석해 프레임 박스를 피치 중앙에 대칭 정렬하는 **`자동 위치 맞춤`**(35mm 6컷 `38.0 mm`, XPan 3컷 `66.5 mm`, 중형 6×4.5~6×9 및 P27 7컷, 네거티브·슬라이드 포지티브 Dmax 경계 지원)을 제공합니다.
   - 스트립 캔버스 확대/축소율 표시, 컷 추가/삭제, 모델별 단일 패스 최대 길이(`37.84 mm` / LS-9000 `83.67 mm`) 가드 및 TX-1 등 선단 여백이 짧은 필름을 위한 선택형 **`선단 보강`** 옵션(`hw_y=0` 선단 추가 스캔 병합)을 제공합니다.
@@ -36,7 +36,7 @@
   - 컬러 필름 스캔 시 적외선 채널(Window ID 9)을 동시 수신하며, 다중 각도 방향성 릿지(Directional Ridge) 검출 + 이중 경로 히스테리시스 + C-41 크로스토크 보정 + `64×64` 서브타일 Telea 인페인팅 및 국소 상관 그레인 합성으로 먼지와 미세·장거리 스크래치를 자동 복원합니다(은염 흑백 필름 자동 우회).
   - 민감도 무관 IR 분석 캐시와 `진단용 Raw RGB+IR 16-bit 덤프(raw_ir_dump)` 옵션을 제공합니다.
 - **실시간 필름 현상(Tab 2) 및 백그라운드 일괄 저장:**
-  - 컬러 네거티브(C-41), 흑백 네거티브(B&W), 슬라이드(Positive) 현상과 노출·대비·암/명부 클립·색온도·틴트·채도·선명도·회전/좌우반전·실시간 히스토그램을 지원합니다.
+  - 컬러 네거티브(C-41), 흑백 네거티브(B&W), 슬라이드(Positive) 현상과 노출·대비·암/명부 클립·색온도·틴트·채도·선명도·회전/좌우반전·실시간 히스토그램을 지원하며, 프레임 상하단 미노광 여백(`>4%`, 최대 `12%`) 자동 제외로 동일 스트립 내 톤 커브 일관성을 유지합니다.
   - 비동기 `1400px` 프리뷰 워커(`결과 / 원본 네거티브 / IR 먼지 마스크`, 100% 등배, 원본 비교, 원본 픽셀 좌표 표시)로 UI 멈춤 없이 보정 결과를 확인할 수 있습니다.
   - 스캔과 분리된 FIFO 백그라운드 저장 워커(`ExportWorker`)로 `16-bit TIFF` / `고화질 JPEG(화질 1~100%)`을 즉시 저장하며, **스캔 완료 시 실제 성공 스캔 장수만큼 파일명 시작 번호(Sequential No)를 자동 증가·저장**합니다(중단/부분 실패 시 성공 컷만 반영, 덮어쓰기 방지 지원).
 - **시뮬레이션 모드 내장:**
@@ -65,10 +65,10 @@
 Python이나 개발 환경을 설치하지 않은 경우에도 **GitHub Releases**에서 실행 패키지를 받아 바로 실행할 수 있습니다.
 
 - **다운로드:** [GitHub Releases 최신 버전](https://github.com/presstheshutter/scan-studio-for-coolscan/releases/latest)
-  - **Windows 포터블 ZIP (권장):** `ScanStudioForCoolscan_v1.1.2_win64_portable.zip` (압축 해제 후 실행 — 빠른 기동 및 백신 오탐 최소화, `USER_MANUAL.html` 포함)
-  - **Windows 단일 실행 파일:** `ScanStudioForCoolscan_v1.1.2.exe` (파일 1개 실행용)
-  - **macOS Apple Silicon (M1~M4):** `ScanStudioForCoolscan_v1.1.2_macos_arm64.zip` (압축 해제 후 `ScanStudioForCoolscan.app` 실행 · `libusb-1.0.dylib` 번들 포함, Intel Mac은 소스 실행 권장)
-- **파일 버전 확인 (Windows):** 실행 파일 우클릭 → **속성 → 자세히** 탭에서 제품 버전(`1.1.2.0`) 및 저작권 정보를 확인할 수 있습니다.
+  - **Windows 포터블 ZIP (권장):** `ScanStudioForCoolscan_v1.1.3_win64_portable.zip` (압축 해제 후 실행 — 빠른 기동 및 백신 오탐 최소화, `USER_MANUAL.html` 포함)
+  - **Windows 단일 실행 파일:** `ScanStudioForCoolscan_v1.1.3.exe` (파일 1개 실행용)
+  - **macOS Apple Silicon (M1~M4):** `ScanStudioForCoolscan_v1.1.3_macos_arm64.zip` (압축 해제 후 `ScanStudioForCoolscan.app` 실행 · `libusb-1.0.dylib` 번들 포함, Intel Mac은 소스 실행 권장)
+- **파일 버전 확인 (Windows):** 실행 파일 우클릭 → **속성 → 자세히** 탭에서 제품 버전(`1.1.3.0`) 및 저작권 정보를 확인할 수 있습니다.
 - **무결성 검증:** 함께 제공되는 `.sha256` 파일로 파일 해시를 대조할 수 있습니다.
 - **SmartScreen · 백신(AhnLab V3 등) · macOS Gatekeeper 차단 안내:**
   - **Windows:** 코드 서명 없는 오픈소스 배포본은 Windows SmartScreen 경고(**추가 정보 → 실행**)가 뜨거나, 일부 백신(**AhnLab V3**, Windows Defender 등)에서 오탐으로 실행을 차단할 수 있습니다. 실행이 막히는 경우 **포터블 ZIP(`_win64_portable.zip`)**을 사용하거나 백신 **검사 예외(허용)**에 등록하고 파일 속성 하단의 **차단 해제**를 체크해 주세요.
@@ -90,7 +90,7 @@ python main.py
 ```
 
 - **Windows 간편 실행:** `run_scan_studio.bat`
-- **단일 실행 파일(`.exe`) 빌드:** `build_exe.bat` (PyInstaller 기반 경량 빌드 → `dist\ScanStudioForCoolscan_v1.1.2.exe`, PE 버전 정보 및 VC++ 런타임 DLL 자동 삽입)
+- **단일 실행 파일(`.exe`) 빌드:** `build_exe.bat` (PyInstaller 기반 경량 빌드 → `dist\ScanStudioForCoolscan_v1.1.3.exe`, PE 버전 정보 및 VC++ 런타임 DLL 자동 삽입)
 
 ### macOS (USB 스캐너: LS-5000 / LS-50)
 

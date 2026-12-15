@@ -210,7 +210,11 @@ jobs:
           - **Coolscan V ED** (`LS-50`, USB — Windows / macOS)
           - **Coolscan 4000 ED** (`LS-4000`, FireWire / IEEE 1394 — Windows)
           - **Super Coolscan 5000 ED** (`LS-5000`, USB — macOS / Windows)
-          - **SA-21** 35mm 자동 필름 스트립 어댑터
+          - **Super Coolscan 9000 ED** (`LS-9000`, FireWire / IEEE 1394 — Windows, `scsiscan.sys` 드라이버 공용)
+          - **어댑터 & 홀더:** `SA-21` (35mm 스트립) / `LS-9000` 홀더 (`FH-869G` · `FH-869S` · `FH-869GR` · `FH-835S` · `FH-835M`)
+
+          ### 주요 변경 내역
+          - 상세 변경사항은 [ChangeLog.txt](https://github.com/presstheshutter/scan-studio-for-coolscan/blob/v__VER__/ChangeLog.txt)를 참고해 주세요.
 
           ### 실행 및 문제 진단 안내
           - **Windows:** SmartScreen 경고가 표시되는 경우 **추가 정보 → 실행**을 클릭해 주세요. 일부 백신(AhnLab V3, Windows Defender 등) 오탐 시 **포터블 ZIP**을 사용하거나 **백신 예외(허용) 목록**에 추가해 주세요.
