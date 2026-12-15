@@ -1,5 +1,19 @@
 # Scan Studio for coolscan ChangeLog
 
+## [Unreleased]
+### Added / Fixed / Changed
+- **Nikon Super Coolscan 9000 ED (`LS-9000`) 지원 및 홀더 자동 판별 (`coolscan/scanner.py`, `coolscan/transport.py`, `coolscan/scsi_transport.py`, `coolscan/sense_codes.py`)**:
+  - Windows FireWire(`scsiscan.sys`) 경로에서 `LS-9000 ED` 탐색·통신(SilverFast 9 `scsiscan.sys` 드라이버 공용, 13바이트 `0xE1` 텔레메트리) 및 `4000 DPI` · 네이티브 `16-bit` · IR 채널 · 멀티샘플링 · 단일 패스 최대 `56.9 × 83.7 mm` 프로파일을 추가했습니다.
+  - VPD `0x10..0x1F` 및 `0xC1` 디코딩으로 장착된 필름 홀더(`FH-869G`, `FH-869S`, `FH-869GR`, `FH-835S`, `FH-835M`)를 자동 식별하고, `FH-869*` 유효 영역(`53.5 × 202.0 mm`, 선단 금속 바 `6 mm` 및 하단 레일 제외) 및 Zone 0 AF 안전 클램핑(`<= 12,776 MUD`)을 적용했습니다.
+- **LS-9000 `83×83 DPI` 단일 패스 고속 홀더 프리뷰 및 동적 게인 캘리브레이션 (`coolscan/scanner.py`)**:
+  - `VPD 0xC1 (0x0053)` 네이티브 썸네일 모드(`scan_kind=0x02`)를 활용해 홀더 전체를 1회 연속 스캔(~25초)하며, 미지원 시 비네팅 방지 3패스 `666×333`으로 자동 폴백합니다.
+  - `666×333 (w43=0x02)` 선형 하드웨어 AE 프로브와 `83×83` 오버뷰의 동일 물리 ROI를 비교하는 `_calibrate_ls9000_overview_to_ref()`를 추가해, 펌웨어 상태에 따라 달라지는 `83×83` 게인(`1.0×` / `5.82×` 및 채널 편차)을 추가 스캔 시간 없이 실시간 보정하여 `스트립 컬러,노출 잠금` 시 1:1 밝기·색감을 유지합니다.
+- **중형 · 핫셀블라드 P27 · 35mm 홀더 프리셋 및 중형 612/617 무이음새 파노라마 (`coolscan/gui/main_window.py`, `coolscan/panorama.py`, `coolscan/scanner.py`)**:
+  - 중형 120/220(`6×4.5` 4컷, `6×6` 3컷, `6×7`·`6×8`·`6×9` 2컷, **핫셀블라드 `P27` 56×24 7컷**), `FH-835S`(35mm 2줄 12컷), `FH-835M`(35mm 슬라이드 5컷) 원클릭 프리셋을 추가했습니다.
+  - 중형 파노라마 **`612` (2타일)** 및 **`617` (3타일)** 자동 분할 스캔과 16-bit RGB+IR 무이음새 스티칭을 지원하며, Zone 1/2 광학 비네팅 방지를 위한 타일 길이 상한(`Tile 1 <= 74 mm`, `Tile 2..N <= 63 mm`) 및 `333 DPI` 정방형 고속 파노라마 프리뷰(`fast_preview=True`)를 적용했습니다.
+- **문서화 및 4기종 회귀 테스트 확장 (`README.md`, `README_EN.md`, `AGENTS.md`, `tests/test_panorama.py`)**:
+  - `LS-9000` 1·2·3단계 프로토콜·83 DPI 동적 게인 보정·P27·612/617 파노라마·333 DPI 고속 프리뷰 단위 테스트를 추가해 총 26종 회귀 테스트를 정비하고, 한/영 README 및 4기종 개발 지침(`AGENTS.md`)에 반영했습니다.
+
 ## [v1.1.2] - 2026-12-13
 ### Added / Fixed / Changed
 - **Tab 1 프레임 `재배치` 1컷 축소 및 경계 드래그 프리뷰 왜곡 버그 수정 (`coolscan/gui/main_window.py`)**:
