@@ -11,7 +11,7 @@ Without requiring legacy Nikon Scan drivers, it sends standard SCSI CDB and vend
 ## Key Features
 
 - **Continuous Strip / Holder Preview (97 DPI / LS-9000 83 DPI High-Speed Scan) & Auto Frame Alignment:**
-  - Automatically detects film insertion in the SA-21 (via TUR polling) and scans the entire 6-frame strip continuously (`scan_kind=0x02`), with model-specific 97 DPI padding decoders (`LS-50` / `LS-5000`) and automatic sequential slot preview fallback.
+  - Automatically detects film insertion in the SA-21 (via TUR polling) and scans the entire 6-frame strip continuously (`scan_kind=0x02`), with model-specific 97 DPI padding decoders (`LS-50` / `LS-5000`), SA-21 self-eject detection during `0xE0/0xB4` teardown, and an optional **`Slot Preview`** (`use_continuous=False`, 7-MUD `0x8F` aligned) workaround.
   - **LS-9000 ED Single-Pass Full-Holder Overview (`83×83 DPI`, ~25 s):** Sweeps the entire usable `FH-869*` window (`53.5 × 202.0 mm`) in a single continuous pass using native `VPD 0xC1 (0x0053)` thumbnail mode (`scan_kind=0x02`, with non-vignetting 3-pass `666×333` fallback). Dynamically calibrates live per-channel 83 DPI hardware gain (`1.0×` / `5.82×`) against the preceding `666×333` AE probe over the exact same physical ROI with zero extra scan time.
   - Trims trailing empty space on the right end of the strip (`y_mm=0` and `px/mm` preserved) and analyzes inter-frame dark boundaries to center frame boxes symmetrically (**Auto Align**, supporting 35mm 6-frame `38.0 mm`, XPan 3-frame `66.5 mm`, medium-format `6×4.5..6×9`, and `P27` 7-frame strips for both negative and slide Dmax borders).
   - Includes strip canvas zoom indicator, frame add/delete, per-model single-pass maximum length guard (`37.84 mm` / `83.67 mm` on LS-9000), and optional leading-edge extension (`hw_y=0` merge) for short-leader strips such as TX-1.
@@ -34,7 +34,7 @@ Without requiring legacy Nikon Scan drivers, it sends standard SCSI CDB and vend
   - Simultaneously captures the infrared channel (Window ID 9) on color films, using multi-angle directional ridge detection, dual-path hysteresis, C-41 crosstalk compensation, `64×64` sub-tile Telea inpainting, and locally correlated grain synthesis (automatically bypassed for silver B&W film).
   - Includes sensitivity-independent IR analysis caching and optional diagnostic `Raw RGB+IR 16-bit` dump (`raw_ir_dump`).
 - **Real-Time Film Development (Tab 2) & Background Batch Export:**
-  - Color Negative (C-41), B&W Negative, and Slide (Positive) pipelines with exposure, contrast, shadow/highlight clip, temperature, tint, saturation, sharpness, rotate/flip, and live histogram.
+  - Color Negative (C-41), B&W Negative, and Slide (Positive) pipelines with exposure, contrast, shadow/highlight clip, temperature, tint, saturation, sharpness, rotate/flip, live histogram, and automatic unexposed border trimming (`>4%`, up to `12%`) in tone statistics ROI for consistent strip tone curves.
   - Asynchronous `1400px` preview worker (`Result / Raw Negative / IR Dust Mask`, 100% view, original comparison, pixel coordinate readout) and decoupled FIFO `ExportWorker` for `16-bit TIFF` / `JPEG (1–100%)` with automatic sequential filename numbering based on successful scans.
 - **Built-In Simulation Mode:**
   - Virtual scanner mode for testing strip previews, Y-offset calibration, multisampling, development, and batch export without physical scanner hardware.
@@ -60,9 +60,9 @@ Without requiring legacy Nikon Scan drivers, it sends standard SCSI CDB and vend
 ## Downloads (No Python Installation Required)
 
 - **Download:** [GitHub Releases (Latest)](https://github.com/presstheshutter/scan-studio-for-coolscan/releases/latest)
-  - **Windows Portable ZIP (Recommended):** `ScanStudioForCoolscan_v1.1.2_win64_portable.zip` (extract and run — faster startup, fewer antivirus false positives, includes `USER_MANUAL.html`)
-  - **Windows Single Executable:** `ScanStudioForCoolscan_v1.1.2.exe` (standalone `--onefile`)
-  - **macOS Apple Silicon (M1–M4):** `ScanStudioForCoolscan_v1.1.2_macos_arm64.zip` (extract and run `ScanStudioForCoolscan.app`, bundles `libusb-1.0.dylib`; Intel Macs should run from source via `./run_scan_studio_macos.sh`)
+  - **Windows Portable ZIP (Recommended):** `ScanStudioForCoolscan_v1.1.3_win64_portable.zip` (extract and run — faster startup, fewer antivirus false positives, includes `USER_MANUAL.html`)
+  - **Windows Single Executable:** `ScanStudioForCoolscan_v1.1.3.exe` (standalone `--onefile`)
+  - **macOS Apple Silicon (M1–M4):** `ScanStudioForCoolscan_v1.1.3_macos_arm64.zip` (extract and run `ScanStudioForCoolscan.app`, bundles `libusb-1.0.dylib`; Intel Macs should run from source via `./run_scan_studio_macos.sh`)
 - **Integrity Check:** Verify hashes with the accompanying `.sha256` files.
 - **Windows SmartScreen / Antivirus & macOS Gatekeeper Notes:**
   - **Windows:** Unsigned open-source binaries may trigger Windows SmartScreen (**More info → Run anyway**) or false positives in some antivirus tools (e.g., AhnLab V3, Windows Defender). If blocked, use the **Portable ZIP (`_win64_portable.zip`)**, add the extracted folder to your antivirus exclusion list, and check **Unblock** in file Properties if present.
