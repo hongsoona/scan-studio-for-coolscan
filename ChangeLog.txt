@@ -1,5 +1,24 @@
 # Scan Studio for coolscan ChangeLog
 
+## [Unreleased]
+### Added / Fixed / Changed
+- **MA-21 단일 슬라이드 마운트 어댑터 지원 (`coolscan/scanner.py`, `coolscan/simulator.py`, `coolscan/gui/main_window.py`)**:
+  - `MA-21` 장착 자동 감지(`is_single_slide_adapter`) 및 전용 단일 슬라이드 워크플로우를 추가했습니다: `37.84 × 25.06 mm` 프리뷰 후 중앙 정렬 `36.0 × 24.0 mm` 초기 프레임을 자동 생성하고 `0x88`/`0x8F` 스트립 이송 테이블을 생략합니다.
+  - 수동 배출 구조에 맞춰 필름 배출 UI를 자동 숨김 처리하고, 스트립 전용 옵션(`프리뷰 시 자동 Y보정`, `선단 보강`, `파노라마 모드`, `슬롯 프리뷰`, `스트립 컬러,노출 잠금` 등)을 기존 사용자 설정을 보존한 채 자동 비활성화합니다.
+- **기종·어댑터 독립 `듀얼 노출 (Dual Exposure)` 2-패스 HDR 파이프라인 (`coolscan/hdr_exposure.py`, `coolscan/scanner.py`, `coolscan/simulator.py`, `coolscan/gui/main_window.py`)**:
+  - 기준 노출(Pass 1, IR 채널 포함)과 `+1.5 EV` / `+2.0 EV` 과노출(Pass 2, Pass 1 IR 채널 공유)을 연속 스캔해 서브픽셀 정합 및 리니어 16-bit 병합으로 암부 디테일을 복원합니다.
+  - Pass 2 종료 시 기준 노출을 반드시 원복하며, 듀얼 노출 활성화 시 멀티샘플링을 UI·워커·백엔드 전체에서 `1x`로 상호 배타 고정합니다.
+- **순수 Python 내장 IT8.7/1 캘리브레이션 및 ICC v2 색 관리 (`coolscan/it8_calibration.py`, `coolscan/gui/it8_dialog.py`, `coolscan/processing.py`, `coolscan/gui/main_window.py`)**:
+  - 외부 바이너리 없이 **SilverFast 표준 및 Advanced IT8.7/1 타겟**을 ISO 12641 기하 규격(`A01·A22·L22·L01` 4코너 + 좌우 1열 돌출 24단계 그레이 웨지 `GS0..GS23` 및 실시간 간격 조절)으로 정밀 정합합니다.
+  - 타겟 바코드/코드 자동 인식, 공식 SilverFast 레퍼런스 조회·다운로드(`https://www.silverfast.com/it8calibration/en.html`) 및 로컬 `.txt`/`.it8` 로드를 지원하고, **ICC v2 Matrix+Shaper** 프로파일 생성(ΔE2000 리포트 포함), 16-bit 정밀도 `sRGB`/`AdobeRGB`/`Display P3` 변환 및 `16-bit TIFF`/`JPEG` ICC 프로파일 임베드 저장을 구현했습니다.
+- **슬라이드/노출 UX 개선 및 Tab 2 보정 편의성 강화 (`coolscan/gui/main_window.py`, `coolscan/processing.py`)**:
+  - 슬라이드 필름 선택 시 동적 포지티브 라벨 및 초보자용 툴팁을 제공하고, 기본 OFF `프레임 자동 AE 사용`(`스트립 컬러,노출 잠금` ON 시 자동 비활성화 및 해제 시 직전 상태 복원)과 기본 OFF `슬라이드 자동 레벨`(IT8 ICC 적용 시 자동 비활성화) 옵션을 도입했습니다.
+  - `RenderParams.saturation` 기본값을 전 필름 공통 `1.00`으로 통일하고 C-41 네거티브 전용 내부 채도 계수(`0.92`)를 `coolscan/processing.py` 내부로 분리했습니다.
+  - Tab 2에 8개 슬라이더만 초기화하는 **`슬라이더 초기화`**, 선택된 필름 종류를 유지하는 **`보정값 초기화`**, 그리고 적용 중인 IT8 ICC 프로파일 메타 라벨 표시 수정 사항을 반영했습니다.
+- **LS-5000 + SA-21 F6 좌표·여백 정밀 보정 및 회귀 테스트 확장 (`coolscan/scanner.py`, `coolscan/gui/main_window.py`, `tests/test_ma21_hdr_it8.py`, `tests/test_panorama.py`)**:
+  - `LS-5000 + SA-21` F6 6번 슬롯 경계 상한(`LS5000_MAX_BASE_MUD = 854`) 가드 및 말단 롤러 편차 보정(`LS5000_SLOT6_Y_CORR_MM = -0.52`), 그리고 스트립 우측 빈 여백 트리밍 강화(연속 97 DPI `+4`라인, `pad_mm=1.5`, `< 3.0 mm` 안전 가드)를 적용했습니다.
+  - MA-21, 듀얼 노출, IT8.7/1 ICC 및 슬라이드/UX 회귀 테스트(`tests/test_ma21_hdr_it8.py`)를 추가해 전체 자동 테스트 스위트를 총 66종으로 확장했습니다.
+
 ## [v1.1.3] - 2026-12-15
 ### Added / Fixed / Changed
 - **SA-21 연속 프리뷰(`0xE0/0xB4`) 진단·자체 배출 감지 및 `슬롯 프리뷰` 우회 옵션 (`coolscan/scanner.py`, `coolscan/sense_codes.py`, `coolscan/simulator.py`, `coolscan/gui/main_window.py`)**:

@@ -1424,6 +1424,11 @@ tbody tr:hover {
         <td>35mm 자동 필름 스트립 어댑터 (2~6컷 연속 급지 지원)</td>
       </tr>
       <tr>
+        <td><strong>MA-21</strong></td>
+        <td>35mm 마운트 슬라이드 어댑터</td>
+        <td>단일 슬라이드 마운트 자동 전환 · 수동 배출 · 36.0×24.0 mm 중앙 컷 배치</td>
+      </tr>
+      <tr>
         <td><strong>LS-9000 필름 홀더</strong></td>
         <td>SL-1 전동 트레이 장착</td>
         <td><code>FH-869G/S/GR</code> (중형 120/220), <code>FH-835S</code> (35mm 12컷), <code>FH-835M</code> (슬라이드 5컷)</td>
@@ -1580,7 +1585,7 @@ tbody tr:hover {
     </li>
     <li>
       <strong><code>스트립 컬러,노출 잠금</code> (체크박스 · Tab 2와 양방향 동기화):</strong>
-      선택 시 통스트립 전체 기준으로 필름 베이스·화이트밸런스와 스캐너 노출(AE)을 고정해 개별 컷 프리뷰·스캔·보정 전체에 일관되게 적용합니다. 해제 시 각 컷마다 자동 노출 및 개별 색보정을 적용합니다.
+      선택 시 <code>프레임 자동 AE 사용</code>이 자동으로 비활성화되며, 통스트립 전체 기준으로 필름 베이스·화이트밸런스와 스캐너 노출(AE)을 고정해 개별 컷 프리뷰·스캔·보정 전체에 일관되게 적용합니다. 해제 시 직전 <code>프레임 자동 AE 사용</code> 설정이 복원되며 각 컷마다 개별 노출·색보정을 계산합니다.
     </li>
     <li>
       <strong><code>슬롯 프리뷰</code> (체크박스 · 기본 해제 · LS-9000 연결 시 자동 숨김):</strong>
@@ -1602,6 +1607,16 @@ tbody tr:hover {
     <li><strong><code>재배치</code>:</strong> 입력한 <code>시작(mm)</code>, <code>피치(mm)</code>, <code>길이(mm)</code> 수치에 맞춰 모든 프레임을 다시 정렬합니다.</li>
     <li><strong><code>컷 추가</code> / <code>컷 삭제</code>:</strong> 현재 스트립에 프레임을 1개 추가하거나, 현재 선택된 프레임을 목록에서 제거합니다.</li>
   </ul>
+
+  <div class="callout callout-info">
+    <h4>MA-21 슬라이드 마운트 어댑터 자동 모드</h4>
+    <p>스캐너에 <strong><code>MA-21</code></strong> 단일 슬라이드 마운트 어댑터가 장착되면 자동으로 단일 슬라이드 모드로 전환됩니다.</p>
+    <ul>
+      <li><strong>단일 슬라이드 프리뷰 &amp; 컷 배치:</strong> <code>37.84×25.06 mm</code> 슬라이드 창을 직접 프리뷰하며, 중앙에 <code>36.0×24.0 mm</code> 1컷이 자동 배치됩니다(스트립 <code>0x88</code>/<code>0x8F</code> 이송 테이블 생략).</li>
+      <li><strong>수동 배출 안내:</strong> <code>MA-21</code>은 손으로 마운트를 꺼내는 수동 배출 방식이므로 상단의 <code>필름 배출</code> 버튼과 <code>일괄 스캔 완료 후 필름 자동 배출</code> 옵션이 자동으로 숨겨집니다.</li>
+      <li><strong>스트립 전용 기능 자동 비활성화:</strong> <code>자동 Y보정</code>, <code>선단 보강</code>, <code>슬롯 프리뷰</code>, <code>스트립 컬러,노출 잠금</code>, <code>파노라마 모드</code>, 컷 추가/삭제 등 스트립 전용 컨트롤이 자동 비활성화되며, 기존 <code>SA-21</code> 스트립 설정값은 덮어쓰지 않고 보존됩니다.</li>
+    </ul>
+  </div>
 
   <h3>캔버스 마우스 &amp; 키보드 단축키</h3>
   <p>파노라마 캔버스 위에서 마우스와 키보드를 조합하면 프레임 경계를 훨씬 빠르고 정교하게 다듬을 수 있습니다.</p>
@@ -1959,7 +1974,54 @@ tbody tr:hover {
       <strong><code>프레임별 오토포커스 (AF)</code>:</strong>
       일괄 스캔 시 매 컷마다 필름의 휨(컬링)에 맞춰 초점을 다시 잡습니다. 선명한 결과물을 위해 켜두는 것을 권장합니다.
     </li>
+    <li>
+      <strong><code>프레임 자동 AE 사용</code>:</strong>
+      고해상도 스캔 직전 각 프레임 중앙(30%) 영역을 하드웨어 자동 노출(AE)로 측광합니다(다음 스캔부터 적용). 네거티브는 기본 <strong>ON</strong>, 슬라이드(Positive)는 일관된 노출과 IT8 ICC 색 재현을 위해 기본 <strong>OFF</strong>로 전환됩니다.
+    </li>
+    <li>
+      <strong><code>듀얼 노출 (Dual Exposure)</code> (<code>+1.5 EV</code> / <code>+2.0 EV</code>):</strong>
+      기준 노출(0 EV, IR 채널 포함) 1차 스캔과 고노출(<code>+1.5 EV</code> 또는 <code>+2.0 EV</code>) 2차 스캔을 연속 수행한 뒤, 서브픽셀 정합 및 리니어 16-bit 병합으로 짙은 암부(Dmax)의 노이즈를 줄이고 다이내믹 레인지를 확장합니다.
+      Pass 1의 IR 데이터를 공유하며 Pass 2 종료 후 기준 노출이 자동 복원됩니다.
+      <em>주의: <code>듀얼 노출</code>을 켜면 <code>멀티샘플링</code>은 자동으로 <strong><code>1x (끔)</code></strong>으로 고정·비활성화되며, <code>듀얼 노출</code>을 끄면 직전 멀티샘플링 배수가 자동 복원됩니다.</em>
+    </li>
   </ul>
+
+  <div class="callout callout-tip">
+    <h4>노출·레벨 3개 옵션 관계 &amp; 초보자 추천 설정</h4>
+    <table class="manual-table">
+      <thead>
+        <tr>
+          <th style="width: 24%;">촬영 / 작업 상황</th>
+          <th style="width: 24%;"><code>프레임 자동 AE 사용</code><br>(다음 스캔 측광)</th>
+          <th style="width: 24%;"><code>스트립 컬러,노출 잠금</code><br>(통스트립 일괄 고정)</th>
+          <th>Tab 2 <code>슬라이드 자동 레벨</code><br>(화면 즉시 반영)</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td><strong>컬러·흑백 네거티브 (일반)</strong></td>
+          <td><strong>ON</strong> 권장</td>
+          <td>OFF (동일 조명 롤 통일 시 ON)</td>
+          <td>숨김 (네거티브 미사용)</td>
+        </tr>
+        <tr>
+          <td><strong>슬라이드 · IT8 ICC 미사용</strong></td>
+          <td>기본 <strong>OFF</strong> (노출 크게 어긋난 컷만 ON)</td>
+          <td>필요 시 ON (통스트립 기준 적용)</td>
+          <td><strong>ON 권장</strong> (암부·명부 즉시 자동 보정)</td>
+        </tr>
+        <tr>
+          <td><strong>슬라이드 · IT8 ICC 적용</strong></td>
+          <td><strong>OFF</strong> 권장 (고정 노출 유지)</td>
+          <td>선택 사항 (<code>MA-21</code>은 미적용)</td>
+          <td><strong>자동 비활성화</strong> (정확한 ICC 색 변환)</td>
+        </tr>
+      </tbody>
+    </table>
+    <p class="note-sub">
+      ※ <code>스트립 컬러,노출 잠금</code>을 켜면 <code>프레임 자동 AE 사용</code>이 자동으로 꺼지고 비활성화됩니다(통스트립 고정 노출 사용). 잠금을 해제하면 직전에 사용자가 지정했던 <code>프레임 자동 AE 사용</code> 상태가 그대로 복원됩니다.
+    </p>
+  </div>
 
   <h3>자동 저장 설정</h3>
   <ul>
@@ -2222,7 +2284,7 @@ tbody tr:hover {
 
   <h3>7.2 필름 현상 &amp; IR 먼지 보정 슬라이더 상세표</h3>
   <p>
-    우측 보정 패널은 필름 현상 엔진과 직접 연동됩니다. 슬라이더를 더블클릭하거나 <code>보정값 초기화</code> 버튼을 누르면 기본값으로 돌아갑니다.
+    우측 보정 패널은 필름 현상 엔진과 직접 연동됩니다. 8개 현상 슬라이더만 되돌릴 때는 슬라이더 바로 아래의 <strong><code>슬라이더 초기화</code></strong>를, 회전·좌우 반전·노리츠 CMY·D까지 현재 필름 종류 기준으로 초기화할 때는 하단의 <strong><code>보정값 초기화</code></strong> 버튼을 사용합니다.
   </p>
   <table class="manual-table">
     <thead>
@@ -2340,10 +2402,27 @@ tbody tr:hover {
       <li><strong>저장하기</strong>: 한 장씩 내보낼 때는 <code>현재 프레임 즉시 파일 저장</code>을, 롤 전체를 한꺼번에 저장할 때는 <code>스캔된 전체 프레임 일괄 저장</code>을 클릭합니다.</li>
     </ol>
     <p class="note-sub">
-      ※ 참고: <code>보정값 초기화</code>는 현재 프레임의 슬라이더만 기본값으로 되돌리며,
+      ※ 참고: <strong><code>슬라이더 초기화</code></strong>는 8개 현상 슬라이더(노출·대비·암부/명부 클립·색온도·틴트·채도·선명도)만 기본값으로 되돌리며 필름 종류·IR·회전·좌우 반전·노리츠 CMY·D·ICC 설정을 그대로 유지합니다.
+      하단 <strong><code>보정값 초기화</code></strong>는 현재 선택한 <strong>필름 종류와 ICC 설정을 유지</strong>한 채 슬라이더·회전·좌우 반전·노리츠 CMY·D 및 해당 필름 종류의 IR/자동 AE 기본값으로 초기화합니다.
       <code>[프리뷰]</code> 전용으로 남아있는 미스캔 컷은 <code>스캔된 전체 프레임 일괄 저장</code> 대상에서 자동으로 제외됩니다.
     </p>
   </div>
+
+  <h3>7.4 내장 IT8.7/1 캘리브레이션 &amp; ICC 색 관리</h3>
+  <p>
+    외부 캘리브레이션 프로그램 없이 순수 Python 내장 엔진으로 <strong>SilverFast 표준(Standard) 및 Advanced IT8.7/1</strong> 슬라이드 타겟을 분석해 <strong>ICC v2 입력 프로파일</strong>을 직접 생성·검증·적용할 수 있습니다.
+  </p>
+  <ol>
+    <li><strong>IT8 타겟 리니어 스캔:</strong> 필름 종류를 <code>슬라이드 (Positive)</code>로 선택하고 <code>프레임 자동 AE 사용</code>을 해제한 뒤 IT8 타겟을 고해상도 스캔합니다. Tab 2 우측 <code>ICC 색 관리</code> 패널에서 <strong><code>IT8 캘리브레이션...</code></strong>을 엽니다(현재 프레임의 무보정 16-bit 리니어 이미지가 자동 로드됩니다).</li>
+    <li><strong>ISO 12641 4코너 &amp; 그레이 웨지 정렬:</strong> <code>자동 코너 검출</code> 또는 드래그로 노란 사각형의 4개 코너(<strong><code>A01 · A22 · L22 · L01</code></strong>)를 22×12 컬러 패치 그리드의 네 모서리에 맞춥니다. 하단 24단계 그레이 웨지(<code>GS0~GS23</code>, 좌우 1열 확장)는 자동 투영되며, <strong><code>그레이 웨지 간격</code></strong> 슬라이더(<code>0.00 ~ 2.00</code>, 기본 <code>1.10</code>)로 실시간 미세 조정할 수 있습니다.</li>
+    <li><strong>타겟 코드 인식 &amp; 레퍼런스 로드:</strong> <strong><code>바코드 자동 인식</code></strong>으로 타겟 배치 코드(예: <code>E150208</code>, <code>F3100405</code> 등)를 읽어온 뒤 <strong><code>공식 레퍼런스 다운로드</code></strong>를 실행하거나 <code>다운로드 페이지 열기</code>(<code>https://www.silverfast.com/it8calibration/en.html</code>, 코드 입력 시 <code>?group=XXX</code> 자동 연결)에서 받은 <code>.txt</code>/<code>.it8</code> CGATS 파일을 직접 불러옵니다. 로드 시 <code>레퍼런스 총 N개 패치 중 코어 M개 매칭</code> 상태가 표시됩니다.</li>
+    <li><strong>ICC v2 생성 · 검증 · 적용:</strong> <strong><code>ICC v2 프로파일 생성 &amp; 검증</code></strong>을 누르면 288개 코어 패치 기준 ΔE2000 평균/최대·그레이스케일 오차 리포트가 표시됩니다. <code>ICC 파일 저장 (.icc)</code> 또는 <strong><code>저장 후 바로 적용</code></strong>으로 바로 색 관리를 적용할 수 있습니다.</li>
+  </ol>
+  <ul>
+    <li><strong><code>ICC 불러오기</code> / <code>해제</code>:</strong> 생성하거나 보유 중인 스캐너 입력 <code>.icc</code>/<code>.icm</code> 프로파일을 불러와 슬라이드 색 변환에 즉시 적용합니다(Tab 2 결과 뷰 상단 메타 배지에 <code>ICC (파일명 -&gt; 출력 색공간)</code> 표시).</li>
+    <li><strong><code>출력 색공간</code> (<code>sRGB</code> / <code>AdobeRGB</code> / <code>Display P3</code>) &amp; <code>ICC 프로파일 파일 임베드</code>:</strong> 16-bit 정밀 색 변환 후 16-bit TIFF(태그 34675) 및 JPEG 저장 시 선택한 출력 색공간 ICC 프로파일을 파일에 자동 임베드합니다.</li>
+    <li><strong><code>슬라이드 자동 레벨</code> (기본 OFF · 슬라이드 전용):</strong> IT8 ICC를 사용하지 않을 때 켜면 암부·명부를 화면에 즉시 자동 스트레치합니다(<code>스트립 컬러,노출 잠금</code> ON 시 통스트립 전체 기준으로 동일 적용). ICC 프로파일 적용 중에는 정확한 색·계조 재현을 위해 자동으로 비활성화됩니다.</li>
+  </ul>
 </section>
 
 <section id="sec-faq" class="manual-section">
