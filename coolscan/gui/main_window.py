@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections import OrderedDict
-from dataclasses import replace
+from dataclasses import fields as dataclass_fields, replace
 import os
 from pathlib import Path
 import queue
@@ -151,6 +151,56 @@ QComboBox, QSpinBox, QDoubleSpinBox, QLineEdit, QPlainTextEdit, QListWidget {
     border-radius: 4px;
     padding: 4px 6px;
     color: #e6ebf2;
+}
+QComboBox:disabled, QSpinBox:disabled, QDoubleSpinBox:disabled {
+    color: #656e7e;
+    background-color: #181c24;
+    border-color: #232833;
+}
+QCheckBox {
+    spacing: 6px;
+}
+QCheckBox:disabled {
+    color: #656e7e;
+}
+QCheckBox::indicator {
+    width: 14px;
+    height: 14px;
+    border-radius: 3px;
+    border: 1.5px solid #64748b;
+    background-color: #111419;
+}
+QCheckBox::indicator:hover {
+    border-color: #93c5fd;
+    background-color: #1b2230;
+}
+QCheckBox::indicator:checked {
+    border: 1.5px solid #38bdf8;
+    background-color: qradialgradient(
+        cx:0.5, cy:0.5, radius:0.46, fx:0.5, fy:0.5,
+        stop:0 #f0f9ff, stop:0.45 #f0f9ff,
+        stop:0.54 #0284c7, stop:1 #0284c7
+    );
+}
+QCheckBox::indicator:checked:hover {
+    border-color: #7dd3fc;
+    background-color: qradialgradient(
+        cx:0.5, cy:0.5, radius:0.46, fx:0.5, fy:0.5,
+        stop:0 #ffffff, stop:0.45 #ffffff,
+        stop:0.54 #0369a1, stop:1 #0369a1
+    );
+}
+QCheckBox::indicator:disabled {
+    border-color: #2e3645;
+    background-color: #181c23;
+}
+QCheckBox::indicator:checked:disabled {
+    border-color: #334155;
+    background-color: qradialgradient(
+        cx:0.5, cy:0.5, radius:0.46, fx:0.5, fy:0.5,
+        stop:0 #64748b, stop:0.42 #64748b,
+        stop:0.52 #1e3a5f, stop:1 #1e3a5f
+    );
 }
 QTabWidget::pane {
     border: 1px solid #2b3240;
@@ -370,10 +420,20 @@ class ScanWorker(QThread):
                 self.finishedTask.emit(self.action, True, "스캐너 연결 및 상태 확인 완료", None)
 
             elif self.action == "eject":
-                self._emit_prog(0.2, f"{adapter_lbl} 필름 배출 중...")
-                self.scanner.eject_film(cancel_event=self.cancel_event)
-                self._emit_prog(1.0, "배출 완료")
-                self.finishedTask.emit(self.action, True, f"필름을 {adapter_lbl}에서 배출했습니다.", None)
+                if bool(getattr(self.scanner, "is_single_slide_adapter", False)):
+                    self.scanner.eject_film(cancel_event=self.cancel_event)
+                    self._emit_prog(1.0, "수동 배출 안내")
+                    self.finishedTask.emit(
+                        self.action,
+                        True,
+                        "MA-21 슬라이드 마운트는 수동 배출 방식입니다. 마운트를 직접 꺼내 주세요.",
+                        None,
+                    )
+                else:
+                    self._emit_prog(0.2, f"{adapter_lbl} 필름 배출 중...")
+                    self.scanner.eject_film(cancel_event=self.cancel_event)
+                    self._emit_prog(1.0, "배출 완료")
+                    self.finishedTask.emit(self.action, True, f"필름을 {adapter_lbl}에서 배출했습니다.", None)
 
             elif self.action == "strip_overview":
                 dpi = int(self.scan_cfg.get("overview_dpi", 100))
@@ -386,6 +446,13 @@ class ScanWorker(QThread):
                 )
                 auto_y_cal = bool(self.scan_cfg.get("auto_y_calibrate", False))
                 prepend_lead = bool(self.scan_cfg.get("prepend_lead", False))
+                use_frame_ae = bool(self.scan_cfg.get("use_frame_ae", True))
+                film_type = str(self.scan_cfg.get("film_type", "color_negative"))
+                is_ma21_scan = bool(getattr(self.scanner, "is_single_slide_adapter", False))
+                ov_extra: dict[str, Any] = {}
+                if is_ma21_scan:
+                    ov_extra["skip_ae"] = not use_frame_ae
+                    ov_extra["film_type"] = film_type
                 if not auto_y_cal:
                     res = self.scanner.scan_strip_overview(
                         dpi=dpi,
@@ -394,6 +461,7 @@ class ScanWorker(QThread):
                         cancel_event=self.cancel_event,
                         progress_cb=self._emit_prog,
                         prepend_lead=prepend_lead,
+                        **ov_extra,
                     )
                     self.stripReady.emit(res)
                     lead_mm = float(getattr(res, "lead_prepended_mm", 0.0) or 0.0)
@@ -412,6 +480,7 @@ class ScanWorker(QThread):
                         cancel_event=self.cancel_event,
                         progress_cb=lambda frac, msg: self._emit_prog(0.65 * frac, msg),
                         prepend_lead=prepend_lead,
+                        **ov_extra,
                     )
                     self.stripReady.emit(res)
                     lead_mm = float(getattr(res, "lead_prepended_mm", 0.0) or 0.0)
@@ -437,6 +506,9 @@ class ScanWorker(QThread):
             elif self.action == "preview_frame":
                 box = self.frames[0]
                 lock_exposure = bool(self.scan_cfg.get("lock_exposure", False))
+                use_frame_ae = bool(self.scan_cfg.get("use_frame_ae", True))
+                film_type = str(self.scan_cfg.get("film_type", "color_negative"))
+                effective_skip_ae = (not use_frame_ae) or lock_exposure
                 is_ls9000 = getattr(getattr(self.scanner, "profile", None), "model_key", "") == "LS-9000"
                 min_x_dpi = int(getattr(getattr(self.scanner, "profile", None), "min_x_dpi", 100) or 100)
                 preview_dpi = max(400, min_x_dpi)
@@ -452,7 +524,8 @@ class ScanWorker(QThread):
                     "multisampling": 1,
                     "cancel_event": self.cancel_event,
                     "progress_cb": self._emit_prog,
-                    "skip_ae": lock_exposure,
+                    "skip_ae": effective_skip_ae,
+                    "film_type": film_type,
                 }
                 if is_ls9000:
                     scan_kwargs["fast_preview"] = True
@@ -472,8 +545,13 @@ class ScanWorker(QThread):
                 bit_depth = int(self.scan_cfg.get("bit_depth", 14))
                 include_ir = bool(self.scan_cfg.get("include_ir", True))
                 af = bool(self.scan_cfg.get("autofocus", False))
-                multisampling = int(self.scan_cfg.get("multisampling", 1))
                 lock_exposure = bool(self.scan_cfg.get("lock_exposure", False))
+                use_frame_ae = bool(self.scan_cfg.get("use_frame_ae", True))
+                film_type = str(self.scan_cfg.get("film_type", "color_negative"))
+                effective_skip_ae = (not use_frame_ae) or lock_exposure
+                dual_exposure = bool(self.scan_cfg.get("dual_exposure", False))
+                dual_exposure_ev = float(self.scan_cfg.get("dual_exposure_ev", 1.5))
+                multisampling = 1 if dual_exposure else int(self.scan_cfg.get("multisampling", 1))
 
                 for i, box in enumerate(self.frames):
                     if self.cancel_event.is_set():
@@ -493,7 +571,10 @@ class ScanWorker(QThread):
                         include_ir=include_ir,
                         autofocus_first=af,
                         multisampling=multisampling,
-                        skip_ae=lock_exposure,
+                        skip_ae=effective_skip_ae,
+                        film_type=film_type,
+                        dual_exposure=dual_exposure,
+                        dual_exposure_ev=dual_exposure_ev,
                         cancel_event=self.cancel_event,
                         progress_cb=sub_cb,
                     )
@@ -514,6 +595,24 @@ class ScanWorker(QThread):
                 self.finishedTask.emit(self.action, False, "사용자 요청으로 작업이 중단되었습니다.", exc)
             else:
                 self.finishedTask.emit(self.action, False, f"오류: {exc}", exc)
+
+
+def _output_icc_kwargs(params: RenderParams) -> dict[str, Any]:
+    """Return save_image(icc_profile=...) kwargs when an ICC profile is active and embedding is enabled."""
+    icc_path = getattr(params, "icc_profile_path", None)
+    if (
+        not icc_path
+        or not getattr(params, "icc_embed_profile", True)
+        or not _is_positive_film(params.film_type)
+        or not os.path.isfile(str(icc_path))
+    ):
+        return {}
+    try:
+        from ..it8_calibration import build_builtin_output_icc
+
+        return {"icc_profile": build_builtin_output_icc(str(getattr(params, "icc_output_space", "sRGB")))}
+    except Exception:
+        return {}
 
 
 def _export_scan_result(
@@ -599,6 +698,7 @@ def _export_scan_result(
         ir_state.pop("core_mask", None)
 
     saved_files: list[str] = []
+    icc_kw = _output_icc_kwargs(params)
     if fmt == "both":
         img16, img8 = develop_film_frame_pair(
             work_rgb, params, raw_ir=None, dpi=res.dpi, ir_state=ir_state
@@ -607,11 +707,11 @@ def _export_scan_result(
             ir_state = None
             ir_mask = None
         tif_path = out_dir / f"{stem}.tif"
-        save_image(img16, str(tif_path), dpi=res.dpi)
+        save_image(img16, str(tif_path), dpi=res.dpi, **icc_kw)
         del img16
         saved_files.append(tif_path.name)
         jpg_path = out_dir / f"{stem}.jpg"
-        save_image(img8, str(jpg_path), dpi=res.dpi, jpeg_quality=jpeg_quality)
+        save_image(img8, str(jpg_path), dpi=res.dpi, jpeg_quality=jpeg_quality, **icc_kw)
         del img8
         saved_files.append(jpg_path.name)
     elif fmt == "tif":
@@ -622,7 +722,7 @@ def _export_scan_result(
             ir_state = None
             ir_mask = None
         tif_path = out_dir / f"{stem}.tif"
-        save_image(img16, str(tif_path), dpi=res.dpi)
+        save_image(img16, str(tif_path), dpi=res.dpi, **icc_kw)
         del img16
         saved_files.append(tif_path.name)
     elif fmt == "jpg":
@@ -633,7 +733,7 @@ def _export_scan_result(
             ir_state = None
             ir_mask = None
         jpg_path = out_dir / f"{stem}.jpg"
-        save_image(img8, str(jpg_path), dpi=res.dpi, jpeg_quality=jpeg_quality)
+        save_image(img8, str(jpg_path), dpi=res.dpi, jpeg_quality=jpeg_quality, **icc_kw)
         del img8
         saved_files.append(jpg_path.name)
 
@@ -932,6 +1032,7 @@ class PreviewWorker(QThread):
             "fidx": fidx,
             "scan_gen": scan_gen,
             "mode": mode,
+            "compare_orig": compare_orig,
             "params": params,
             "disp_u8": disp_u8,
             "ir_label": ir_label,
@@ -948,6 +1049,31 @@ class CoolscanMainWindow(QMainWindow):
 
     _Y_OFFSET_SCHEMA_KEY = "strip/y_offset_schema_version"
     _Y_OFFSET_SCHEMA_VERSION = 2
+    _FRAME_AE_LOCKED_TOOLTIP = (
+        "스트립 컬러,노출 잠금이 켜져 있어 프레임 자동 AE가 비활성화됩니다 (통스트립 고정 노출 사용)."
+    )
+    _FRAME_AE_DEFAULT_TOOLTIP = (
+        "스캔 직전 각 프레임 중앙(30%) 영역을 하드웨어 자동 노출(AE)로 측광합니다 (다음 스캔부터 적용).\n"
+        "• 네거티브: 기본 ON 권장\n"
+        "• 슬라이드 (IT8 ICC 사용 시): OFF 권장 (고정 노출로 정확한 색·계조 재현)\n"
+        "• 슬라이드 (IT8 ICC 미사용 시): 기본 OFF 상태로 두고 Tab 2의 '슬라이드 자동 레벨'을 켜거나, "
+        "노출이 크게 어긋난 컷만 ON으로 스캔 권장"
+    )
+    _SLIDE_AUTO_LEVELS_DEFAULT_TOOLTIP = (
+        "슬라이드(포지티브) 스캔 결과의 암부·명부를 자동으로 펼쳐 줍니다 (화면 즉시 반영).\n"
+        "• IT8 캘리브레이션(ICC)을 사용하지 않는 경우 켜 두면 빠르고 보기 좋게 보정됩니다.\n"
+        "• 스트립 컬러,노출 잠금이 켜져 있으면 개별 컷 대신 통스트립 전체 기준으로 동일 적용됩니다.\n"
+        "• IT8 ICC 프로파일 적용 시에는 정확한 색 변환을 위해 자동으로 비활성화됩니다."
+    )
+    _SLIDE_AUTO_LEVELS_ICC_TOOLTIP = (
+        "ICC 프로파일 적용 중에는 정확한 색·계조 유지를 위해 자동 레벨이 비활성화됩니다."
+    )
+    _LOCK_STRIP_COLOR_TOOLTIP = (
+        "선택 시 '프레임 자동 AE 사용'이 자동 비활성화되며, 통스트립 전체 기준 노출과 색"
+        "(필름 베이스·농도·화이트밸런스)을 모든 컷에 동일하게 적용합니다. "
+        "해제 시 각 컷마다 개별 노출·색보정을 계산합니다. "
+        "(개별 컷 CMY·D 및 슬라이더 보정은 항상 추가 적용됩니다.)"
+    )
 
     def __init__(
         self,
@@ -996,6 +1122,7 @@ class CoolscanMainWindow(QMainWindow):
         self._strip_base_disp_u8: Optional[np.ndarray] = None
         self._strip_overlays_active: bool = False
         self._strip_locked_cal: Optional[dict[str, Any]] = None
+        self._icc_profile_path: Optional[str] = None
         self._strip_cut_raw_cache: dict[int, tuple[int, int, int, np.ndarray]] = {}
         self._frame_scanned_geom: dict[int, tuple[float, float, float, float]] = {}
         self._pending_scan_geom: dict[int, tuple[float, float, float, float]] = {}
@@ -1028,6 +1155,7 @@ class CoolscanMainWindow(QMainWindow):
         self._cmy_y: int = 0
         self._cmy_d: int = 0
         self._saved_multisampling: int = 1
+        self._saved_frame_ae: bool = True
         self._is_busy: bool = False
 
         if getattr(sys, "frozen", False):
@@ -1054,8 +1182,11 @@ class CoolscanMainWindow(QMainWindow):
         self._load_settings()
         self._sync_y_offset_ui_for_scanner()
         self._sync_dev_controls_from_params(self._default_params)
+        self._sync_film_type_ui(self._default_params.film_type)
         self._update_multisampling_ui()
+        self._update_frame_ae_ui()
         self._sync_ls9000_ui(auto_apply_holder_preset=False)
+        self._sync_ma21_ui(auto_apply_preset=False)
 
         if initial_simulation:
             self._chk_sim.setChecked(True)
@@ -1208,12 +1339,7 @@ class CoolscanMainWindow(QMainWindow):
 
         self._chk_lock_strip_color = QCheckBox("스트립 컬러,노출 잠금")
         self._chk_lock_strip_color.setChecked(False)
-        self._chk_lock_strip_color.setToolTip(
-            "선택 시 통스트립 전체 기준으로 필름 베이스·농도·화이트밸런스와 스캐너 노출(AE)을 "
-            "개별 컷 프리뷰·스캔·보정·저장 전체에 동일하게 고정합니다. "
-            "해제 시 각 컷마다 자동 노출 및 개별 색보정을 적용합니다. "
-            "(개별 컷 CMY·D 및 슬라이더 보정은 항상 추가 적용됩니다.)"
-        )
+        self._chk_lock_strip_color.setToolTip(self._LOCK_STRIP_COLOR_TOOLTIP)
         self._chk_lock_strip_color.toggled.connect(self._on_lock_strip_color_toggled)
         row1_opts.addWidget(self._chk_lock_strip_color)
 
@@ -1422,7 +1548,9 @@ class CoolscanMainWindow(QMainWindow):
         top_bar.addWidget(QLabel("채널:"))
         self._combo_view_mode = QComboBox()
         self._combo_view_mode.setMinimumWidth(115)
-        self._combo_view_mode.addItems(["결과 (반전 + IR 보정)", "원본 네거티브", "IR 먼지 마스크"])
+        self._combo_view_mode.addItem("결과 (반전 + IR 보정)", "result")
+        self._combo_view_mode.addItem("원본 네거티브", "negative")
+        self._combo_view_mode.addItem("IR 먼지 마스크", "ir_mask")
         self._combo_view_mode.currentIndexChanged.connect(lambda _: self._update_develop_preview())
         top_bar.addWidget(self._combo_view_mode)
 
@@ -1509,8 +1637,16 @@ class CoolscanMainWindow(QMainWindow):
         self._sld_wclip, self._lbl_wclip = self._make_slider(0, 30, 1, fl, "명부 클립:", debounced=True, label_text="0.1%")
         self._sld_temp, self._lbl_temp = self._make_slider(-100, 100, 0, fl, "색온도:", debounced=True)
         self._sld_tint, self._lbl_tint = self._make_slider(-100, 100, 0, fl, "틴트:", debounced=True)
-        self._sld_sat, self._lbl_sat = self._make_slider(0, 180, 92, fl, "채도:", debounced=True)
+        self._sld_sat, self._lbl_sat = self._make_slider(0, 180, 100, fl, "채도:", debounced=True)
         self._sld_sharp, self._lbl_sharp = self._make_slider(0, 150, 0, fl, "선명도:", debounced=True)
+
+        self._btn_reset_sliders = QPushButton("슬라이더 초기화")
+        self._btn_reset_sliders.setToolTip(
+            "노출·대비·암부/명부 클립·색온도·틴트·채도·선명도 8개 슬라이더만 기본값으로 되돌립니다 "
+            "(필름 종류·IR·회전·좌우 반전·노리츠 CMY·D·ICC 설정 유지)."
+        )
+        self._btn_reset_sliders.clicked.connect(self._on_reset_sliders)
+        fl.addRow(self._btn_reset_sliders)
 
         self._chk_ir_remove = QCheckBox("IR 먼지/스크래치 자동 복구")
         self._chk_ir_remove.setChecked(True)
@@ -1531,6 +1667,7 @@ class CoolscanMainWindow(QMainWindow):
 
         form.addLayout(fl)
         form.addWidget(self._build_noritsu_keypad_box())
+        form.addWidget(self._build_icc_box())
 
         btn_apply_all = QPushButton("이 보정값을 모든 프레임에 적용")
         btn_apply_all.clicked.connect(self._on_apply_params_all)
@@ -1587,6 +1724,154 @@ class CoolscanMainWindow(QMainWindow):
         row.addWidget(lbl)
         form.addRow(title, row)
         return sld, lbl
+
+    def _build_icc_box(self) -> QGroupBox:
+        """Tab 2: ICC 색 관리(입력 프로파일/IT8 캘리브레이션/출력 색공간) + 슬라이드 자동 레벨."""
+        try:
+            from ..it8_calibration import OUTPUT_COLOR_SPACES as _spaces
+            space_names = [str(s) for s in _spaces]
+        except Exception:
+            space_names = ["sRGB", "AdobeRGB", "Display P3"]
+
+        box = QGroupBox("ICC 색 관리")
+        v = QVBoxLayout(box)
+        v.setContentsMargins(6, 6, 6, 6)
+        v.setSpacing(5)
+
+        self._lbl_icc_profile = QLabel("입력 프로파일: 없음")
+        self._lbl_icc_profile.setWordWrap(True)
+        self._lbl_icc_profile.setStyleSheet("color: #94a3b8;")
+        v.addWidget(self._lbl_icc_profile)
+
+        row = QHBoxLayout()
+        row.setSpacing(4)
+        self._btn_icc_load = QPushButton("ICC 불러오기")
+        self._btn_icc_load.setToolTip("스캐너 입력 ICC 프로파일(.icc/.icm)을 불러와 색 변환에 적용합니다.")
+        self._btn_icc_load.clicked.connect(self._on_icc_load_clicked)
+        self._btn_icc_clear = QPushButton("해제")
+        self._btn_icc_clear.setToolTip("적용 중인 ICC 프로파일을 해제합니다.")
+        self._btn_icc_clear.clicked.connect(self._on_icc_clear_clicked)
+        self._btn_icc_clear.setEnabled(False)
+        row.addWidget(self._btn_icc_load, stretch=1)
+        row.addWidget(self._btn_icc_clear)
+        v.addLayout(row)
+
+        self._btn_it8_dialog = QPushButton("IT8 캘리브레이션...")
+        self._btn_it8_dialog.setToolTip(
+            "IT8 타깃 스캔(현재 프레임)으로 ICC v2 입력 프로파일을 생성·검증합니다."
+        )
+        self._btn_it8_dialog.clicked.connect(self._on_it8_dialog_clicked)
+        v.addWidget(self._btn_it8_dialog)
+
+        sp_row = QHBoxLayout()
+        sp_row.setSpacing(4)
+        sp_row.addWidget(QLabel("출력 색공간:"))
+        self._combo_icc_space = QComboBox()
+        for name in space_names:
+            self._combo_icc_space.addItem(name, name)
+        self._combo_icc_space.currentIndexChanged.connect(self._on_icc_option_changed)
+        sp_row.addWidget(self._combo_icc_space, stretch=1)
+        v.addLayout(sp_row)
+
+        self._chk_icc_embed = QCheckBox("ICC 프로파일 파일 임베드")
+        self._chk_icc_embed.setChecked(True)
+        self._chk_icc_embed.setToolTip("저장하는 TIFF/JPEG에 출력 색공간 ICC 프로파일을 포함합니다.")
+        self._chk_icc_embed.toggled.connect(self._on_icc_option_changed)
+        v.addWidget(self._chk_icc_embed)
+
+        self._chk_slide_auto_levels = QCheckBox("슬라이드 자동 레벨")
+        self._chk_slide_auto_levels.setChecked(False)
+        self._chk_slide_auto_levels.setToolTip(self._SLIDE_AUTO_LEVELS_DEFAULT_TOOLTIP)
+        self._chk_slide_auto_levels.toggled.connect(self._on_dev_param_changed)
+        self._chk_slide_auto_levels.setVisible(
+            _is_positive_film(self._default_params.film_type)
+        )
+        v.addWidget(self._chk_slide_auto_levels)
+        return box
+
+    def _set_icc_profile(self, path: Optional[str], refresh: bool = True) -> None:
+        """입력 ICC 프로파일 지정/해제 후 UI를 갱신하고 Tab 2를 다시 렌더링합니다."""
+        p = str(path) if path else None
+        self._icc_profile_path = p
+        if hasattr(self, "_lbl_icc_profile"):
+            if p:
+                self._lbl_icc_profile.setText(f"입력 프로파일: {Path(p).name}")
+                self._lbl_icc_profile.setToolTip(p)
+                self._lbl_icc_profile.setStyleSheet("color: #86efac;")
+            else:
+                self._lbl_icc_profile.setText("입력 프로파일: 없음")
+                self._lbl_icc_profile.setToolTip("")
+                self._lbl_icc_profile.setStyleSheet("color: #94a3b8;")
+            self._btn_icc_clear.setEnabled(bool(p))
+        self._sync_slide_auto_levels_ui()
+        if refresh and hasattr(self, "_combo_dev_frame") and not getattr(self, "_updating_controls", False):
+            self._update_develop_preview()
+
+    def _sync_slide_auto_levels_ui(self) -> None:
+        chk = getattr(self, "_chk_slide_auto_levels", None)
+        if chk is None:
+            return
+        if self._icc_profile_path:
+            chk.setEnabled(False)
+            chk.setToolTip(self._SLIDE_AUTO_LEVELS_ICC_TOOLTIP)
+        else:
+            chk.setEnabled(True)
+            chk.setToolTip(self._SLIDE_AUTO_LEVELS_DEFAULT_TOOLTIP)
+
+    def _on_icc_load_clicked(self) -> None:
+        start_dir = ""
+        if self._icc_profile_path:
+            start_dir = str(Path(self._icc_profile_path).parent)
+        fn, _ = QFileDialog.getOpenFileName(
+            self, "ICC 프로파일 불러오기", start_dir, "ICC 프로파일 (*.icc *.icm);;모든 파일 (*)"
+        )
+        if not fn:
+            return
+        try:
+            from ..it8_calibration import validate_icc_profile
+            ok, msg = validate_icc_profile(fn)
+        except Exception as exc:
+            QMessageBox.warning(self, "ICC 프로파일", f"프로파일 검증 모듈을 사용할 수 없습니다.\n{exc}")
+            return
+        if not ok:
+            QMessageBox.warning(self, "ICC 프로파일", f"유효하지 않은 ICC 프로파일입니다.\n{msg}")
+            return
+        self._log(f"ICC 프로파일 적용: {Path(fn).name} ({msg})")
+        self._set_icc_profile(fn)
+
+    def _on_icc_clear_clicked(self) -> None:
+        self._set_icc_profile(None)
+
+    def _on_icc_option_changed(self, *_args) -> None:
+        if getattr(self, "_updating_controls", False):
+            return
+        if hasattr(self, "_combo_dev_frame"):
+            self._update_develop_preview()
+
+    def _on_it8_dialog_clicked(self) -> None:
+        try:
+            from .it8_dialog import IT8CalibrationDialog
+        except Exception as exc:
+            QMessageBox.warning(self, "IT8 캘리브레이션", f"IT8 캘리브레이션 모듈을 불러올 수 없습니다.\n{exc}")
+            return
+        rgb = None
+        dpi = 4000
+        fidx = self._combo_dev_frame.currentData() if hasattr(self, "_combo_dev_frame") else None
+        if fidx is not None and fidx in self._scanned_frames:
+            res = self._scanned_frames[fidx]
+            try:
+                rgb, _ir = _orient_scan_landscape(res)
+                dpi = int(res.dpi)
+            except Exception:
+                rgb = None
+        default_dir = ""
+        try:
+            default_dir = str(self._edit_out_dir.text()).strip()
+        except Exception:
+            default_dir = ""
+        dlg = IT8CalibrationDialog(self, rgb=rgb, default_dir=default_dir, dpi=dpi)
+        dlg.iccApplied.connect(self._set_icc_profile)
+        dlg.exec_()
 
     def _build_noritsu_keypad_box(self) -> QGroupBox:
         box = QGroupBox("노리츠 컬러 키패드 (CMY · D)")
@@ -1700,6 +1985,32 @@ class CoolscanMainWindow(QMainWindow):
         self._chk_af.setToolTip("4000 DPI 광학 선명도를 위해 각 프레임 중앙에 자동 초점을 맞춥니다 (권장 ON).")
         self._chk_af.setChecked(True)
         f_scan.addRow(self._chk_af)
+
+        self._chk_frame_ae = QCheckBox("프레임 자동 AE 사용")
+        self._chk_frame_ae.setToolTip(self._FRAME_AE_DEFAULT_TOOLTIP)
+        self._chk_frame_ae.setChecked(True)
+        self._chk_frame_ae.toggled.connect(self._on_frame_ae_toggled)
+        f_scan.addRow(self._chk_frame_ae)
+
+        dual_row = QHBoxLayout()
+        dual_row.setContentsMargins(0, 0, 0, 0)
+        dual_row.setSpacing(6)
+        self._chk_dual_exposure = QCheckBox("듀얼 노출")
+        self._chk_dual_exposure.setChecked(False)
+        self._chk_dual_exposure.setToolTip(
+            "듀얼 노출 (Dual Exposure): 기준 노출(0 EV, IR 포함) + 고노출 2-Pass 스캔을 "
+            "서브픽셀 정렬·병합해 암부 노이즈를 줄입니다."
+        )
+        self._chk_dual_exposure.toggled.connect(self._on_dual_exposure_toggled)
+        dual_row.addWidget(self._chk_dual_exposure)
+
+        self._combo_dual_ev = QComboBox()
+        self._combo_dual_ev.addItem("+1.5 EV", 1.5)
+        self._combo_dual_ev.addItem("+2.0 EV", 2.0)
+        self._combo_dual_ev.setToolTip("듀얼 노출 (Dual Exposure) 2차 고노출 패스의 노출 증가량(+EV)을 선택합니다.")
+        self._combo_dual_ev.setEnabled(False)
+        dual_row.addWidget(self._combo_dual_ev, stretch=1)
+        f_scan.addRow(dual_row)
         lay.addWidget(g_scan)
 
         # Export Options
@@ -1866,6 +2177,7 @@ class CoolscanMainWindow(QMainWindow):
             self._btn_scan_single,
             self._btn_scan_batch,
             self._chk_sim,
+            self._chk_dual_exposure,
             self._chk_panorama_mode,
             self._btn_preset_xpan,
             self._strip_canvas,
@@ -1878,11 +2190,49 @@ class CoolscanMainWindow(QMainWindow):
         self._btn_cancel.setEnabled(busy)
         if busy:
             self._combo_multisampling.setEnabled(False)
+            self._combo_dual_ev.setEnabled(False)
+            self._chk_frame_ae.setEnabled(False)
         else:
+            self._update_multisampling_ui()
+            self._update_frame_ae_ui()
+            self._combo_dual_ev.setEnabled(self._chk_dual_exposure.isChecked())
+            self._sync_ma21_ui(auto_apply_preset=False)
+
+    def _on_frame_ae_toggled(self, checked: bool) -> None:
+        if (
+            self._updating_controls
+            or self._is_strip_color_locked()
+            or not self._chk_frame_ae.isEnabled()
+        ):
+            return
+        self._saved_frame_ae = bool(checked)
+
+    def _update_frame_ae_ui(self) -> None:
+        if not hasattr(self, "_chk_frame_ae"):
+            return
+        locked = self._is_strip_color_locked()
+        with QSignalBlocker(self._chk_frame_ae):
+            if locked:
+                self._chk_frame_ae.setChecked(False)
+                self._chk_frame_ae.setEnabled(False)
+                self._chk_frame_ae.setToolTip(self._FRAME_AE_LOCKED_TOOLTIP)
+            else:
+                self._chk_frame_ae.setChecked(bool(self._saved_frame_ae))
+                self._chk_frame_ae.setEnabled(not self._is_busy)
+                self._chk_frame_ae.setToolTip(self._FRAME_AE_DEFAULT_TOOLTIP)
+
+    def _on_dual_exposure_toggled(self, checked: bool) -> None:
+        if hasattr(self, "_combo_dual_ev"):
+            self._combo_dual_ev.setEnabled(bool(checked) and not self._is_busy)
+        if hasattr(self, "_combo_multisampling"):
             self._update_multisampling_ui()
 
     def _on_multisampling_changed(self) -> None:
-        if self._updating_controls or not self._combo_multisampling.isEnabled():
+        if (
+            self._updating_controls
+            or not self._combo_multisampling.isEnabled()
+            or (hasattr(self, "_chk_dual_exposure") and self._chk_dual_exposure.isChecked())
+        ):
             return
         val = int(self._combo_multisampling.currentData() or 1)
         if val in (1, 2, 4, 8, 16):
@@ -1890,9 +2240,18 @@ class CoolscanMainWindow(QMainWindow):
 
     def _update_multisampling_ui(self) -> None:
         supported = bool(getattr(self._active_scanner(), "supports_multisampling", False))
+        dual_on = bool(hasattr(self, "_chk_dual_exposure") and self._chk_dual_exposure.isChecked())
         self._combo_multisampling.blockSignals(True)
         try:
-            if supported:
+            if dual_on:
+                idx_1x = self._combo_multisampling.findData(1)
+                if idx_1x >= 0:
+                    self._combo_multisampling.setCurrentIndex(idx_1x)
+                self._combo_multisampling.setEnabled(False)
+                self._combo_multisampling.setToolTip(
+                    "듀얼 노출 사용 중에는 멀티샘플링이 비활성화(1x 고정)됩니다."
+                )
+            elif supported:
                 idx = self._combo_multisampling.findData(self._saved_multisampling)
                 self._combo_multisampling.setCurrentIndex(idx if idx >= 0 else 0)
                 self._combo_multisampling.setEnabled(not self._is_busy)
@@ -1921,6 +2280,8 @@ class CoolscanMainWindow(QMainWindow):
         )
 
     def _is_panorama_mode_enabled(self) -> bool:
+        if self._is_ma21_adapter():
+            return False
         return bool(hasattr(self, "_chk_panorama_mode") and self._chk_panorama_mode.isChecked())
 
     def _active_max_frame_length_mm(self) -> float:
@@ -2056,6 +2417,7 @@ class CoolscanMainWindow(QMainWindow):
         self._sync_y_offset_ui_for_scanner()
         self._update_multisampling_ui()
         self._sync_ls9000_ui(auto_apply_holder_preset=False)
+        self._sync_ma21_ui(auto_apply_preset=False)
         if was_polling and self._enable_film_watch:
             self._poll_timer.start()
 
@@ -2085,6 +2447,7 @@ class CoolscanMainWindow(QMainWindow):
         self._sync_y_offset_ui_for_scanner()
         self._update_multisampling_ui()
         self._sync_ls9000_ui(auto_apply_holder_preset=False)
+        self._sync_ma21_ui(auto_apply_preset=False)
         if checked:
             self._set_status_indicator("시뮬레이션", "#22c55e", "시뮬레이션 모드 준비됨 (6컷 C-41 가상 필름)")
             self._log("[모드 전환] 시뮬레이션 스캐너 활성화 (6컷 C-41 가상 필름)")
@@ -2117,7 +2480,7 @@ class CoolscanMainWindow(QMainWindow):
         scanner = self._active_scanner()
         model_key = self._scanner_model_key(scanner)
         if self._simulation_mode:
-            self.setWindowTitle(f"{base} (시뮬레이션 · SA-21)")
+            self.setWindowTitle(f"{base} (시뮬레이션 · {self._active_adapter_label()})")
             return
         if self._connected_product:
             adapter = self._active_adapter_label()
@@ -2157,7 +2520,11 @@ class CoolscanMainWindow(QMainWindow):
         self._strip_cut_raw_cache.clear()
         self._frame_scanned_geom.clear()
         self._pending_scan_geom.clear()
-        self._strip_len_mm = float(getattr(self._active_scanner(), "strip_length_mm", 232.0))
+        self._strip_len_mm = (
+            round(self._max_single_pass_mm(), 2)
+            if self._is_ma21_adapter()
+            else float(getattr(self._active_scanner(), "strip_length_mm", 232.0))
+        )
         self._strip_height_mm = round(
             float(getattr(self._active_scanner(), "strip_height_mm", getattr(self._active_scanner(), "max_x_mm", 25.06))),
             2,
@@ -2240,7 +2607,10 @@ class CoolscanMainWindow(QMainWindow):
             if isinstance(error, TransportError) and error.is_disconnected:
                 was_disconnected = "미연결" in self._status_badge.text()
                 self._last_film_ready = None
+                self._connected_product = ""
+                self._connected_adapter = ""
                 self._active_scanner().clear_exposure_cache()
+                self._sync_ma21_ui(auto_apply_preset=False)
                 self._set_status_indicator("미연결", "#64748b", f"스캐너 분리됨: {error}")
                 if not was_disconnected and not self._close_pending:
                     self._log(f"[스캐너 분리 확인] {error}")
@@ -2282,6 +2652,7 @@ class CoolscanMainWindow(QMainWindow):
         self._sync_y_offset_ui_for_scanner()
         self._update_multisampling_ui()
         self._sync_ls9000_ui(auto_apply_holder_preset=True)
+        self._sync_ma21_ui(auto_apply_preset=True)
         self._log(
             f"[진단 결과] 버스={snap.usb.bus_type.upper()} ({snap.usb.device_path}) | "
             f"기기={snap.identity.product} fw={snap.identity.revision} | "
@@ -2331,6 +2702,108 @@ class CoolscanMainWindow(QMainWindow):
                 self._apply_ls9000_preset("fh835s_12")
             elif holder == "FH-835M" and (not cur_frames or len(cur_frames) != 5):
                 self._apply_ls9000_preset("fh835m_5")
+
+    def _is_ma21_adapter(self) -> bool:
+        if str(self._connected_adapter or "").strip().upper() == "MA-21":
+            return True
+        return bool(getattr(self._active_scanner(), "is_single_slide_adapter", False))
+
+    def _apply_ma21_single_slide_preset(self) -> None:
+        """MA-21 단일 슬라이드 마운트 캐비티(37.84×25.06mm) 중앙에 36.0×24.0mm 1컷을 배치합니다."""
+        single_max = self._max_single_pass_mm()
+        strip_len = round(float(self._strip_len_mm if self._raw_strip_result is not None else single_max), 2)
+        strip_h = round(float(self._strip_height_mm), 2)
+        flen = round(min(36.0, strip_len), 2)
+        fh = round(min(24.0, strip_h), 2)
+        y0 = round(max(0.0, (strip_len - flen) * 0.5), 2)
+        x0 = round(max(0.0, (strip_h - fh) * 0.5), 2)
+        self._strip_canvas.set_max_length_mm(single_max)
+        self._strip_canvas.set_panorama_mode(False, max_panorama_mm=single_max)
+        self._spin_offset.blockSignals(True)
+        self._spin_offset.setValue(y0)
+        self._spin_offset.blockSignals(False)
+        self._spin_flen.blockSignals(True)
+        self._spin_flen.setValue(flen)
+        self._spin_flen.blockSignals(False)
+        box = FrameBox(index=1, y_mm=y0, length_mm=flen, x_mm=x0, height_mm=fh, enabled=True)
+        self._strip_canvas.set_frames([box], select_idx=0)
+
+    def _sync_ma21_ui(self, auto_apply_preset: bool = False) -> None:
+        """Toggle MA-21 single-slide mount UI cleanly without altering SA-21/LS-9000 behavior or QSettings."""
+        scanner = self._active_scanner()
+        is_ls9000 = self._scanner_model_key(scanner) == "LS-9000"
+        is_ma21 = (not is_ls9000) and self._is_ma21_adapter()
+
+        if hasattr(self, "_btn_scan_strip"):
+            if is_ma21:
+                self._btn_scan_strip.setText("슬라이드 프리뷰 스캔")
+            elif not is_ls9000:
+                self._btn_scan_strip.setText("통스트립 프리뷰 스캔 (100 DPI)")
+        if hasattr(self, "_btn_diag"):
+            if is_ma21:
+                self._btn_diag.setText("MA-21 진단")
+            elif not is_ls9000:
+                self._btn_diag.setText("SA-21 진단")
+        if hasattr(self, "_btn_eject"):
+            self._btn_eject.setVisible(not is_ma21)
+            if is_ma21:
+                self._btn_eject.setToolTip(
+                    "MA-21 슬라이드 마운트는 수동 배출 방식입니다. 마운트를 직접 꺼내 주세요."
+                )
+            else:
+                self._btn_eject.setToolTip("장착된 필름/홀더를 배출합니다.")
+        if hasattr(self, "_chk_auto_eject"):
+            self._chk_auto_eject.setVisible(not is_ma21)
+
+        strip_only_widgets = [
+            getattr(self, name, None)
+            for name in (
+                "_chk_auto_y_cal",
+                "_chk_prepend_lead",
+                "_chk_lock_strip_color",
+                "_chk_lock_strip_color_dev",
+                "_chk_panorama_mode",
+                "_btn_preset_xpan",
+                "_btn_auto_align",
+                "_btn_add_cut",
+                "_btn_del_cut",
+                "_btn_relayout",
+                "_spin_pitch",
+                "_btn_all_l",
+                "_btn_all_r",
+            )
+        ]
+        strip_only_widgets.extend(getattr(self, "_preset_btns", []))
+        if not self._is_busy:
+            for w in strip_only_widgets:
+                if w is not None:
+                    w.setEnabled(not is_ma21)
+
+        self._sync_y_offset_ui_for_scanner()
+        self._update_frame_ae_ui()
+        self._update_window_title()
+
+        if not is_ma21:
+            return
+
+        single_max = self._max_single_pass_mm()
+        if hasattr(self, "_strip_canvas"):
+            self._strip_canvas.set_max_length_mm(single_max)
+            self._strip_canvas.set_panorama_mode(False, max_panorama_mm=single_max)
+        if self._raw_strip_result is None:
+            self._strip_len_mm = round(single_max, 2)
+            self._strip_height_mm = round(
+                float(getattr(scanner, "strip_height_mm", getattr(scanner, "max_x_mm", 25.06))),
+                2,
+            )
+            if hasattr(self, "_strip_canvas"):
+                self._strip_canvas.set_strip_image(
+                    None,
+                    length_mm=self._strip_len_mm,
+                    height_mm=self._strip_height_mm,
+                )
+            if auto_apply_preset:
+                self._apply_ma21_single_slide_preset()
 
     def _apply_ls9000_preset(self, preset_key: str) -> None:
         """Apply LS-9000 holder-specific frame layout preset (FH-869* medium format, P27, 612/617 pano, FH-835S/M)."""
@@ -2524,7 +2997,7 @@ class CoolscanMainWindow(QMainWindow):
         total_span = (count - 1) * pitch + flen
         max_fit_start = max(0.0, round(film_end_mm - total_span, 2))
         cur_start = float(self._spin_offset.value())
-        if reset_offset or cur_start > max_fit_start + 2.0 or cur_start > 15.0:
+        if reset_offset or cur_start > max_fit_start or cur_start > 15.0:
             start = round(min(default_start, max_fit_start), 2)
             self._spin_offset.setValue(start)
         else:
@@ -2800,7 +3273,7 @@ class CoolscanMainWindow(QMainWindow):
         film_type = str(self._combo_film_type.currentData())
 
         # 포지티브 현상 영상 기준으로 컷 간 검은 프레임 경계(어둡고 균일한 세로 띠) 검출
-        if self._strip_show_positive and self._strip_base_disp_u8 is not None:
+        if self._effective_strip_show_positive() and self._strip_base_disp_u8 is not None:
             pos_u8 = self._strip_base_disp_u8
         else:
             base_params = RenderParams(
@@ -3318,11 +3791,12 @@ class CoolscanMainWindow(QMainWindow):
             self._frame_list.setCurrentRow(cur)
         self._frame_list.blockSignals(False)
         self._refresh_strip_grade_bar()
-        per_cut_auto_active = (not self._is_strip_color_locked()) and self._strip_show_positive
+        show_pos = self._effective_strip_show_positive()
+        per_cut_auto_active = (not self._is_strip_color_locked()) and show_pos
         should_apply = (
             bool(update_overlays)
             if update_overlays is not None
-            else (((has_any_grade or per_cut_auto_active) and self._strip_show_positive) or self._strip_overlays_active)
+            else (((has_any_grade or per_cut_auto_active) and show_pos) or self._strip_overlays_active)
         )
         if should_apply and self._strip_base_disp_u8 is not None:
             self._apply_strip_frame_overlays()
@@ -3339,8 +3813,15 @@ class CoolscanMainWindow(QMainWindow):
     def _sync_y_offset_ui_for_scanner(self) -> None:
         scanner = self._active_scanner()
         model_key = self._scanner_model_key(scanner)
-        default_val = float(scanner.default_y_offset_mm()) if hasattr(scanner, "default_y_offset_mm") else 0.0
-        val = float(self._saved_y_offsets.get(model_key, default_val))
+        if self._is_ma21_adapter():
+            val = (
+                float(scanner.get_y_offset_mm())
+                if getattr(scanner, "is_single_slide_adapter", False) and hasattr(scanner, "get_y_offset_mm")
+                else 0.0
+            )
+        else:
+            default_val = float(scanner.default_y_offset_mm()) if hasattr(scanner, "default_y_offset_mm") else 0.0
+            val = float(self._saved_y_offsets.get(model_key, default_val))
         if hasattr(scanner, "set_y_offset_mm"):
             scanner.set_y_offset_mm(val)
         if hasattr(self, "_spin_y_offset"):
@@ -3354,7 +3835,8 @@ class CoolscanMainWindow(QMainWindow):
         scanner = self._active_scanner()
         model_key = self._scanner_model_key(scanner)
         val = float(value)
-        self._saved_y_offsets[model_key] = val
+        if not self._is_ma21_adapter():
+            self._saved_y_offsets[model_key] = val
         if hasattr(scanner, "set_y_offset_mm"):
             scanner.set_y_offset_mm(val)
 
@@ -3377,19 +3859,26 @@ class CoolscanMainWindow(QMainWindow):
         self._log(f"[자동 Y보정] {val:+.2f} mm 적용 (신뢰도 {conf:.2f}, F{used_frame} 기준)")
 
     def _on_scan_strip_clicked(self) -> None:
-        auto_cal = self._chk_auto_y_cal.isChecked() if hasattr(self, "_chk_auto_y_cal") else True
-        prepend_lead = self._chk_prepend_lead.isChecked() if hasattr(self, "_chk_prepend_lead") else False
-        if auto_cal and prepend_lead:
-            self._log("통스트립 전체 프리뷰 + 선단 보강 + 자동 Y보정 시작 (100 DPI)...")
-        elif auto_cal:
-            self._log("통스트립 전체 프리뷰 + 자동 Y보정 프로브 시작 (100 DPI)...")
-        elif prepend_lead:
-            self._log("통스트립 전체 프리뷰 + 선단 보강 스캔 시작 (100 DPI)...")
+        is_ma21 = self._is_ma21_adapter()
+        if is_ma21:
+            auto_cal = False
+            prepend_lead = False
+            self._log("MA-21 슬라이드 프리뷰 스캔 시작...")
+            full_strip_len = float(self._max_single_pass_mm())
         else:
-            self._log("통스트립 전체 프리뷰 스캔 시작 (100 DPI)...")
-        full_strip_len = float(
-            getattr(self._active_scanner(), "strip_length_mm", 232.0)
-        )
+            auto_cal = self._chk_auto_y_cal.isChecked() if hasattr(self, "_chk_auto_y_cal") else True
+            prepend_lead = self._chk_prepend_lead.isChecked() if hasattr(self, "_chk_prepend_lead") else False
+            if auto_cal and prepend_lead:
+                self._log("통스트립 전체 프리뷰 + 선단 보강 + 자동 Y보정 시작 (100 DPI)...")
+            elif auto_cal:
+                self._log("통스트립 전체 프리뷰 + 자동 Y보정 프로브 시작 (100 DPI)...")
+            elif prepend_lead:
+                self._log("통스트립 전체 프리뷰 + 선단 보강 스캔 시작 (100 DPI)...")
+            else:
+                self._log("통스트립 전체 프리뷰 스캔 시작 (100 DPI)...")
+            full_strip_len = float(
+                getattr(self._active_scanner(), "strip_length_mm", 232.0)
+            )
         self._start_worker(
             "strip_overview",
             cfg={
@@ -3398,11 +3887,13 @@ class CoolscanMainWindow(QMainWindow):
                 "strip_height_mm": self._strip_height_mm,
                 "auto_y_calibrate": auto_cal,
                 "prepend_lead": prepend_lead,
+                "use_frame_ae": bool(self._chk_frame_ae.isChecked()) if hasattr(self, "_chk_frame_ae") else True,
+                "film_type": self._active_film_type(),
             },
         )
 
     @staticmethod
-    def _trim_strip_trailing_empty(res: ScanResult, pad_mm: float = 4.0) -> tuple[ScanResult, float]:
+    def _trim_strip_trailing_empty(res: ScanResult, pad_mm: float = 1.5) -> tuple[ScanResult, float]:
         """통스트립 프리뷰 오른쪽 끝의 긴 빈 여백(필름 없음 구간)을 잘라내어 표시 영역을 최적화합니다."""
         rgb = res.rgb
         if rgb is None or rgb.ndim < 2 or rgb.shape[0] < 20 or float(res.h_mm) <= 30.0:
@@ -3425,7 +3916,7 @@ class CoolscanMainWindow(QMainWindow):
         while last_film_row > 0 and empty_row[last_film_row]:
             last_film_row -= 1
         trailing_empty_mm = (n_y - 1 - last_film_row) / max(1e-6, px_per_mm)
-        if trailing_empty_mm < 10.0 or last_film_row < int(round(30.0 * px_per_mm)):
+        if trailing_empty_mm < 3.0 or last_film_row < int(round(30.0 * px_per_mm)):
             return res, 0.0
         keep_rows = min(n_y, last_film_row + 1 + int(round(pad_mm * px_per_mm)))
         if keep_rows >= n_y - 2:
@@ -3446,7 +3937,11 @@ class CoolscanMainWindow(QMainWindow):
         )
 
     def _on_strip_ready(self, res: ScanResult) -> None:
-        res, trimmed_mm = self._trim_strip_trailing_empty(res, pad_mm=4.0)
+        is_ma21 = self._is_ma21_adapter()
+        if is_ma21:
+            trimmed_mm = 0.0
+        else:
+            res, trimmed_mm = self._trim_strip_trailing_empty(res, pad_mm=1.5)
         self._raw_strip_result = res
         self._strip_landscape_raw = None
         self._strip_base_disp_u8 = None
@@ -3467,6 +3962,21 @@ class CoolscanMainWindow(QMainWindow):
             2,
         )
         max_len_mm = self._active_max_frame_length_mm()
+        if is_ma21:
+            cur_frames = self._strip_canvas.frames
+            valid_single = (
+                len(cur_frames) == 1
+                and cur_frames[0].y_mm >= 0.0
+                and cur_frames[0].y_mm + cur_frames[0].length_mm <= self._strip_len_mm + 0.05
+                and cur_frames[0].x_mm >= 0.0
+                and cur_frames[0].x_mm + cur_frames[0].height_mm <= self._strip_height_mm + 0.05
+                and cur_frames[0].length_mm >= 12.0
+                and cur_frames[0].height_mm >= 10.0
+            )
+            if not valid_single:
+                self._apply_ma21_single_slide_preset()
+            self._render_strip_overview()
+            return
         clamped: list[FrameBox] = []
         changed = False
         for f in self._strip_canvas.frames:
@@ -3506,7 +4016,38 @@ class CoolscanMainWindow(QMainWindow):
             self._apply_ls9000_preset("mf_p27")
         self._render_strip_overview()
 
+    def _active_film_type(self) -> str:
+        if hasattr(self, "_combo_film_type") and self._combo_film_type.currentData():
+            return str(self._combo_film_type.currentData())
+        return str(self._default_params.film_type)
+
+    def _effective_strip_show_positive(self) -> bool:
+        if _is_positive_film(self._default_params.film_type):
+            return True
+        return bool(self._strip_show_positive)
+
+    def _sync_film_type_ui(self, film_type: Optional[str] = None) -> None:
+        """Update Tab 1/Tab 2 labels and strip invert toggle visibility for positive vs negative film."""
+        ft = str(film_type or self._active_film_type())
+        is_pos = _is_positive_film(ft)
+        if hasattr(self, "_combo_view_mode"):
+            with QSignalBlocker(self._combo_view_mode):
+                for idx in range(self._combo_view_mode.count()):
+                    key = self._combo_view_mode.itemData(idx)
+                    if key == "result" or (key is None and idx == 0):
+                        self._combo_view_mode.setItemText(idx, "결과 (IR 보정)" if is_pos else "결과 (반전 + IR 보정)")
+                    elif key == "negative" or (key is None and idx == 1):
+                        self._combo_view_mode.setItemText(idx, "원본 포지티브" if is_pos else "원본 네거티브")
+                    elif key == "ir_mask" or (key is None and idx == 2):
+                        self._combo_view_mode.setItemText(idx, "IR 먼지 마스크")
+        if hasattr(self, "_btn_toggle_strip_inv"):
+            self._btn_toggle_strip_inv.setVisible(not is_pos)
+        if hasattr(self, "_chk_slide_auto_levels"):
+            self._chk_slide_auto_levels.setVisible(is_pos)
+
     def _on_toggle_strip_view(self) -> None:
+        if _is_positive_film(self._default_params.film_type):
+            return
         self._strip_show_positive = not self._strip_show_positive
         self._btn_toggle_strip_inv.setText(
             "보기: 반전 컬러" if self._strip_show_positive else "보기: 원본 네거티브"
@@ -3514,6 +4055,8 @@ class CoolscanMainWindow(QMainWindow):
         self._render_strip_overview()
 
     def _is_strip_color_locked(self) -> bool:
+        if self._is_ma21_adapter():
+            return False
         return bool(hasattr(self, "_chk_lock_strip_color") and self._chk_lock_strip_color.isChecked())
 
     def _set_lock_strip_color_checked(self, checked: bool) -> None:
@@ -3528,6 +4071,34 @@ class CoolscanMainWindow(QMainWindow):
                     chk.setChecked(val)
 
     def _effective_frame_params(
+        self,
+        params: RenderParams,
+        res: Optional[ScanResult] = None,
+    ) -> RenderParams:
+        """잠금 기준 주입 + ICC 색 관리/슬라이드 자동 레벨 전역 설정을 렌더 파라미터에 반영합니다."""
+        return self._inject_color_mgmt(self._effective_frame_params_lock(params, res))
+
+    def _inject_color_mgmt(self, params: RenderParams) -> RenderParams:
+        """ICC 프로파일/출력 색공간/슬라이드 자동 레벨(전역 설정)을 RenderParams에 주입합니다."""
+        names = {f.name for f in dataclass_fields(params)}
+        icc_path = self._icc_profile_path
+        # ICC input profiles apply to slide (positive) film only, and only while the file exists.
+        if not icc_path or not _is_positive_film(params.film_type) or not os.path.isfile(icc_path):
+            icc_path = None
+        updates: dict[str, Any] = {}
+        if "icc_profile_path" in names:
+            updates["icc_profile_path"] = icc_path
+        if "icc_output_space" in names and hasattr(self, "_combo_icc_space"):
+            updates["icc_output_space"] = str(self._combo_icc_space.currentData() or "sRGB")
+        if "icc_embed_profile" in names and hasattr(self, "_chk_icc_embed"):
+            updates["icc_embed_profile"] = bool(self._chk_icc_embed.isChecked())
+        if "slide_auto_levels" in names and hasattr(self, "_chk_slide_auto_levels"):
+            updates["slide_auto_levels"] = bool(
+                self._chk_slide_auto_levels.isChecked() and not icc_path
+            )
+        return replace(params, **updates) if updates else params
+
+    def _effective_frame_params_lock(
         self,
         params: RenderParams,
         res: Optional[ScanResult] = None,
@@ -3573,6 +4144,7 @@ class CoolscanMainWindow(QMainWindow):
 
     def _on_lock_strip_color_toggled(self, checked: bool) -> None:
         self._set_lock_strip_color_checked(checked)
+        self._update_frame_ae_ui()
         if self._raw_strip_result is not None and self._strip_locked_cal is None:
             landscape_rgb = self._strip_landscape_raw
             if landscape_rgb is None:
@@ -3603,7 +4175,7 @@ class CoolscanMainWindow(QMainWindow):
             landscape_rgb,
             film_type=self._default_params.film_type,
         )
-        if self._strip_show_positive:
+        if self._effective_strip_show_positive():
             base_params = RenderParams(
                 film_type=self._default_params.film_type,
                 ir_dust_removal=False,
@@ -3695,7 +4267,7 @@ class CoolscanMainWindow(QMainWindow):
             return
         disp = self._strip_base_disp_u8.copy()
         applied_any = False
-        if self._strip_show_positive:
+        if self._effective_strip_show_positive():
             h_px, w_px = disp.shape[:2]
             strip_len = max(1.0, float(self._raw_strip_result.h_mm))
             strip_h = max(1.0, float(self._strip_height_mm))
@@ -3790,14 +4362,23 @@ class CoolscanMainWindow(QMainWindow):
     # --- High-Res Frame Scanning ---
 
     def _gather_scan_cfg(self) -> dict:
-        ms_val = int(self._combo_multisampling.currentData() or 1) if self._combo_multisampling.isEnabled() else 1
+        dual_exp = bool(self._chk_dual_exposure.isChecked())
+        ms_val = (
+            1
+            if dual_exp
+            else (int(self._combo_multisampling.currentData() or 1) if self._combo_multisampling.isEnabled() else 1)
+        )
         return {
             "dpi": int(self._combo_dpi.currentData()),
             "bit_depth": int(self._combo_depth.currentData()),
             "include_ir": self._chk_ir_scan.isChecked(),
             "autofocus": self._chk_af.isChecked(),
+            "use_frame_ae": bool(self._chk_frame_ae.isChecked()),
+            "film_type": self._active_film_type(),
             "multisampling": ms_val,
             "lock_exposure": bool(self._is_strip_color_locked() and self._raw_strip_result is not None),
+            "dual_exposure": dual_exp,
+            "dual_exposure_ev": float(self._combo_dual_ev.currentData() or 1.5),
         }
 
     def _validate_frame_lengths(self, targets: list[FrameBox]) -> bool:
@@ -3826,11 +4407,16 @@ class CoolscanMainWindow(QMainWindow):
             return
         self._last_task_is_batch = False
         self._log(f"선택 프레임 F{box.index} 빠른 프리뷰 시작 (미저장 · {box.y_mm:.1f}~{box.end_mm():.1f}mm)...")
-        self._start_worker(
-            "preview_frame",
-            frames=[box],
-            cfg={"lock_exposure": bool(self._is_strip_color_locked() and self._raw_strip_result is not None)},
-        )
+        prev_cfg: dict[str, Any] = {
+            "lock_exposure": bool(self._is_strip_color_locked() and self._raw_strip_result is not None),
+        }
+        use_frame_ae = bool(self._chk_frame_ae.isChecked()) if hasattr(self, "_chk_frame_ae") else True
+        film_type = self._active_film_type()
+        if not use_frame_ae and not prev_cfg["lock_exposure"]:
+            prev_cfg["use_frame_ae"] = False
+        if film_type != "color_negative":
+            prev_cfg["film_type"] = film_type
+        self._start_worker("preview_frame", frames=[box], cfg=prev_cfg)
 
     def _on_scan_single_clicked(self) -> None:
         idx = self._strip_canvas.selected_idx
@@ -3921,6 +4507,26 @@ class CoolscanMainWindow(QMainWindow):
                 self._log(
                     f"[주의] F{frame_index} 파노라마 이음매 정합 신뢰도가 낮아 기계적 폴백 위치가 적용되었습니다."
                 )
+        if getattr(res, "dual_exposure", False):
+            ev_val = float(getattr(res, "dual_exposure_ev", 0.0) or 0.0)
+            de_info = getattr(res, "dual_exposure_info", None)
+            detail = ""
+            if isinstance(de_info, dict):
+                parts: list[str] = []
+                if any(k in de_info for k in ("dx_px", "dy_px", "dx", "dy")):
+                    dx_v = float(de_info.get("dx_px", de_info.get("dx", 0.0)) or 0.0)
+                    dy_v = float(de_info.get("dy_px", de_info.get("dy", 0.0)) or 0.0)
+                    parts.append(f"정렬 dx={dx_v:+.2f}, dy={dy_v:+.2f} px")
+                k_eff = de_info.get("k_eff")
+                if isinstance(k_eff, (list, tuple)) and len(k_eff) >= 3:
+                    parts.append(
+                        f"게인 k_eff=({float(k_eff[0]):.2f}, {float(k_eff[1]):.2f}, {float(k_eff[2]):.2f})"
+                    )
+                elif isinstance(k_eff, (int, float)):
+                    parts.append(f"게인 k_eff={float(k_eff):.2f}")
+                if parts:
+                    detail = f" ({' · '.join(parts)})"
+            self._log(f"F{frame_index} 듀얼 노출 (+{ev_val:.1f} EV) 2-Pass 병합 완료{detail}")
 
         if self._chk_auto_save.isChecked() and not self._close_pending:
             if not self._export_worker.isRunning():
@@ -3983,8 +4589,9 @@ class CoolscanMainWindow(QMainWindow):
                 self._increment_sequential_start_num(inc)
 
         if action == "eject" and ok:
-            self._last_film_ready = False
-            self._clear_film_session_state()
+            if not self._is_ma21_adapter():
+                self._last_film_ready = False
+                self._clear_film_session_state()
 
         if not self._close_pending and self._enable_film_watch and not self._poll_timer.isActive():
             self._poll_timer.start()
@@ -3992,7 +4599,12 @@ class CoolscanMainWindow(QMainWindow):
         if action == "diagnostics" and ok and self._pending_auto_preview:
             self._pending_auto_preview = False
             is_ls9000 = self._scanner_model_key(self._active_scanner()) == "LS-9000"
-            ov_desc = "홀더 전체 자동 프리뷰 시작" if is_ls9000 else "통스트립 자동 프리뷰 시작 (100 DPI)"
+            if self._is_ma21_adapter():
+                ov_desc = "MA-21 슬라이드 자동 프리뷰 시작"
+            elif is_ls9000:
+                ov_desc = "홀더 전체 자동 프리뷰 시작"
+            else:
+                ov_desc = "통스트립 자동 프리뷰 시작 (100 DPI)"
             self._log(f"[자동 감지] {self._active_adapter_label()} 필름 인식 → {ov_desc}")
             self._on_scan_strip_clicked()
             return
@@ -4000,6 +4612,9 @@ class CoolscanMainWindow(QMainWindow):
         if action == "diagnostics" and not ok and self._silent_diag_failure:
             self._silent_diag_failure = False
             if isinstance(error, TransportError) and error.is_disconnected:
+                self._connected_product = ""
+                self._connected_adapter = ""
+                self._sync_ma21_ui(auto_apply_preset=False)
                 self._set_status_indicator("미연결", "#64748b", "스캐너 대기 중")
                 self._lbl_progress.setText("대기 중 (스캐너 미연결)")
             else:
@@ -4026,7 +4641,7 @@ class CoolscanMainWindow(QMainWindow):
             if was_batch or self._combo_dev_frame.count() != len(self._scanned_frames):
                 self._refresh_dev_frame_combo()
             self._tabs.setCurrentIndex(1)
-            if was_batch and self._chk_auto_eject.isChecked():
+            if was_batch and self._chk_auto_eject.isChecked() and not self._is_ma21_adapter():
                 self._log(f"[자동 배출] 일괄 스캔 완료 → {self._active_adapter_label()} 필름 배출 시작")
                 self._start_worker("eject")
 
@@ -4083,6 +4698,7 @@ class CoolscanMainWindow(QMainWindow):
             self._cmy_y = int(p.cmy_y)
             self._cmy_d = int(p.cmy_d)
             self._last_film_type = p.film_type
+            self._sync_film_type_ui(p.film_type)
             self._refresh_slider_labels()
             self._refresh_noritsu_readout()
         finally:
@@ -4196,9 +4812,15 @@ class CoolscanMainWindow(QMainWindow):
                     self._chk_ir_remove.setChecked(True)
                     self._chk_ir_scan.setChecked(True)
                     self._log("[안내] 컬러/슬라이드 선택 → 스캔 IR 채널 및 IR 먼지 복구를 자동으로 켰습니다.")
+                if _is_positive_film(new_type):
+                    self._saved_frame_ae = False
+                elif _is_positive_film(prev_type):
+                    self._saved_frame_ae = True
         finally:
             self._updating_controls = False
 
+        self._update_frame_ae_ui()
+        self._sync_film_type_ui(new_type)
         self._on_dev_param_changed()
         self._render_strip_overview()
 
@@ -4281,6 +4903,7 @@ class CoolscanMainWindow(QMainWindow):
         disp_u8: np.ndarray,
         ir_state_label: str,
         is_grayscale: bool,
+        icc_applied: bool = True,
     ) -> None:
         self._histogram.set_image(disp_u8, is_grayscale=is_grayscale)
         orig_w, orig_h = res.height_px, res.width_px
@@ -4290,11 +4913,19 @@ class CoolscanMainWindow(QMainWindow):
         self._last_dev_pixmap = _np_to_pixmap(disp_u8)
         self._apply_dev_preview_pixmap()
         ms_tag = f" · {res.multisampling}x" if getattr(res, "multisampling", 1) > 1 else ""
+        dual_tag = (
+            f" · 듀얼 노출 (+{float(getattr(res, 'dual_exposure_ev', 0.0) or 0.0):.1f} EV)"
+            if getattr(res, "dual_exposure", False)
+            else ""
+        )
         pano_tag = f" · 파노라마 {res.tile_count}타일" if getattr(res, "tile_count", 1) > 1 else ""
         lock_tag = " · 스트립 컬러,노출 잠금" if params.locked_calibration is not None else ""
         preview_tag = " · [빠른 프리뷰 · 미저장]" if fidx in self._preview_only_frames else ""
+        icc_path = getattr(params, "icc_profile_path", None) if icc_applied else None
+        icc_space = getattr(params, "icc_output_space", None) or "sRGB"
+        icc_tag = f" · ICC ({Path(str(icc_path)).name} -> {icc_space})" if icc_path else ""
         self._lbl_dev_meta.setText(
-            f"F{fidx} · {orig_w}x{orig_h} px · {res.dpi} DPI · {res.bit_depth}-bit{ms_tag}{pano_tag} · {ir_state_label}{lock_tag}{preview_tag}"
+            f"F{fidx} · {orig_w}x{orig_h} px · {res.dpi} DPI · {res.bit_depth}-bit{ms_tag}{dual_tag}{pano_tag} · {ir_state_label}{lock_tag}{icc_tag}{preview_tag}"
         )
         self._lbl_dev_meta.setToolTip(self._lbl_dev_meta.text())
         if ">22%" in ir_state_label:
@@ -4348,6 +4979,7 @@ class CoolscanMainWindow(QMainWindow):
             return
 
         res = self._scanned_frames[fidx]
+        icc_applied = (result.get("mode", 0) == 0) and (not bool(result.get("compare_orig", False)))
         self._apply_preview_display(
             fidx=fidx,
             res=res,
@@ -4355,6 +4987,7 @@ class CoolscanMainWindow(QMainWindow):
             disp_u8=result["disp_u8"],
             ir_state_label=result["ir_label"],
             is_grayscale=bool(result["is_grayscale"]),
+            icc_applied=icc_applied,
         )
 
     def _update_develop_preview(self) -> None:
@@ -4432,8 +5065,9 @@ class CoolscanMainWindow(QMainWindow):
                 res=res,
                 params=params,
                 disp_u8=disp_u8,
-                ir_state_label="원본 네거티브",
+                ir_state_label="원본 포지티브" if _is_positive_film(params.film_type) else "원본 네거티브",
                 is_grayscale=False,
+                icc_applied=False,
             )
             return
 
@@ -4461,6 +5095,7 @@ class CoolscanMainWindow(QMainWindow):
                 disp_u8=disp_u8,
                 ir_state_label="IR 보정 OFF (원본 IR)",
                 is_grayscale=True,
+                icc_applied=False,
             )
             return
 
@@ -4475,6 +5110,7 @@ class CoolscanMainWindow(QMainWindow):
                 disp_u8=disp_u8,
                 ir_state_label="IR 마스크 (생략: bw_negative)",
                 is_grayscale=True,
+                icc_applied=False,
             )
             return
 
@@ -4496,6 +5132,7 @@ class CoolscanMainWindow(QMainWindow):
                 disp_u8=disp_u8,
                 ir_state_label=ir_label,
                 is_grayscale=True,
+                icc_applied=False,
             )
             return
 
@@ -4537,13 +5174,60 @@ class CoolscanMainWindow(QMainWindow):
         self._refresh_frame_list(update_overlays=True)
         self._log("현재 보정 파라미터를 모든 프레임에 일괄 적용했습니다.")
 
+    def _on_reset_sliders(self) -> None:
+        """Reset ONLY the 8 develop sliders on the active frame (or default params), preserving all other settings."""
+        self._preview_debounce_timer.stop()
+        base = RenderParams()
+        fidx = self._combo_dev_frame.currentData()
+        cur = self._frame_params.get(fidx, self._default_params) if fidx is not None else self._default_params
+        updated = replace(
+            cur,
+            exposure_ev=base.exposure_ev,
+            contrast=base.contrast,
+            black_clip_pct=base.black_clip_pct,
+            white_clip_pct=base.white_clip_pct,
+            temperature=base.temperature,
+            tint=base.tint,
+            saturation=base.saturation,
+            sharpness=base.sharpness,
+        )
+        if fidx is not None:
+            self._frame_params[fidx] = updated
+        else:
+            self._default_params = updated
+        self._updating_controls = True
+        try:
+            self._sld_ev.setValue(int(round(updated.exposure_ev * 100)))
+            self._sld_con.setValue(int(round(updated.contrast * 100)))
+            self._sld_bclip.setValue(int(round(updated.black_clip_pct * 10)))
+            self._sld_wclip.setValue(int(round(updated.white_clip_pct * 10)))
+            self._sld_temp.setValue(int(round(updated.temperature * 2.0)))
+            self._sld_tint.setValue(int(round(updated.tint * 2.0)))
+            self._sld_sat.setValue(int(round(updated.saturation * 100)))
+            self._sld_sharp.setValue(int(round(updated.sharpness * 100)))
+            self._refresh_slider_labels()
+        finally:
+            self._updating_controls = False
+        self._update_develop_preview()
+        self._refresh_frame_list(update_overlays=True)
+
     def _on_reset_params(self) -> None:
-        fresh = RenderParams()
+        self._preview_debounce_timer.stop()
+        cur_ft = self._active_film_type()
+        ir_default = cur_ft != "bw_negative"
+        fresh = RenderParams(
+            film_type=cur_ft,
+            ir_dust_removal=ir_default,
+            slide_auto_levels=(False if _is_positive_film(cur_ft) else RenderParams().slide_auto_levels),
+        )
         fidx = self._combo_dev_frame.currentData()
         if fidx is not None:
             self._frame_params[fidx] = fresh
         self._default_params = fresh
-        self._chk_ir_scan.setChecked(True)
+        self._last_film_type = cur_ft
+        self._chk_ir_scan.setChecked(ir_default)
+        self._saved_frame_ae = not _is_positive_film(cur_ft)
+        self._update_frame_ae_ui()
         self._sync_dev_controls_from_params(fresh)
         self._update_develop_preview()
         self._refresh_frame_list(update_overlays=False)
@@ -4668,6 +5352,24 @@ class CoolscanMainWindow(QMainWindow):
             s.setValue("app/af_default_v2", True)
         elif s.contains("scan/autofocus"):
             self._chk_af.setChecked(s.value("scan/autofocus", True, type=bool))
+        if s.contains("scan/dual_exposure"):
+            self._chk_dual_exposure.setChecked(s.value("scan/dual_exposure", False, type=bool))
+        if s.contains("scan/dual_exposure_ev"):
+            try:
+                saved_ev = float(s.value("scan/dual_exposure_ev", 1.5, type=float))
+            except Exception:
+                saved_ev = 1.5
+            ev_idx = next(
+                (
+                    i
+                    for i in range(self._combo_dual_ev.count())
+                    if abs(float(self._combo_dual_ev.itemData(i)) - saved_ev) < 1e-3
+                ),
+                0,
+            )
+            self._combo_dual_ev.setCurrentIndex(ev_idx)
+        self._combo_dual_ev.setEnabled(self._chk_dual_exposure.isChecked() and not self._is_busy)
+        self._update_multisampling_ui()
         if s.contains("app/auto_preview"):
             self._chk_auto_preview.setChecked(s.value("app/auto_preview", True, type=bool))
         if s.contains("app/auto_eject"):
@@ -4680,6 +5382,11 @@ class CoolscanMainWindow(QMainWindow):
             default_ir_rm = False if film_type == "bw_negative" else True
             ir_rm = s.value("develop/ir_dust_removal", default_ir_rm, type=bool)
             self._default_params = replace(self._default_params, film_type=film_type, ir_dust_removal=ir_rm)
+        default_frame_ae = not _is_positive_film(self._default_params.film_type)
+        if s.contains("scan/use_frame_ae"):
+            self._saved_frame_ae = bool(s.value("scan/use_frame_ae", default_frame_ae, type=bool))
+        else:
+            self._saved_frame_ae = bool(default_frame_ae)
 
         if not s.value("app/auto_y_cal_default_v2", False, type=bool):
             self._chk_auto_y_cal.setChecked(True)
@@ -4691,6 +5398,19 @@ class CoolscanMainWindow(QMainWindow):
             self._chk_prepend_lead.setChecked(s.value("strip/prepend_lead", False, type=bool))
         if s.contains("develop/lock_strip_color"):
             self._set_lock_strip_color_checked(s.value("develop/lock_strip_color", False, type=bool))
+        self._update_frame_ae_ui()
+        with QSignalBlocker(self._chk_slide_auto_levels):
+            self._chk_slide_auto_levels.setChecked(s.value("develop/slide_auto_levels", False, type=bool))
+        with QSignalBlocker(self._chk_icc_embed):
+            self._chk_icc_embed.setChecked(s.value("develop/icc_embed_profile", True, type=bool))
+        icc_space = s.value("develop/icc_output_space", type=str)
+        if icc_space:
+            si = self._combo_icc_space.findData(icc_space)
+            if si >= 0:
+                with QSignalBlocker(self._combo_icc_space):
+                    self._combo_icc_space.setCurrentIndex(si)
+        icc_path = s.value("develop/icc_profile_path", type=str)
+        self._set_icc_profile(icc_path if icc_path and Path(icc_path).is_file() else None, refresh=False)
         for key in s.allKeys():
             if key == self._Y_OFFSET_SCHEMA_KEY:
                 continue
@@ -4759,6 +5479,9 @@ class CoolscanMainWindow(QMainWindow):
         s.setValue("scan/multisampling", int(self._saved_multisampling))
         s.setValue("scan/include_ir", self._chk_ir_scan.isChecked())
         s.setValue("scan/autofocus", self._chk_af.isChecked())
+        s.setValue("scan/use_frame_ae", bool(self._saved_frame_ae))
+        s.setValue("scan/dual_exposure", self._chk_dual_exposure.isChecked())
+        s.setValue("scan/dual_exposure_ev", float(self._combo_dual_ev.currentData() or 1.5))
         s.setValue("app/auto_preview", self._chk_auto_preview.isChecked())
         s.setValue("app/auto_eject", self._chk_auto_eject.isChecked())
         s.setValue("app/sound_alert", self._chk_sound_alert.isChecked())
@@ -4766,12 +5489,17 @@ class CoolscanMainWindow(QMainWindow):
         s.setValue("develop/film_type", str(self._combo_film_type.currentData()))
         s.setValue("develop/ir_dust_removal", self._chk_ir_remove.isChecked())
         s.setValue("develop/lock_strip_color", self._chk_lock_strip_color.isChecked())
+        s.setValue("develop/slide_auto_levels", self._chk_slide_auto_levels.isChecked())
+        s.setValue("develop/icc_profile_path", self._icc_profile_path or "")
+        s.setValue("develop/icc_output_space", str(self._combo_icc_space.currentData() or "sRGB"))
+        s.setValue("develop/icc_embed_profile", self._chk_icc_embed.isChecked())
 
-        s.setValue("strip/panorama_mode", self._is_panorama_mode_enabled())
-        s.setValue("strip/frame_count", len(self._strip_canvas.frames))
-        s.setValue("strip/offset", float(self._spin_offset.value()))
-        s.setValue("strip/pitch", float(self._spin_pitch.value()))
-        s.setValue("strip/flen", float(self._spin_flen.value()))
+        if not self._is_ma21_adapter():
+            s.setValue("strip/panorama_mode", self._is_panorama_mode_enabled())
+            s.setValue("strip/frame_count", len(self._strip_canvas.frames))
+            s.setValue("strip/offset", float(self._spin_offset.value()))
+            s.setValue("strip/pitch", float(self._spin_pitch.value()))
+            s.setValue("strip/flen", float(self._spin_flen.value()))
         s.setValue("strip/auto_y_calibrate", self._chk_auto_y_cal.isChecked())
         s.setValue("strip/prepend_lead", self._chk_prepend_lead.isChecked())
         s.setValue(self._Y_OFFSET_SCHEMA_KEY, self._Y_OFFSET_SCHEMA_VERSION)

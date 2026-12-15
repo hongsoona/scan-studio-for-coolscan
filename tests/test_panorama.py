@@ -1934,22 +1934,36 @@ class TestPanoramaPipeline(unittest.TestCase):
         self.assertGreater(t16_mm, 70.0)
         self.assertAlmostEqual(t16.height_px / t16.h_mm, px_per_mm, places=3)
 
-        # Short trailing empty (< 10 mm) or all-empty strip must NOT be trimmed
+        # Short trailing empty (< 3.0 mm) or all-empty strip must NOT be trimmed; >= 3.0 mm trims to pad_mm=1.5
         short_rgb = np.full((n_y, n_x, 3), 0, dtype=np.uint8)
-        short_rgb[: n_y - int(round(6.0 * px_per_mm))] = 110
+        short_rgb[: n_y - int(round(2.0 * px_per_mm))] = 110
         res_short = ScanResult(
             rgb=short_rgb, ir=None, dpi=97, bit_depth=8, width_px=n_x, height_px=n_y,
             x_mm=0.0, y_mm=0.0, w_mm=25.06, h_mm=orig_h_mm,
         )
-        unchanged, trim0 = CoolscanMainWindow._trim_strip_trailing_empty(res_short, pad_mm=4.0)
+        unchanged, trim0 = CoolscanMainWindow._trim_strip_trailing_empty(res_short)
         self.assertEqual(trim0, 0.0)
         self.assertEqual(unchanged.height_px, n_y)
+
+        # 6-cut full strip ending at ~227.5 mm (4.5 mm trailing empty >= 3.0 mm) trims to ~229.0 mm (pad_mm=1.5)
+        full6_rgb = np.zeros((n_y, n_x, 3), dtype=np.uint8)
+        full6_rows = int(round(227.5 * px_per_mm))
+        full6_rgb[:full6_rows] = 110
+        res_full6 = ScanResult(
+            rgb=full6_rgb, ir=None, dpi=97, bit_depth=8, width_px=n_x, height_px=n_y,
+            x_mm=0.0, y_mm=0.0, w_mm=25.06, h_mm=orig_h_mm,
+        )
+        trimmed6, trim6_mm = CoolscanMainWindow._trim_strip_trailing_empty(res_full6)
+        self.assertGreater(trim6_mm, 2.0)
+        self.assertAlmostEqual(trimmed6.y_mm, 0.0, places=6)
+        self.assertAlmostEqual(trimmed6.h_mm, 229.0, delta=0.6)
+        self.assertAlmostEqual(trimmed6.height_px / trimmed6.h_mm, px_per_mm, places=3)
 
         all_empty = ScanResult(
             rgb=np.zeros((n_y, n_x, 3), dtype=np.uint8), ir=None, dpi=97, bit_depth=8,
             width_px=n_x, height_px=n_y, x_mm=0.0, y_mm=0.0, w_mm=25.06, h_mm=orig_h_mm,
         )
-        _, trim_empty = CoolscanMainWindow._trim_strip_trailing_empty(all_empty, pad_mm=4.0)
+        _, trim_empty = CoolscanMainWindow._trim_strip_trailing_empty(all_empty)
         self.assertEqual(trim_empty, 0.0)
 
         # 2) _detect_strip_film_end_mm & dark-border frame auto-alignment on a synthetic 6-frame strip
@@ -1979,11 +1993,23 @@ class TestPanoramaPipeline(unittest.TestCase):
                 win._on_strip_ready(partial_res)
                 assert win._raw_strip_result is not None
                 self.assertAlmostEqual(win._raw_strip_result.y_mm, 0.0, places=6)
-                self.assertLess(win._strip_len_mm, 165.0)
+                self.assertAlmostEqual(win._strip_len_mm, 155.5, delta=1.5)
                 self.assertAlmostEqual(
                     win._raw_strip_result.height_px / win._raw_strip_result.h_mm, px_per_mm, places=3
                 )
                 self.assertIsNotNone(win._strip_locked_cal)
+
+                # 6-cut full strip (ending at ~227.5 mm) trims to ~229.0 mm and _apply_preset places all 6 full 37.84mm cuts
+                win._on_strip_ready(res_full6)
+                self.assertAlmostEqual(win._strip_len_mm, 229.0, delta=0.6)
+                win._apply_preset(6, reset_offset=False)
+                self.assertEqual(len(win._strip_canvas.frames), 6)
+                for fr in win._strip_canvas.frames:
+                    self.assertAlmostEqual(fr.length_mm, CoolscanScanner.MAX_SINGLE_PASS_MM, places=2)
+                self.assertLessEqual(
+                    win._strip_canvas.frames[-1].y_mm + win._strip_canvas.frames[-1].length_mm,
+                    win._strip_len_mm + 1e-6,
+                )
 
                 # 2b) Synthetic 6-frame color negative strip with realistic 1.6mm clear film base gaps (dark borders in positive)
                 true_start = 3.6
@@ -2046,35 +2072,38 @@ class TestPanoramaPipeline(unittest.TestCase):
         ).astype(np.uint16)
 
         for ft, raw in (("color_negative", neg_u16), ("slide_positive", slide_u16)):
-            p0 = RenderParams(film_type=ft, ir_dust_removal=False, sharpness=0.0, saturation=1.0)
+            # color_negative applies an internal 0.92 damping factor (eff_sat = saturation * 0.92);
+            # choose sat_neutral so eff_sat == 1.0 to verify exact channel independence of CMY gains.
+            sat_neutral = 1.0 / 0.92 if ft == "color_negative" else 1.0
+            p0 = RenderParams(film_type=ft, ir_dust_removal=False, sharpness=0.0, saturation=sat_neutral)
             ref = _develop_to_pos_f32(raw, p0)
             assert ref is not None
             mid = ref[4:-4, 4:-4]
 
-            p_c_pos = RenderParams(film_type=ft, ir_dust_removal=False, sharpness=0.0, saturation=1.0, cmy_c=6)
-            p_c_neg = RenderParams(film_type=ft, ir_dust_removal=False, sharpness=0.0, saturation=1.0, cmy_c=-6)
+            p_c_pos = RenderParams(film_type=ft, ir_dust_removal=False, sharpness=0.0, saturation=sat_neutral, cmy_c=6)
+            p_c_neg = RenderParams(film_type=ft, ir_dust_removal=False, sharpness=0.0, saturation=sat_neutral, cmy_c=-6)
             r_c_pos = _develop_to_pos_f32(raw, p_c_pos)
             r_c_neg = _develop_to_pos_f32(raw, p_c_neg)
             assert r_c_pos is not None and r_c_neg is not None
-            # +C lowers Red, -C raises Red; G/B unchanged when saturation=1.0
+            # +C lowers Red, -C raises Red; G/B unchanged when eff_sat=1.0
             self.assertLess(float(r_c_pos[4:-4, 4:-4, 0].mean()), float(mid[..., 0].mean()) - 0.03)
             self.assertGreater(float(r_c_neg[4:-4, 4:-4, 0].mean()), float(mid[..., 0].mean()) + 0.03)
             self.assertTrue(np.allclose(r_c_pos[4:-4, 4:-4, 1:], mid[..., 1:], atol=1e-4))
 
-            p_m_pos = RenderParams(film_type=ft, ir_dust_removal=False, sharpness=0.0, saturation=1.0, cmy_m=6)
+            p_m_pos = RenderParams(film_type=ft, ir_dust_removal=False, sharpness=0.0, saturation=sat_neutral, cmy_m=6)
             r_m_pos = _develop_to_pos_f32(raw, p_m_pos)
             assert r_m_pos is not None
             self.assertLess(float(r_m_pos[4:-4, 4:-4, 1].mean()), float(mid[..., 1].mean()) - 0.03)
             self.assertTrue(np.allclose(r_m_pos[4:-4, 4:-4, [0, 2]], mid[..., [0, 2]], atol=1e-4))
 
-            p_y_pos = RenderParams(film_type=ft, ir_dust_removal=False, sharpness=0.0, saturation=1.0, cmy_y=6)
+            p_y_pos = RenderParams(film_type=ft, ir_dust_removal=False, sharpness=0.0, saturation=sat_neutral, cmy_y=6)
             r_y_pos = _develop_to_pos_f32(raw, p_y_pos)
             assert r_y_pos is not None
             self.assertLess(float(r_y_pos[4:-4, 4:-4, 2].mean()), float(mid[..., 2].mean()) - 0.03)
             self.assertTrue(np.allclose(r_y_pos[4:-4, 4:-4, :2], mid[..., :2], atol=1e-4))
 
-            p_d_pos = RenderParams(film_type=ft, ir_dust_removal=False, sharpness=0.0, saturation=1.0, cmy_d=6)
-            p_d_neg = RenderParams(film_type=ft, ir_dust_removal=False, sharpness=0.0, saturation=1.0, cmy_d=-6)
+            p_d_pos = RenderParams(film_type=ft, ir_dust_removal=False, sharpness=0.0, saturation=sat_neutral, cmy_d=6)
+            p_d_neg = RenderParams(film_type=ft, ir_dust_removal=False, sharpness=0.0, saturation=sat_neutral, cmy_d=-6)
             r_d_pos = _develop_to_pos_f32(raw, p_d_pos)
             r_d_neg = _develop_to_pos_f32(raw, p_d_neg)
             assert r_d_pos is not None and r_d_neg is not None
@@ -4104,6 +4133,261 @@ class TestPanoramaPipeline(unittest.TestCase):
             self.assertAlmostEqual(g_asym[wid], asym_gains[wid], delta=0.06)
             ratio = float(cal_asym[..., ci].mean()) / float(scene_ref[..., ci].mean())
             self.assertAlmostEqual(ratio, 1.0, delta=0.02)
+
+    def test_ls5000_f6_base_limit_fallback_ov_diag_and_ls50_unchanged(self) -> None:
+        from unittest import mock
+
+        # 1) Constants: LS-5000 cap at 854 (<=856) while LS-50 stays 2500 unchanged
+        self.assertEqual(CoolscanScanner.LS5000_MAX_BASE_MUD, 854)
+        self.assertEqual(CoolscanScanner.LS50_MAX_BASE_MUD, 2500)
+
+        # 2) LS-5000 F6 (hw_y=30877): bd_starts[0] <= 856 (0), monotonic 7-MUD multiples, last slot covers 30877
+        ranges_5000 = CoolscanScanner._build_ls50_frame_table(
+            30877, 6, 6000, max_base_mud=CoolscanScanner.LS5000_MAX_BASE_MUD
+        )
+        starts_5000 = [a for a, _ in ranges_5000]
+        self.assertEqual(len(ranges_5000), 6)
+        self.assertEqual(starts_5000[0], 0)
+        self.assertLessEqual(starts_5000[0], 856)
+        for i in range(1, 5):
+            self.assertEqual(starts_5000[i] % 7, 0)
+            self.assertGreater(starts_5000[i], starts_5000[i - 1])
+        self.assertGreater(starts_5000[5], starts_5000[4])
+        self.assertEqual(starts_5000[5], 30877)
+        self.assertLessEqual(ranges_5000[5][0], 30877)
+        self.assertGreaterEqual(ranges_5000[5][1], 30877)
+
+        # 3) LS-50 regression: hw_y=30877 keeps exact uniform table [877, 6877, 12877, 18877, 24877, 30877]
+        ranges_50 = CoolscanScanner._build_ls50_frame_table(30877, 6, 6000)
+        self.assertEqual([a for a, _ in ranges_50], [877, 6877, 12877, 18877, 24877, 30877])
+
+        # 4) Mocked LS-5000 _apply_tile_transport_boundaries fallback when 0x88 or 0x8F rejects oversized non-uniform table
+        class _RejectOversizedTransport(_MockCoolscanTransport):
+            def __init__(self, reject_dtc: int) -> None:
+                super().__init__("LS-5000 ED")
+                self._reject_dtc = reject_dtc
+                self._last_was_oversized = False
+
+            def execute_cdb(
+                self,
+                cdb: bytes,
+                direction: int = ScannerTransport.DIR_NONE,
+                data_out: bytes = b"",
+                alloc_len: int = 0,
+                chunk_size: int = 65536,
+            ) -> tuple[bytes, SenseInfo]:
+                if cdb[0] == 0x2A and cdb[2] == 0x88 and len(data_out) >= 4:
+                    n_f = data_out[2]
+                    spans = []
+                    for i in range(n_f):
+                        off = 4 + i * 16
+                        if off + 16 <= len(data_out):
+                            _, _, y0, y1 = struct.unpack(">IIII", data_out[off : off + 16])
+                            spans.append(y1 - y0 + 1)
+                    self._last_was_oversized = any(sp > 6000 for sp in spans)
+                    if self._reject_dtc == 0x88 and self._last_was_oversized:
+                        return b"", decode_sense(b"\x02\x05\x24\x00")
+                if cdb[0] == 0x2A and cdb[2] == 0x8F and self._reject_dtc == 0x8F and self._last_was_oversized:
+                    return b"", decode_sense(b"\x02\x05\x24\x00")
+                return super().execute_cdb(
+                    cdb, direction=direction, data_out=data_out, alloc_len=alloc_len, chunk_size=chunk_size
+                )
+
+        expected_fb = [854, 6854, 12854, 18854, 24854, 30854]
+        for reject_dtc in (0x88, 0x8F):
+            tm_fb = _RejectOversizedTransport(reject_dtc=reject_dtc)
+            sc_fb = CoolscanScanner(transport=tm_fb)
+            starts_fb = sc_fb._apply_tile_transport_boundaries(30877, 5959)
+            self.assertEqual(starts_fb, expected_fb, f"fallback failed for reject_dtc=0x{reject_dtc:02X}")
+            self.assertLessEqual(starts_fb[0], 856)
+            self.assertLessEqual(starts_fb[5], 30877)
+            self.assertLess(30877 - starts_fb[5], 6000)
+
+        # 5) ls5000_frame_ov_diag logs raw_delta_mm & bd_starts_0 even when estimate_y_offset_from_probe returns None
+        tm_diag = _MockCoolscanTransport("LS-5000 ED")
+        sc_diag = CoolscanScanner(transport=tm_diag)
+        sc_diag._last_overview_result = ScanResult(
+            rgb=np.full((400, 96, 3), 12000, dtype=np.uint16),
+            ir=None, dpi=97, bit_depth=16, width_px=96, height_px=400,
+            x_mm=0.0, y_mm=0.0, w_mm=25.06, h_mm=232.0,
+        )
+        debug_events: list[tuple[str, dict]] = []
+        orig_log_debug = sc_diag._log_debug
+
+        def _capture_debug(tag: str, payload: dict) -> None:
+            debug_events.append((tag, dict(payload)))
+            orig_log_debug(tag, payload)
+
+        def _fake_est(**kw) -> tuple[Optional[float], float]:
+            if float(kw.get("min_confidence", 0.55)) <= 0.0:
+                return 1.35, 0.28
+            return None, 0.28
+
+        with mock.patch.object(sc_diag, "_log_debug", side_effect=_capture_debug), \
+                mock.patch("coolscan.scanner.estimate_y_offset_from_probe", side_effect=_fake_est):
+            sc_diag.scan_window(
+                0.53, 190.0, 24.0, 36.0, dpi=400, include_ir=False, skip_ae=True,
+                film_type="color_negative",
+            )
+
+        diag_payloads = [p for tag, p in debug_events if tag == "ls5000_frame_ov_diag"]
+        self.assertEqual(len(diag_payloads), 1)
+        dp = diag_payloads[0]
+        self.assertEqual(dp["implied_offset_mm"], "None")
+        self.assertEqual(dp["delta_mm"], "None")
+        self.assertNotEqual(dp["raw_delta_mm"], "None")
+        self.assertIsInstance(float(dp["raw_delta_mm"]), float)
+        self.assertIn("bd_starts_0", dp)
+        self.assertLessEqual(int(dp["bd_starts_0"]), 856)
+
+    def test_ls5000_slot6_y_corr_and_model_adapter_isolation(self) -> None:
+        import re
+        from unittest import mock
+        from coolscan.scanner import AdapterInfo
+
+        self.assertAlmostEqual(CoolscanScanner.LS5000_SLOT6_Y_CORR_MM, -0.52, places=6)
+
+        ma21_info = AdapterInfo(
+            raw_code="Mount", model="MA-21", description_ko="MA-21 슬라이드 마운트 어댑터", vpd_pages=[0x00, 0xC1]
+        )
+
+        def _run_scan(
+            product: str,
+            y_mm: float,
+            ma21: bool = False,
+        ) -> tuple[dict, int, int, list[int]]:
+            tm = _MockCoolscanTransport(product)
+            if product == "LS-9000 ED":
+                tm.summary = DeviceSummary(
+                    device_path="mock://LS-9000 ED",
+                    bus_type="firewire",
+                    vendor_id=0x04B0,
+                    product_id=0x4003,
+                    bcd_device=0x0102,
+                    model_name="LS-9000 ED",
+                    product_code="LS-9000 ED",
+                    max_packet_size=512,
+                )
+            sc = CoolscanScanner(transport=tm)
+            if ma21:
+                sc._adapter = ma21_info
+                self.assertTrue(sc.is_single_slide_adapter)
+            events: list[tuple[str, dict]] = []
+            orig_log = sc._log_debug
+
+            def _cap(tag: str, payload: dict) -> None:
+                events.append((tag, dict(payload)))
+                orig_log(tag, payload)
+
+            with mock.patch.object(sc, "_log_debug", side_effect=_cap):
+                sc.scan_window(
+                    0.53, y_mm, 24.0, 36.0, dpi=400, include_ir=False, skip_ae=True,
+                    film_type="color_negative",
+                )
+            sw_logs = [p for tag, p in events if tag == "scan_window"]
+            self.assertEqual(len(sw_logs), 1, product)
+            log_p = sw_logs[0]
+            # Parse target_y / hw_y / bd_starts from target_vs_hw_mud
+            m_t = re.search(r"target_y=(\d+),\s*hw_y=(\d+),.*bd_starts=(\[[^\]]+\])", log_p["target_vs_hw_mud"])
+            assert m_t is not None, log_p["target_vs_hw_mud"]
+            t_mud = int(m_t.group(1))
+            hw_mud = int(m_t.group(2))
+            bds = [int(v.strip()) for v in m_t.group(3).strip("[]").split(",") if v.strip()]
+            return log_p, t_mud, hw_mud, bds
+
+        def _uncorrected_target_mud(sc: CoolscanScanner, y_mm: float) -> int:
+            cal = max(0.0, y_mm * sc.y_scale() + sc.get_y_offset_mm() + sc._ls9000_holder_y_origin_mm())
+            return int(round(cal * sc.profile.mud / 25.4))
+
+        sc5000_ref = CoolscanScanner(transport=_MockCoolscanTransport("LS-5000 ED"))
+
+        # 1) LS-5000 + SA-21 F5 (y=151.95 mm, target_y < 30000): NOT applied
+        log_f5, t_f5, hw_f5, _ = _run_scan("LS-5000 ED", 151.95)
+        uncorr_f5 = _uncorrected_target_mud(sc5000_ref, 151.95)
+        self.assertLess(uncorr_f5, 30000)
+        self.assertEqual(log_f5["slot6_corr_mm"], "+0.00")
+        self.assertEqual(t_f5, uncorr_f5)
+        exp_hw_f5, _, _ = CoolscanScanner._encode_transport_origin(uncorr_f5)
+        self.assertEqual(hw_f5, exp_hw_f5)
+
+        # 2) LS-5000 + SA-21 F6 (y=189.85 mm, target_y >= 30000): -0.52 mm applied (~82 MUD reduction)
+        log_f6, t_f6, hw_f6, bds_f6 = _run_scan("LS-5000 ED", 189.85)
+        uncorr_f6 = _uncorrected_target_mud(sc5000_ref, 189.85)
+        self.assertGreaterEqual(uncorr_f6, 30000)
+        self.assertEqual(log_f6["slot6_corr_mm"], "-0.52")
+        self.assertEqual(t_f6 - uncorr_f6, -82)
+        uncorr_hw_f6, _, _ = CoolscanScanner._encode_transport_origin(uncorr_f6)
+        self.assertGreaterEqual(uncorr_hw_f6 - hw_f6, 80)
+        self.assertLessEqual(uncorr_hw_f6 - hw_f6, 84)
+        self.assertLessEqual(bds_f6[0], 854)
+
+        # 3) Boundary crossing: y=186.00 mm (uncorrected >= 30000 -> corrected < 30000) keeps valid 7-MUD aligned bd_starts
+        log_cross, t_cross, hw_cross, bds_cross = _run_scan("LS-5000 ED", 186.00)
+        uncorr_cross = _uncorrected_target_mud(sc5000_ref, 186.00)
+        self.assertGreaterEqual(uncorr_cross, 30000)
+        self.assertLess(t_cross, 30000)
+        self.assertEqual(log_cross["slot6_corr_mm"], "-0.52")
+        self.assertEqual(hw_cross % 7, 0)
+        self.assertLessEqual(bds_cross[0], 854)
+        for s in bds_cross[:-1]:
+            self.assertEqual(s % 7, 0)
+        self.assertEqual(bds_cross, sorted(bds_cross))
+        self.assertIn(hw_cross, bds_cross)
+
+        # 4) Model & adapter isolation: LS-50, LS-4000, LS-9000, and LS-5000 + MA-21 must NOT apply LS5000_SLOT6_Y_CORR_MM
+        for product, ma21 in (
+            ("LS-50 ED", False),
+            ("LS-4000 ED", False),
+            ("LS-9000 ED", False),
+            ("LS-5000 ED", True),
+        ):
+            tm_ref = _MockCoolscanTransport(product)
+            sc_ref = CoolscanScanner(transport=tm_ref)
+            if ma21:
+                sc_ref._adapter = ma21_info
+            log_o, t_o, hw_o, _ = _run_scan(product, 189.85, ma21=ma21)
+            self.assertEqual(log_o["slot6_corr_mm"], "+0.00", f"{product} ma21={ma21}")
+            uncorr_o = _uncorrected_target_mud(sc_ref, 189.85)
+            self.assertEqual(t_o, uncorr_o, f"{product} ma21={ma21}")
+
+        # 5) _scan_panorama_tiled() on LS-5000 + SA-21: tile < 30000 untouched, tile >= 30000 corrected ONCE (never doubled)
+        tm_pano = _MockCoolscanTransport("LS-5000 ED")
+        sc_pano = CoolscanScanner(transport=tm_pano)
+        sc_pano._scan_panorama_tiled(
+            0.53, 160.0, 24.0, 65.0, dpi=400, include_ir=False, skip_ae=True,
+            film_type="color_negative",
+        )
+        # Extract unique per-tile SET WINDOW y_off values (wid==1, scan_kind 0x01)
+        tile_y_muds = [
+            w["y_off"]
+            for w in tm_pano.set_window_calls
+            if w["wid"] == 1 and w["scan_kind"] == 0x01
+        ]
+        self.assertGreaterEqual(len(tile_y_muds), 2)
+        from coolscan.panorama import choose_panorama_overlap_ratios, plan_panorama_tiles_mm
+
+        max_tile_h_mm = sc_pano.max_single_pass_mm
+        target_ov, min_ov = choose_panorama_overlap_ratios(65.0, max_tile_h_mm)
+        plans = plan_panorama_tiles_mm(
+            y_mm=160.0,
+            h_mm=65.0,
+            max_tile_h_mm=max_tile_h_mm,
+            target_overlap_ratio=target_ov,
+            min_overlap_ratio=min_ov,
+        )
+        # Ensure our 65mm strip spans both < 30000 and >= 30000 tiles!
+        uncorr_tiles = [_uncorrected_target_mud(sc_pano, p.req_y_mm) for p in plans]
+        self.assertTrue(any(u < 30000 for u in uncorr_tiles), uncorr_tiles)
+        self.assertTrue(any(u >= 30000 for u in uncorr_tiles), uncorr_tiles)
+        self.assertEqual(len(tile_y_muds), len(plans))
+        for tile_idx, (uncorr_tile, actual_y) in enumerate(zip(uncorr_tiles, tile_y_muds)):
+            uncorr_aligned = (uncorr_tile // 7) * 7
+            if uncorr_tile < 30000:
+                self.assertEqual(actual_y, uncorr_aligned, f"tile {tile_idx} <30000 must be uncorrected")
+            else:
+                delta = actual_y - uncorr_aligned
+                self.assertLessEqual(delta, -77, f"tile {tile_idx} >=30000 must apply -0.52mm correction")
+                self.assertGreaterEqual(delta, -91, f"tile {tile_idx} >=30000 must NOT double-apply correction")
 
 
 if __name__ == "__main__":
