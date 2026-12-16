@@ -4,7 +4,7 @@
 
 An independent open-source (`GPL-3.0-or-later`) Python (`PyQt5`) film scanning and development workflow application built to directly control hardware-verified **Nikon Coolscan V ED (`LS-50` · USB)**, **Coolscan 4000 ED (`LS-4000` · FireWire)**, **Super Coolscan 5000 ED (`LS-5000` · USB)**, and **Super Coolscan 9000 ED (`LS-9000` · FireWire)** scanners with **SA-21**, **MA-21**, and **LS-9000 film holders (`FH-869G` · `FH-869S` · `FH-869GR` · `FH-835S` · `FH-835M`)**.
 
-Without requiring legacy Nikon Scan drivers, it sends standard SCSI CDB and vendor control commands directly over Windows native `usbscan.sys` / `scsiscan.sys` and macOS `PyUSB` + `libusb-1.0` Raw SCSI over USB, referencing the SANE `coolscan3` protocol.
+Without requiring legacy Nikon Scan software or TWAIN layers, it sends standard SCSI CDB and vendor control commands directly over Windows standard kernel drivers (`usbscan.sys` / `scsiscan.sys`) and macOS `PyUSB` + `libusb-1.0` Raw SCSI over USB, referencing the SANE `coolscan3` protocol.
 
 ---
 
@@ -61,6 +61,11 @@ Without requiring legacy Nikon Scan drivers, it sends standard SCSI CDB and vend
 - **Film Adapters & Holders:**
   - **35mm Adapters:** **SA-21** (35mm automatic strip feeder, 2–6 frames / XPan 2–3 frames), **MA-21** (35mm single-slide mount adapter — automatic single-slide mode & manual eject)
   - **LS-9000 Holders (`SL-1` Motorized Tray):** **FH-869G** / **FH-869S** / **FH-869GR** (120/220 medium-format strips — 6×4.5 to 6×9, P27 7-cut, 612/617 panoramas), **FH-835S** (35mm 12-cut strip), **FH-835M** (35mm 5-slide mount)
+- **Driver Requirements (Windows vs. macOS):**
+  - **macOS (`LS-50` · `LS-5000` USB):** Truly driverless — `libusb-1.0.dylib` is bundled inside the `.app`, so plug in the USB cable and scan immediately.
+  - **Windows (`LS-50` · `LS-4000` · `LS-5000` · `LS-9000`):** Legacy Nikon Scan 4 software/TWAIN is not required, but the scanner **must appear without a yellow warning mark under Device Manager → `Imaging devices` bound to Windows' built-in `usbscan.sys` (USB) or `scsiscan.sys` (FireWire)** so `\\.\usbscan*` / `\\.\Scanner*` device paths are created.
+    - If your PC already has a working Nikon Scan / SilverFast 9 / signed `usbscan.sys` or `scsiscan.sys` INF setup, you can **share it directly without replacing drivers** (avoid running two scan apps simultaneously).
+    - On a fresh Windows PC showing a **yellow exclamation mark**, install the **SilverFast 9 free demo** or **VueScan trial** once to register signed kernel driver bindings (or manually install a 64-bit `usbscan.sys`/`scsiscan.sys` INF), then run Scan Studio for coolscan. *(Note: if Zadig or a newer VueScan build binds a USB scanner to `WinUSB` instead of `usbscan.sys`, `\\.\usbscan*` is not created and it will not be detected in the current version.)*
 
 ---
 
