@@ -4,7 +4,7 @@
 
 실기기 검증을 마친 **Coolscan V ED (LS-50 · USB)**, **Coolscan 4000 ED (LS-4000 · FireWire)**, **Super Coolscan 5000 ED (LS-5000 · USB)** 및 **Super Coolscan 9000 ED (LS-9000 · FireWire)** 필름 스캐너와 **SA-21** · **MA-21** / **LS-9000 필름 홀더 (`FH-869G` · `FH-869S` · `FH-869GR` · `FH-835S` · `FH-835M`)**를 직접 제어하기 위해 Python(PyQt5)으로 제작한 독립 오픈소스 스캔·현상 워크플로우 애플리케이션입니다.
 
-레거시 드라이버 의존성 없이 SANE `coolscan3` 프로토콜 참조를 바탕으로 Windows 네이티브 `usbscan.sys` / `scsiscan.sys` 및 macOS `PyUSB` + `libusb-1.0` Raw SCSI over USB 경로를 통해 표준 SCSI CDB 및 스캐너 제어 커맨드를 직접 전송합니다.
+구형 Nikon Scan 소프트웨어나 TWAIN 계층 없이 SANE `coolscan3` 프로토콜 참조를 바탕으로 Windows 표준 커널 드라이버(`usbscan.sys` / `scsiscan.sys`) 및 macOS `PyUSB` + `libusb-1.0` Raw SCSI over USB 경로를 통해 표준 SCSI CDB 및 스캐너 제어 커맨드를 직접 전송합니다.
 
 ---
 
@@ -66,6 +66,11 @@
 - **필름 어댑터 및 홀더:**
   - **35mm 어댑터:** **SA-21** (35mm 스트립 자동 급지, 2~6컷 / XPan 2~3컷), **MA-21** (35mm 단일 슬라이드 마운트 어댑터 — 자동 단일 슬라이드 모드 전환 및 수동 배출)
   - **LS-9000 홀더 (`SL-1` 전동 트레이):** **FH-869G** / **FH-869S** / **FH-869GR** (중형 120/220 스트립 — 6×4.5~6×9, P27 7컷, 612/617 파노라마), **FH-835S** (35mm 스트립 12컷), **FH-835M** (35mm 슬라이드 5컷)
+- **드라이버 요구사항 (OS별 차이):**
+  - **macOS (`LS-50` · `LS-5000` USB):** 별도 드라이버 설치가 전혀 필요 없습니다. `.app` 번들에 `libusb-1.0.dylib`가 내장되어 케이블만 연결하면 즉시 인식됩니다.
+  - **Windows (`LS-50` · `LS-4000` · `LS-5000` · `LS-9000`):** 구형 Nikon Scan 4 프로그램이나 TWAIN은 필요 없지만, **장치 관리자 → `이미징 장치`에 스캐너가 노란 느낌표 없이 Windows 기본 커널 드라이버(`usbscan.sys` 또는 `scsiscan.sys`)로 연결**되어 있어야 합니다(`\\.\usbscan*` / `\\.\Scanner*` 경로 필요).
+    - 이미 Nikon Scan / SilverFast 9 / 서명된 `usbscan.sys`·`scsiscan.sys` INF가 잡혀 있는 PC라면 **드라이버 교체 없이 그대로 공용**할 수 있습니다(동시 실행만 주의).
+    - 처음 연결한 새 Windows PC에서 장치 관리자에 **노란 느낌표**가 뜬다면, **SilverFast 9 무료 데모** 또는 **VueScan 체험판**을 1회 설치해 서명된 커널 드라이버 매핑을 등록하거나 기존 64비트 `usbscan.sys`/`scsiscan.sys` INF를 연결한 뒤 본 프로그램을 실행하세요. *(참고: Zadig이나 일부 최신 VueScan이 USB 스캐너를 `WinUSB` 드라이버로 바인딩한 경우 `\\.\usbscan*` 경로가 생성되지 않아 현재 버전에서는 인식되지 않을 수 있습니다.)*
 
 ---
 
