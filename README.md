@@ -45,6 +45,9 @@
   - 컬러 네거티브(C-41), 흑백 네거티브(B&W), 슬라이드(Positive) 현상과 노출·대비·암/명부 클립·색온도·틴트·채도(전 필름 기본값 `1.00`, C-41 내부 `0.92` 색감 보정 분리 적용)·선명도·회전/좌우반전·실시간 히스토그램을 지원하며, 프레임 상하단 미노광 여백(`>4%`, 최대 `12%`) 자동 제외로 동일 스트립 내 톤 커브 일관성을 유지합니다. Tab 2에 8개 현상 슬라이더만 초기화하는 **`슬라이더 초기화`**, 선택된 필름 종류를 유지하는 **`보정값 초기화`**, 그리고 적용 중인 IT8 ICC 프로파일 메타 표시를 제공합니다.
   - 비동기 `1400px` 프리뷰 워커(`결과 / 원본 네거티브 / IR 먼지 마스크`, 100% 등배, 원본 비교, 원본 픽셀 좌표 표시)로 UI 멈춤 없이 보정 결과를 확인할 수 있습니다.
   - 스캔과 분리된 FIFO 백그라운드 저장 워커(`ExportWorker`)로 `16-bit TIFF` / `고화질 JPEG(화질 1~100%)`을 즉시 저장하며, **스캔 완료 시 실제 성공 스캔 장수만큼 파일명 시작 번호(Sequential No)를 자동 증가·저장**합니다(중단/부분 실패 시 성공 컷만 반영, 덮어쓰기 방지 지원).
+  - **외부 현상용 `16-bit Linear Raw TIFF` 저장 포맷 (Negative Lab Pro / Darktable Negadoctor / ColorPerfect 등):**
+    - 저장 포맷에서 **`16-bit Linear Raw TIFF (NLP/외부 현상용)`**(`linear_tif`: 내부 현상을 생략하고 `<stem>_linear.tif` 단독 저장) 또는 **`16-bit Linear Raw TIFF + 확인용 JPG`**(`linear_both`: `<stem>_linear.tif` + 현상된 확인용 `<stem>.jpg` 동시 저장)를 선택할 수 있습니다.
+    - 반전·오렌지 마스크 제거·감마·톤 커브·색온도·선명도·ICC 변환 없이 스캐너 원시 Gamma 1.0 데이터를 무압축 16-bit RGB TIFF + DPI 메타데이터로 보존하며, `IR 먼지 제거(ICE)` ON 시 컬러 네거티브·슬라이드 모두 정상 픽셀은 원본과 **100% bit-identical**하게 유지한 채 먼지/스크래치 영역만 선형 16-bit 공간에서 복원합니다(흑백 필름 자동 우회). 지정한 회전/좌우 반전은 그대로 반영되며, `<stem>_linear.tif`에는 출력 ICC 프로파일을 임베드하지 않습니다(`linear_both`의 확인용 `.jpg`는 기존 ICC 임베드 규칙 유지).
 - **시뮬레이션 모드 내장:**
   - 실기기나 필름이 연결되지 않은 환경에서도 스트립 프리뷰, Y 오프셋 보정, 멀티샘플링, 현상 및 일괄 저장 파이프라인을 테스트할 수 있는 가상 스캐너 모드를 제공합니다.
 
@@ -150,7 +153,7 @@ scan-studio-for-coolscan/
 │   ├── usb_transport.py         # Windows usbscan.sys USB 벌크/패킷 전송 및 512B 패딩 처리
 │   ├── libusb_transport.py      # macOS/비Windows PyUSB + libusb-1.0 Raw SCSI over USB 전송
 │   ├── sense_codes.py           # SCSI Sense Key / ASC / ASCQ 디코더
-│   ├── processing.py            # 필름 현상, 스트립 잠금 보정, 16-bit ICC 변환/임베드, IR v3 먼지/스크래치 복원 및 Raw IR 덤프
+│   ├── processing.py            # 필름 현상, Linear Raw TIFF 준비, 스트립 잠금 보정, 16-bit ICC 변환/임베드, IR v3 복원 및 Raw IR 덤프
 │   ├── simulator.py             # 실기기 없는 환경용 스캐너 시뮬레이터
 │   └── gui/
 │       ├── __init__.py          # GUI 패키지 초기화
@@ -160,7 +163,8 @@ scan-studio-for-coolscan/
 │       └── histogram_widget.py  # 실시간 히스토그램 위젯
 ├── tests/
 │   ├── test_panorama.py         # LS-50 / LS-4000 / LS-5000 / LS-9000 모의 하드웨어 프로토콜, 파노라마 및 GUI 회귀 테스트
-│   └── test_ma21_hdr_it8.py     # MA-21 어댑터, 듀얼 노출(Dual Exposure), IT8.7/1 ICC 및 슬라이드/UX 회귀 테스트 (총 67종 테스트)
+│   ├── test_ma21_hdr_it8.py     # MA-21 어댑터, 듀얼 노출(Dual Exposure), IT8.7/1 ICC 및 슬라이드/UX 회귀 테스트
+│   └── test_linear_export.py    # 16-bit Linear Raw TIFF(linear_tif / linear_both), IR bit-identity 및 GUI/저장 회귀 테스트 (총 73종 테스트)
 └── logs/
     └── scan_debug.log           # SET WINDOW / SCAN / 모터 좌표 / IR 진단 텔레메트리 로그
 ```
