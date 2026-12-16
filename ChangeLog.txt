@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 ### Added / Fixed / Changed
+- **외부 현상용 `16-bit Linear Raw TIFF` 저장 포맷 (`linear_tif` · `linear_both`) 추가 (`coolscan/processing.py`, `coolscan/__init__.py`, `coolscan/gui/main_window.py`, `tests/test_linear_export.py`)**:
+  - 저장 포맷 드롭다운에 **`16-bit Linear Raw TIFF (NLP/외부 현상용)`**(`linear_tif`, 내부 현상 생략 후 `<stem>_linear.tif` 단독 저장)과 **`16-bit Linear Raw TIFF + 확인용 JPG`**(`linear_both`, `<stem>_linear.tif` + 현상 확인용 `<stem>.jpg` 동시 저장)를 추가했습니다(Negative Lab Pro, Darktable Negadoctor, ColorPerfect 등 외부 현상 워크플로우 지원).
+  - `prepare_linear_raw_frame()`으로 반전·오렌지 마스크 제거·감마·톤 커브·색온도·선명도·ICC 변환 없이 Gamma 1.0 무압축 16-bit RGB TIFF + DPI 메타데이터를 보존하고 회전/좌우 반전을 현상 프리뷰와 동일하게 적용하며, `<stem>_linear.tif`에는 출력 ICC 태그(`34675`)를 임베드하지 않습니다(`linear_both`의 확인용 `.jpg`는 기존 ICC 임베드 유지).
+  - 컬러 네거티브·슬라이드에서 IR 먼지 제거 활성화 시 정상 픽셀(`mask == 0`)은 원본과 100% bit-identical하게 유지하면서 먼지/스크래치 영역만 선형 16-bit RGB로 복원하며(흑백·IR OFF·IR 미포함 시 자동 우회), 덮어쓰기 방지 파일명 충돌 검사(`_linear.tif` / `.jpg`) 및 전용 회귀 테스트 6종(`tests/test_linear_export.py`, 전체 총 73종 테스트)을 추가했습니다.
 - **MA-21 단일 슬라이드 마운트 어댑터 지원 (`coolscan/scanner.py`, `coolscan/simulator.py`, `coolscan/gui/main_window.py`)**:
   - `MA-21` 장착 자동 감지(`is_single_slide_adapter`) 및 전용 단일 슬라이드 워크플로우를 추가했습니다: `37.84 × 25.06 mm` 프리뷰 후 중앙 정렬 `36.0 × 24.0 mm` 초기 프레임을 자동 생성하고 `0x88`/`0x8F` 스트립 이송 테이블을 생략합니다.
   - 수동 배출 구조에 맞춰 필름 배출 UI를 자동 숨김 처리하고, 스트립 전용 옵션(`프리뷰 시 자동 Y보정`, `선단 보강`, `파노라마 모드`, `슬롯 프리뷰`, `스트립 컬러,노출 잠금` 등)을 기존 사용자 설정을 보존한 채 자동 비활성화합니다.

@@ -657,16 +657,24 @@ def _export_scan_result(
     raw_rgb, raw_ir = _orient_scan_landscape(res)
     out_num = max(1, (start_num - 1) + frame_index)
     base_stem = f"{prefix}_F{out_num:02d}"
-    exts = []
-    if fmt in ("tif", "both"):
-        exts.append("tif")
-    if fmt in ("jpg", "both"):
-        exts.append("jpg")
+
+    def _candidate_names(s: str) -> list[str]:
+        if fmt == "tif":
+            return [f"{s}.tif"]
+        if fmt == "jpg":
+            return [f"{s}.jpg"]
+        if fmt == "both":
+            return [f"{s}.tif", f"{s}.jpg"]
+        if fmt == "linear_tif":
+            return [f"{s}_linear.tif"]
+        if fmt == "linear_both":
+            return [f"{s}_linear.tif", f"{s}.jpg"]
+        return []
 
     stem = base_stem
     if prevent_overwrite:
         suffix = 2
-        while any((out_dir / f"{stem}.{ext}").exists() for ext in exts):
+        while any((out_dir / fname).exists() for fname in _candidate_names(stem)):
             stem = f"{base_stem}_{suffix}"
             suffix += 1
 
@@ -674,7 +682,7 @@ def _export_scan_result(
     ir_mask: Optional[np.ndarray] = None
     ir_state: Optional[dict[str, Any]] = None
     if params.ir_dust_removal and raw_ir is not None and params.film_type != "bw_negative":
-        need_rgb = _is_positive_film(params.film_type)
+        need_rgb = _is_positive_film(params.film_type) or fmt in ("linear_tif", "linear_both")
         work_rgb, ir_mask, ir_state = remove_dust_ir_density(
             raw_rgb,
             raw_ir,
@@ -760,6 +768,32 @@ def _export_scan_result(
         save_image(img8, str(jpg_path), dpi=res.dpi, jpeg_quality=jpeg_quality, **icc_kw)
         del img8
         saved_files.append(jpg_path.name)
+    elif fmt in ("linear_tif", "linear_both"):
+        from ..processing import prepare_linear_raw_frame
+
+        linear16 = prepare_linear_raw_frame(
+            work_rgb,
+            rotation_deg=params.rotation_deg,
+            flip_horizontal=params.flip_horizontal,
+        )
+        lin_path = out_dir / f"{stem}_linear.tif"
+        save_image(linear16, str(lin_path), dpi=res.dpi, icc_profile=None)
+        del linear16
+        saved_files.append(lin_path.name)
+        if fmt == "linear_both":
+            img8 = develop_film_frame(
+                work_rgb, params, raw_ir=None, output_16bit=False, dpi=res.dpi, ir_state=ir_state
+            )
+            if not dump_raw_ir:
+                ir_state = None
+                ir_mask = None
+            jpg_path = out_dir / f"{stem}.jpg"
+            save_image(img8, str(jpg_path), dpi=res.dpi, jpeg_quality=jpeg_quality, **icc_kw)
+            del img8
+            saved_files.append(jpg_path.name)
+        elif not dump_raw_ir:
+            ir_state = None
+            ir_mask = None
 
     if dump_raw_ir:
         scan_meta = {
@@ -2074,9 +2108,13 @@ class CoolscanMainWindow(QMainWindow):
         f_out.addRow("시작 번호:", self._spin_start_num)
 
         self._combo_format = QComboBox()
+        self._combo_format.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
+        self._combo_format.setMinimumContentsLength(18)
         self._combo_format.addItem("16-bit TIFF + 고화질 JPG", "both")
         self._combo_format.addItem("16-bit TIFF (.tif)", "tif")
         self._combo_format.addItem("고화질 JPEG (.jpg)", "jpg")
+        self._combo_format.addItem("16-bit Linear Raw TIFF (NLP/외부 현상용)", "linear_tif")
+        self._combo_format.addItem("16-bit Linear Raw TIFF + 확인용 JPG", "linear_both")
         self._combo_format.currentIndexChanged.connect(self._update_jpg_quality_enabled)
         f_out.addRow("저장 포맷:", self._combo_format)
 
@@ -5319,7 +5357,7 @@ class CoolscanMainWindow(QMainWindow):
 
     def _update_jpg_quality_enabled(self) -> None:
         fmt = str(self._combo_format.currentData())
-        self._spin_jpg_quality.setEnabled(fmt in ("jpg", "both"))
+        self._spin_jpg_quality.setEnabled(fmt in ("jpg", "both", "linear_both"))
 
     def _on_start_num_changed(self, val: int) -> None:
         self._settings.setValue("export/start_num", int(val))

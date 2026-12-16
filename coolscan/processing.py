@@ -2391,6 +2391,50 @@ def develop_film_frame_pair(
     return img16, img8
 
 
+def prepare_linear_raw_frame(
+    raw_rgb: np.ndarray,
+    rotation_deg: int = 0,
+    flip_horizontal: bool = False,
+) -> np.ndarray:
+    """Prepare a Gamma 1.0 linear 16-bit RGB frame for external development (e.g. NLP).
+
+    Preserves raw scanner values with zero inversion, orange-mask removal, gamma encoding,
+    Filmic LUT, exposure/contrast/WB/CMY/saturation/sharpening, or ICC conversion.
+    Applies rotation and horizontal flip in the exact same order and direction as
+    ``develop_film_frame()``.
+    """
+    arr = np.asarray(raw_rgb)
+    if arr.ndim == 2:
+        arr = np.repeat(arr[..., None], 3, axis=2)
+    elif arr.ndim == 3 and arr.shape[2] == 1:
+        arr = np.repeat(arr, 3, axis=2)
+    elif arr.ndim == 3 and arr.shape[2] > 3:
+        arr = arr[..., :3]
+    elif arr.ndim != 3 or arr.shape[2] != 3:
+        raise ValueError(f"Expected 2D or 3-channel RGB array, got shape {arr.shape}")
+
+    if arr.dtype == np.uint16:
+        out = arr
+    elif arr.dtype == np.uint8:
+        out = arr.astype(np.uint16) * np.uint16(257)
+    elif np.issubdtype(arr.dtype, np.floating):
+        out = np.clip(np.rint(arr.astype(np.float64) * 65535.0), 0.0, 65535.0).astype(np.uint16)
+    else:
+        out = np.clip(arr, 0, 65535).astype(np.uint16)
+
+    rot = (int(rotation_deg) % 360) // 90
+    if rot == 1:
+        out = np.rot90(out, k=3)
+    elif rot == 2:
+        out = np.rot90(out, k=2)
+    elif rot == 3:
+        out = np.rot90(out, k=1)
+    if flip_horizontal:
+        out = np.fliplr(out)
+
+    return np.ascontiguousarray(out)
+
+
 def _write_tiff_with_icc(rgb: np.ndarray, path: str, dpi: int, icc_profile: bytes) -> None:
     """Pure-struct uncompressed baseline TIFF 6.0 (8/16-bit RGB) with DPI tags and ICCProfile tag 34675."""
     import struct
@@ -2482,8 +2526,21 @@ def save_image(
     dpi: int = 4000,
     jpeg_quality: int = 100,
     icc_profile: Optional[bytes] = None,
+    bit_depth: Optional[int] = None,
 ) -> None:
     """Save 8-bit/16-bit RGB array to TIFF or JPEG with Unicode path support (optional embedded ICC)."""
+    if bit_depth is not None:
+        bd = int(bit_depth)
+        if bd == 16 and rgb.dtype != np.uint16:
+            if rgb.dtype == np.uint8:
+                rgb = rgb.astype(np.uint16) * np.uint16(257)
+            else:
+                rgb = np.clip(rgb, 0, 65535).astype(np.uint16)
+        elif bd == 8 and rgb.dtype != np.uint8:
+            if rgb.dtype == np.uint16:
+                rgb = (rgb >> 8).astype(np.uint8)
+            else:
+                rgb = np.clip(rgb, 0, 255).astype(np.uint8)
     ext = path.lower().rsplit(".", 1)[-1] if "." in path else "tif"
     if icc_profile:
         if ext in ("tif", "tiff"):
