@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Scan Studio for coolscan (V ED / 5000 ED / 4000 ED / 9000 ED) cross-platform transport and scanning engine."""
 
-__version__ = "1.1.3"
+__version__ = "1.2.0"
 
 from .hdr_exposure import (
     DualExposureConfig,

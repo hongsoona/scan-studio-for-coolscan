@@ -47,7 +47,7 @@ VSVersionInfo(
           '040904B0',
           [
             StringStruct('CompanyName', 'presstheshutter'),
-            StringStruct('FileDescription', 'Scan Studio for coolscan (V ED / 4000 ED)'),
+            StringStruct('FileDescription', 'Scan Studio for coolscan (V ED / 4000 ED / 5000 ED / 9000 ED)'),
             StringStruct('FileVersion', '{v_dot}'),
             StringStruct('InternalName', 'ScanStudioForCoolscan'),
             StringStruct('LegalCopyright', 'Copyright (C) 2026 presstheshutter (GPL-3.0-or-later)'),

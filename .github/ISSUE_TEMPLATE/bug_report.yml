@@ -19,6 +19,7 @@ body:
         - Coolscan V ED (LS-50 · USB)
         - Coolscan 4000 ED (LS-4000 · FireWire)
         - Super Coolscan 5000 ED (LS-5000 · USB)
+        - Super Coolscan 9000 ED (LS-9000 · FireWire)
         - Simulation Mode
         - Other
     validations:
@@ -41,7 +42,7 @@ body:
     id: app_version
     attributes:
       label: App Version & Film Adapter / 앱 버전 및 어댑터
-      placeholder: "e.g. v1.1.0 / SA-21"
+      placeholder: "e.g. v1.2.0 / SA-21, MA-21, FH-869G"
     validations:
       required: true
 
