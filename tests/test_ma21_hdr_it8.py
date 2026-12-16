@@ -684,22 +684,42 @@ class TestDualExposurePhase2(unittest.TestCase):
         self.assertAlmostEqual(res_pano.dual_exposure_ev, 1.5, places=2)
         self.assertIsNotNone(res_pano.dual_exposure_info)
 
-        # 3) LS-9000 dual exposure respects 420_000 cap
+        # 3) LS-9000 dual exposure uses LS9000_MAX_DUAL_EXPOSURE (4,000,000) and skips Pass 2 at ceiling
         tm9 = _Ma21MockTransport("LS-9000 ED", adapter_vpd_code=b"Mount")
         sc9 = CoolscanScanner(transport=tm9)
         sc9.profile = ScannerProfile.for_model("LS-9000 ED")
         sc9._profile_loaded = True
-        sc9._cached_exposures = {1: 200_000, 2: 200_000, 3: 200_000}
+        sc9._cached_exposures = {1: 520_000, 2: 1_220_000, 3: 1_380_000}
         res9 = sc9.scan_window(
-            0.0, 2.0, 25.0, 20.0, dpi=400, include_ir=True, skip_ae=True,
+            0.0, 2.0, 25.0, 20.0, dpi=666, include_ir=True, skip_ae=True,
             dual_exposure=True, dual_exposure_ev=1.5,
         )
         self.assertEqual(len(tm9.scan_passes), 2)
         self.assertIn(9, tm9.scan_passes[0]["window_ids"])
         self.assertNotIn(9, tm9.scan_passes[1]["window_ids"])
-        self.assertEqual(tm9.scan_passes[1]["exposures"], {1: 420_000, 2: 420_000, 3: 420_000})
+        expected_9_hi = compute_high_pass_exposures(
+            {1: 520_000, 2: 1_220_000, 3: 1_380_000}, 1.5, max_exposure=CoolscanScanner.LS9000_MAX_DUAL_EXPOSURE
+        )
+        self.assertEqual(tm9.scan_passes[1]["exposures"], expected_9_hi)
+        self.assertGreater(tm9.scan_passes[1]["exposures"][3], 3_800_000)
         self.assertTrue(res9.dual_exposure)
+        self.assertAlmostEqual(res9.dual_exposure_ev, 1.5, places=2)
         self.assertIsNotNone(res9.ir)
+
+        # LS-9000 ceiling guard: if base exposures are already at LS9000_MAX_DUAL_EXPOSURE, skip Pass 2 cleanly
+        tm9.scan_passes.clear()
+        sc9._cached_exposures = {
+            1: CoolscanScanner.LS9000_MAX_DUAL_EXPOSURE,
+            2: CoolscanScanner.LS9000_MAX_DUAL_EXPOSURE,
+            3: CoolscanScanner.LS9000_MAX_DUAL_EXPOSURE,
+        }
+        res9_ceil = sc9.scan_window(
+            0.0, 2.0, 25.0, 20.0, dpi=666, include_ir=True, skip_ae=True,
+            dual_exposure=True, dual_exposure_ev=1.5,
+        )
+        self.assertEqual(len(tm9.scan_passes), 1)
+        self.assertFalse(res9_ceil.dual_exposure)
+        self.assertAlmostEqual(res9_ceil.dual_exposure_ev, 0.0, places=2)
 
         # 4) SimulatedCoolscanScanner(adapter_model="MA-21") end-to-end Dual Exposure
         sim = SimulatedCoolscanScanner(adapter_model="MA-21")
@@ -2735,6 +2755,112 @@ class TestIt8CalibrationPhase3(unittest.TestCase):
                 self.assertTrue(win._saved_frame_ae)
                 self.assertFalse(win._chk_frame_ae.isEnabled())
                 self.assertFalse(win._chk_frame_ae.isChecked())
+            finally:
+                _close_window_cleanly(win)
+
+    def test_ls9000_slide_fixed_exposures_fh835m_geometry_and_trim_guard(self) -> None:
+        # 1) LS-9000 + FH-835M uses centered X origin (984 MUD), 255mm span, and LS9000_SLIDE_FIXED_EXPOSURES
+        tm9 = _Ma21MockTransport("LS-9000 ED", adapter_vpd_code=b"Mount")
+        sc9 = CoolscanScanner(transport=tm9)
+        sc9.profile = ScannerProfile.for_model("LS-9000 ED")
+        sc9.profile.holder_vpd_page = 0x14
+        sc9.profile.max_x_mud = 5905
+        sc9.profile.max_y_mud = 40157
+        sc9.profile.slot_max_h_mud = 4032
+        sc9._profile_loaded = True
+        sc9._adapter = AdapterInfo(raw_code="35mm Mount Film", model="FH-835M", description_ko="FH-835M", holder_vpd_page=0x14)
+
+        self.assertEqual(sc9._ls9000_holder_x_origin_mud(), CoolscanScanner.LS9000_FH835M_X_ORIGIN_MUD)
+        self.assertAlmostEqual(sc9.strip_length_mm, 255.0, places=1)
+        self.assertAlmostEqual(sc9.max_x_mm, 37.50, delta=0.05)
+
+        res_sl = sc9.scan_window(
+            x_mm=0.5, y_mm=6.9, w_mm=36.5, h_mm=24.5, dpi=666, include_ir=True,
+            skip_ae=True, film_type="slide_positive", dual_exposure=True, dual_exposure_ev=1.5,
+        )
+        self.assertEqual(len(tm9.scan_passes), 2)
+        self.assertEqual(tm9.scan_passes[0]["exposures"], CoolscanScanner.LS9000_SLIDE_FIXED_EXPOSURES)
+        expected_hi = compute_high_pass_exposures(
+            CoolscanScanner.LS9000_SLIDE_FIXED_EXPOSURES, 1.5, max_exposure=CoolscanScanner.LS9000_MAX_DUAL_EXPOSURE
+        )
+        self.assertEqual(tm9.scan_passes[1]["exposures"], expected_hi)
+        self.assertEqual(res_sl.exposures, CoolscanScanner.LS9000_SLIDE_FIXED_EXPOSURES)
+        self.assertTrue(res_sl.dual_exposure)
+        self.assertAlmostEqual(res_sl.dual_exposure_ev, 1.5, places=2)
+        # Ensure X origin was applied in SET WINDOW (x_off >= 984 MUD)
+        sw_cmds = [d for op, _c, d in tm9.cdbs if op == 0x24 and len(d) >= 58]
+        self.assertGreaterEqual(len(sw_cmds), 3)
+        x_off_sent = struct.unpack_from(">I", sw_cmds[0], 14)[0]
+        self.assertGreaterEqual(x_off_sent, CoolscanScanner.LS9000_FH835M_X_ORIGIN_MUD)
+
+        # 2) LS-9000 _on_strip_ready skips aggressive 3mm/1.5mm trailing trim so empty FH-835M slots stay intact
+        with tempfile.TemporaryDirectory() as tmp:
+            ini_path = str(Path(tmp) / "ls9000_fh835m.ini")
+            win = CoolscanMainWindow(
+                initial_simulation=False,
+                auto_connect=False,
+                enable_film_watch=False,
+                settings=QSettings(ini_path, QSettings.IniFormat),
+            )
+            try:
+                _wait_window_ready(win)
+                win.real_scanner = sc9
+                win._connected_adapter = "FH-835M"
+                win._strip_len_mm = 255.0
+                win._strip_height_mm = 37.5
+                win._sync_ls9000_ui(auto_apply_holder_preset=True)
+                self.assertEqual(len(win._strip_canvas.frames), 5)
+                self.assertAlmostEqual(win._strip_canvas.frames[0].y_mm, 6.9, places=1)
+                self.assertAlmostEqual(win._strip_canvas.frames[1].y_mm - win._strip_canvas.frames[0].y_mm, 54.1, places=1)
+
+                # Build synthetic 255mm FH-835M overview where only Slot 1 has content and Slots 2..5 are bright/empty
+                ov_rgb = np.full((836, 122, 3), 65000, dtype=np.uint16)
+                ov_rgb[25:105, 10:112, :] = 18000
+                ov_res = ScanResult(
+                    rgb=ov_rgb, ir=None, dpi=83, bit_depth=16,
+                    width_px=122, height_px=836, x_mm=0.0, y_mm=0.0, w_mm=37.5, h_mm=255.0,
+                    exposures=dict(CoolscanScanner.LS9000_SLIDE_FIXED_EXPOSURES),
+                )
+                win._on_strip_ready(ov_res)
+                self.assertAlmostEqual(win._strip_len_mm, 255.0, places=1)
+                self.assertEqual(len(win._strip_canvas.frames), 5)
+
+                # 3) Swapping FH-835M -> FH-869G refreshes adapter badge, presets, and clamps overview X to 53.5mm
+                sc9.profile = ScannerProfile.for_model("LS-9000 ED")
+                sc9.profile.holder_vpd_page = 0x17
+                sc9.profile.max_x_mud = 8964
+                sc9.profile.max_y_mud = 33228
+                sc9.profile.slot_max_h_mud = 13176
+                sc9._profile_loaded = True
+                sc9._adapter = AdapterInfo(
+                    raw_code="Brownie Strip Film with G",
+                    model="FH-869G",
+                    description_ko="FH-869G",
+                    holder_vpd_page=0x17,
+                )
+                # Even if a stale height_mm=56.92 is passed, FH-869G overview must clamp to 53.5mm (no lower rail)
+                tm9.cdbs.clear()
+                ov_mf = sc9.scan_strip_overview(length_mm=0.0, height_mm=56.92, skip_ae=True, film_type="slide_positive")
+                self.assertAlmostEqual(ov_mf.w_mm, 53.64, delta=0.25)
+                self.assertAlmostEqual(ov_mf.h_mm, 202.0, delta=2.5)
+                ov83_sw = [
+                    d for op, _c, d in tm9.cdbs
+                    if op == 0x24 and len(d) >= 58 and d[8] == 1 and d[50] == 0x02 and struct.unpack_from(">I", d, 26)[0] > 2000
+                ]
+                self.assertEqual(len(ov83_sw), 1)
+                ov_x_off = struct.unpack_from(">I", ov83_sw[0], 14)[0]
+                ov_w_mud = struct.unpack_from(">I", ov83_sw[0], 22)[0]
+                self.assertGreaterEqual(ov_x_off, 500)
+                self.assertLessEqual(abs((ov_x_off + ov_w_mud) - 8964), 4)
+
+                # Holder swap via _handle_film_state refreshes badge and switches away from 35mm FH-835M preset
+                win._chk_auto_preview.setChecked(False)
+                win._handle_film_state(film_ready=True, media_changed=True, from_diagnostics=False)
+                self.assertEqual(win._connected_adapter, "FH-869G")
+                self.assertIn("FH-869G", win._lbl_ls9000_holder.text())
+                self.assertIn("53.5", win._lbl_ls9000_holder.text())
+                self.assertEqual(len(win._strip_canvas.frames), 3)
+                self.assertAlmostEqual(win._strip_canvas.frames[0].height_mm, 53.5, places=1)
             finally:
                 _close_window_cleanly(win)
 

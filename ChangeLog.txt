@@ -17,7 +17,12 @@
   - Tab 2에 8개 슬라이더만 초기화하는 **`슬라이더 초기화`**, 선택된 필름 종류를 유지하는 **`보정값 초기화`**, 그리고 적용 중인 IT8 ICC 프로파일 메타 라벨 표시 수정 사항을 반영했습니다.
 - **LS-5000 + SA-21 F6 좌표·여백 정밀 보정 및 회귀 테스트 확장 (`coolscan/scanner.py`, `coolscan/gui/main_window.py`, `tests/test_ma21_hdr_it8.py`, `tests/test_panorama.py`)**:
   - `LS-5000 + SA-21` F6 6번 슬롯 경계 상한(`LS5000_MAX_BASE_MUD = 854`) 가드 및 말단 롤러 편차 보정(`LS5000_SLOT6_Y_CORR_MM = -0.52`), 그리고 스트립 우측 빈 여백 트리밍 강화(연속 97 DPI `+4`라인, `pad_mm=1.5`, `< 3.0 mm` 안전 가드)를 적용했습니다.
-  - MA-21, 듀얼 노출, IT8.7/1 ICC 및 슬라이드/UX 회귀 테스트(`tests/test_ma21_hdr_it8.py`)를 추가해 전체 자동 테스트 스위트를 총 66종으로 확장했습니다.
+  - MA-21, 듀얼 노출, IT8.7/1 ICC 및 슬라이드/UX 회귀 테스트(`tests/test_ma21_hdr_it8.py`)를 추가해 전체 자동 테스트 스위트를 총 67종으로 확장했습니다.
+- **LS-9000 ED 듀얼 노출·IT8 슬라이드 실기 검증, `FH-835M` 실측 기하 및 홀더 교체 외곽 동기화 (`coolscan/scanner.py`, `coolscan/gui/main_window.py`, `tests/test_ma21_hdr_it8.py`, `tests/test_panorama.py`)**:
+  - LS-9000 실기 노출 선형성 검증에 맞춰 듀얼 노출 Pass-2 상한을 `LS9000_MAX_DUAL_EXPOSURE = 4_000_000`으로 상향하고 상한 포화 시 Pass 2 생략 안전 가드(`med_ratio < 1.04`)를 추가했습니다(`scan_window` · `_scan_panorama_tiled` 공통).
+  - LS-9000 오픈게이트 실측 중성 슬라이드 기준 노출 `LS9000_SLIDE_FIXED_EXPOSURES = {1: 277393, 2: 238481, 3: 206353}`을 도입해 `슬라이드 (포지티브)` + `프레임 자동 AE OFF` 시 IT8 캘리브레이션과 실제 슬라이드 스캔 간 노출·화이트밸런스가 1:1 일치하도록 보강했습니다(SilverFast IT8 `E150208` 실기 검증).
+  - `FH-835M`(35mm 슬라이드 5컷 홀더)의 실측 CCD X 원점(`LS9000_FH835M_X_ORIGIN_MUD = 984`), 유효 길이(`255.0 mm`), 5슬롯 프리셋(`시작 6.9 mm`, `피치 54.1 mm`, `36.5 × 24.5 mm`)을 반영하고, `LS-9000` 고정 홀더(`SL-1`)에서는 스트립 끝단 빈 여백 트림을 우회해 빈 슬라이드 슬롯과 P27 F7 경계를 보호했습니다.
+  - 홀더 교체(`FH-835M ↔ FH-869*`) 시 `poll_film_state()` / `_ensure_profile()`에서 VPD 어댑터와 상단 홀더 배지·프리셋을 즉시 동기화하고, `83×83 DPI` 오버뷰 폭을 항상 `strip_height_mm`(`FH-869*` `53.50 mm`) 이내 최근접 짝수 픽셀(`53.64 mm`)로 맞춰 롱스트립 프리뷰와 실제 프레임 프리뷰 외곽을 일치시켰습니다.
 
 ## [v1.1.3] - 2026-12-15
 ### Added / Fixed / Changed

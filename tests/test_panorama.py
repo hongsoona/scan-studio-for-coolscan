@@ -3574,8 +3574,8 @@ class TestPanoramaPipeline(unittest.TestCase):
                 row_xs = sorted({round(f.x_mm, 1) for f in win._strip_canvas.frames})
                 self.assertEqual(len(row_xs), 2)
 
-                # FH-835M 5 slides
-                win._strip_len_mm = 205.0
+                # FH-835M 5 slides (real-hardware 255mm span, 54.1mm pitch)
+                win._strip_len_mm = 255.0
                 win._apply_ls9000_preset("fh835m_5")
                 self.assertEqual(len(win._strip_canvas.frames), 5)
 

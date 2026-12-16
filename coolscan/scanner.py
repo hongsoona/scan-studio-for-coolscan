@@ -533,6 +533,12 @@ class CoolscanScanner:
     LS9000_Y_OFFSET_MM = 0.0  # LS-9000 실기 기준 초기 기본값 (전동 홀더 스테이지 실측 후 조정)
     # LS-9000 83x83 (scan_kind=0x02) overview hardware gain ratio vs calibrated scan_kind=0x01 (w43=0x02)
     LS9000_OVERVIEW83_GAIN = 5.82
+    # LS-9000 real-hardware verified linear Dual Exposure Pass-2 ceiling (tested linear to 4,000,000)
+    LS9000_MAX_DUAL_EXPOSURE = 4_000_000
+    # LS-9000 real-hardware measured open-gate neutral slide reference exposures (~56k DN bare lamp, ~40k DN IT8 Dmin)
+    LS9000_SLIDE_FIXED_EXPOSURES: dict[int, int] = {1: 277393, 2: 238481, 3: 206353}
+    # LS-9000 FH-835M (VPD 0x14, boundaryx=5905 inside 0..10000 MUD CCD) hardware X origin centering 1200..6672 opening
+    LS9000_FH835M_X_ORIGIN_MUD = 984
     # LS-50 97 DPI 연속 오버뷰 물리 라인 피치 (gw1=97x97 DPI 기준 4000/97 ≈ 41.2371 MUD/line; 프리뷰 가로 늘어남 방지)
     LS50_OVERVIEW_LINE_PITCH_MUD = MUD / _VED_OVERVIEW_DPI
     # LS-5000 97 DPI 연속 오버뷰 물리 라인 피치 (실기 F1→F5/F6 42.45 MUD/line 기준 1.0295/1.0195 보정, ~41.642 MUD/line)
@@ -617,6 +623,20 @@ class CoolscanScanner:
             return True
         return (not holder) and int(getattr(self.profile, "holder_vpd_page", 0) or 0) in (0x16, 0x17, 0x18, 0x19)
 
+    def _is_ls9000_fh835m_holder(self) -> bool:
+        if self.profile.model_key != "LS-9000":
+            return False
+        holder = self._adapter.model if self._adapter is not None else ""
+        if holder == "FH-835M":
+            return True
+        return (not holder) and int(getattr(self.profile, "holder_vpd_page", 0) or 0) == 0x14
+
+    def _ls9000_holder_x_origin_mud(self) -> int:
+        """Hardware CCD X origin offset (MUD) for centered 35mm holders on LS-9000 (0 for FH-869* and other models)."""
+        if self._is_ls9000_fh835m_holder():
+            return int(self.LS9000_FH835M_X_ORIGIN_MUD)
+        return 0
+
     def _ls9000_holder_y_origin_mm(self) -> float:
         """Hardware Y start margin (mm) to skip the opaque leading metal bar on LS-9000 holders."""
         if self._is_ls9000_fh869_holder():
@@ -643,7 +663,7 @@ class CoolscanScanner:
             # Active glass window is ~6..208mm (202mm), giving clean right margin for 7-cut P27 (F7)
             return round(min(202.0, max(100.0, max_y_mm - self._ls9000_holder_y_origin_mm())), 2)
         if holder == "FH-835M":
-            return round(min(205.0, max_y_mm), 2)
+            return round(min(255.0, max_y_mm), 2)
         if holder == "FH-835S":
             return round(min(232.0, max_y_mm), 2)
         return round(min(200.0, max_y_mm), 2) if max_y_mm >= 180.0 else max_y_mm
@@ -782,6 +802,11 @@ class CoolscanScanner:
                 s = self.test_unit_ready()
             if not s.is_ok:
                 self.clear_exposure_cache()
+            elif media_changed and self.profile.model_key == "LS-9000":
+                try:
+                    self._ensure_profile()
+                except Exception:
+                    pass
             return s.is_ok, media_changed, s
         except TransportError as exc:
             if exc.is_disconnected:
@@ -1057,6 +1082,28 @@ class CoolscanScanner:
 
         self.profile = profile
         self._profile_loaded = True
+        if profile.model_key == "LS-9000" and 0x10 <= int(profile.holder_vpd_page or 0) <= 0x1F:
+            pg = int(profile.holder_vpd_page)
+            if self._adapter is None or self._adapter.holder_vpd_page != pg:
+                try:
+                    pdata, _ = self.inquiry_vpd(pg, alloc_len=64, vendor_ctrl=True)
+                    holder_text = (
+                        pdata[5:].split(b"\x00", 1)[0].decode("ascii", errors="ignore").strip()
+                        if len(pdata) > 5
+                        else ""
+                    )
+                    if holder_text:
+                        h_model, h_desc = _decode_ls9000_holder(pg, holder_text)
+                        self._adapter = AdapterInfo(
+                            raw_code=holder_text,
+                            model=h_model,
+                            description_ko=h_desc,
+                            vpd_pages={pg: pdata, 0xC1: c1},
+                            holder_vpd_page=pg,
+                            loader_model="SL-1",
+                        )
+                except Exception:
+                    pass
         self._log_debug("ensure_profile", {
             "product": ident.product,
             "model_key": profile.model_key,
@@ -1714,7 +1761,8 @@ class CoolscanScanner:
             else:
                 max_y = max(1, self.profile.max_slots * self.profile.slot_pitch_mud - 1)
             hw_x_mm = max(0.0, self.max_x_mm - x_mm)
-            x_mud = min(max_x, max(0, int(round(hw_x_mm * mud / 25.4))))
+            x_origin_mud = self._ls9000_holder_x_origin_mud()
+            x_mud = x_origin_mud + min(max_x, max(0, int(round(hw_x_mm * mud / 25.4))))
             y_mud = min(max_y, max(0, int(round(y_mm * mud / 25.4))))
             payload = b"\x00" + struct.pack(">II", x_mud, y_mud)
 
@@ -1804,7 +1852,8 @@ class CoolscanScanner:
             - 1,
         )
         hw_x_mm = max(0.0, self.max_x_mm - x_mm)
-        x_mud = min(max_x, max(0, int(round(hw_x_mm * mud / 25.4))))
+        x_origin_mud = self._ls9000_holder_x_origin_mud()
+        x_mud = x_origin_mud + min(max_x, max(0, int(round(hw_x_mm * mud / 25.4))))
         y_mud = min(max_y, max(0, int(round(y_mm * mud / 25.4))))
         payload = b"\x00" + struct.pack(">II", x_mud, y_mud)
 
@@ -2012,7 +2061,7 @@ class CoolscanScanner:
         x_dpi = mud // px
         y_dpi = mud // py
 
-        max_x_mud = self.profile.max_x_mud
+        max_x_mud = self._ls9000_holder_x_origin_mud() + self.profile.max_x_mud
         max_y_mud = self._max_y_span_mud()
         probe_x = min(max(0, int(x_off_mud)), max(0, max_x_mud - px * 4))
         probe_w_mud = min(max(px * 4, int(w_mud)), max_x_mud - probe_x)
@@ -2501,9 +2550,11 @@ class CoolscanScanner:
         real_dpi = mud // pitch
 
         ccd_w_mm = self.max_x_mm
+        x_origin_mud = self._ls9000_holder_x_origin_mud()
         hw_x_mm = max(0.0, ccd_w_mm - (x_mm + w_mm))
-        x_off_mud = min(max_x_mud - 4, max(0, int(round(hw_x_mm * mud / 25.4))))
-        max_w_mud = max_x_mud - x_off_mud
+        rel_x_off = min(max_x_mud - 4, max(0, int(round(hw_x_mm * mud / 25.4))))
+        x_off_mud = x_origin_mud + rel_x_off
+        max_w_mud = max_x_mud - rel_x_off
         req_w_mud = min(max_w_mud, max(16, int(round(w_mm * mud / 25.4))))
 
         # Force even logical_width so 8-bit odd_padding is always 0
@@ -2875,6 +2926,7 @@ class CoolscanScanner:
             and not include_ir
             and effective_samples == 1
         )
+        x_origin_mud = self._ls9000_holder_x_origin_mud()
         if use_ls9000_fast_preview:
             min_x = max(666, int(self.profile.min_x_dpi or 666))
             min_y = max(333, int(self.profile.min_y_dpi or 333))
@@ -2883,7 +2935,8 @@ class CoolscanScanner:
             pitch_y = max(pitch, mud // min_y)
             y_dpi = mud // pitch_y
             # Ensure even width for exact 2:1 X-axis downsampling to square 333 DPI
-            lw = max(4, (min(self.profile.max_x_mud - x_off_mud, int(round(w_mm * mud / 25.4))) // pitch) & ~1)
+            max_x_end = x_origin_mud + self.profile.max_x_mud
+            lw = max(4, (min(max_x_end - x_off_mud, int(round(w_mm * mud / 25.4))) // pitch) & ~1)
         else:
             pitch_y = pitch
             y_dpi = real_dpi
@@ -2989,11 +3042,12 @@ class CoolscanScanner:
                 focus_pos = af_res.get("focus_pos")
 
             if skip_ae:
-                if (
-                    film_type in ("slide_positive", "positive")
-                    and self.profile.model_key != "LS-9000"
-                ):
-                    exposures = dict(self.SLIDE_FIXED_EXPOSURES)
+                if film_type in ("slide_positive", "positive"):
+                    exposures = dict(
+                        self.LS9000_SLIDE_FIXED_EXPOSURES
+                        if self.profile.model_key == "LS-9000"
+                        else self.SLIDE_FIXED_EXPOSURES
+                    )
                 else:
                     base_exp = self._strip_overview_exposures or self._cached_exposures
                     exposures = (
@@ -3100,61 +3154,68 @@ class CoolscanScanner:
             dual_exp_info: Optional[dict] = None
             reported_dual_ev = eff_dual_ev
             if do_dual_exp:
-                full_rgb, full_ir = _acquire_averaged_pass(
-                    exposures, include_ir, 0.15, 0.40, "듀얼 노출 1/2 (기준) · "
+                max_dual_exp = (
+                    self.LS9000_MAX_DUAL_EXPOSURE
+                    if self.profile.model_key == "LS-9000"
+                    else 600_000
                 )
-                max_dual_exp = 420_000 if self.profile.model_key == "LS-9000" else 600_000
                 high_exposures = compute_high_pass_exposures(
                     exposures, eff_dual_ev, max_exposure=max_dual_exp
                 )
-                self._last_dual_base_exposures = {int(k): int(v) for k, v in exposures.items()}
-                self._last_dual_high_exposures = {int(k): int(v) for k, v in high_exposures.items()}
                 exp_ratios = [
                     float(high_exposures[w]) / float(max(1, exposures[w]))
                     for w in (1, 2, 3)
                     if w in exposures and w in high_exposures
                 ]
-                actual_dual_ev = (
-                    math.log2(max(1.0, float(np.median(exp_ratios))))
-                    if exp_ratios
-                    else eff_dual_ev
-                )
-                reported_dual_ev = (
-                    eff_dual_ev
-                    if abs(actual_dual_ev - eff_dual_ev) < 0.02
-                    else round(actual_dual_ev, 2)
-                )
-                self.wait_ready(timeout_s=30.0, poll_interval_s=0.01, cancel_event=cancel_event)
-                restore_lw = lw - 1 if (bit_depth <= 8 and (lw & 1) and lw > 2) else lw
-                try:
-                    high_rgb, _ = _acquire_averaged_pass(
-                        high_exposures, False, 0.55, 0.40, f"듀얼 노출 2/2 (+{reported_dual_ev:.1f} EV) · "
+                med_ratio = float(np.median(exp_ratios)) if exp_ratios else 1.0
+                if med_ratio < 1.04:
+                    # Hardware exposure ceiling already reached -> skip Pass 2 instead of darkening!
+                    do_dual_exp = False
+                    reported_dual_ev = 0.0
+                    full_rgb, full_ir = _acquire_averaged_pass(exposures, include_ir, 0.15, 0.85, "")
+                else:
+                    full_rgb, full_ir = _acquire_averaged_pass(
+                        exposures, include_ir, 0.15, 0.40, "듀얼 노출 1/2 (기준) · "
                     )
-                finally:
-                    self._restore_base_exposures_after_dual_pass(
-                        base_exposures=exposures,
-                        x_off_mud=x_off_mud,
-                        y_off_mud=hw_y_start_mud,
-                        w_mud=restore_lw * pitch,
-                        h_mud=hw_h_mud,
-                        real_dpi=real_dpi,
-                        bit_depth=bit_depth,
+                    self._last_dual_base_exposures = {int(k): int(v) for k, v in exposures.items()}
+                    self._last_dual_high_exposures = {int(k): int(v) for k, v in high_exposures.items()}
+                    actual_dual_ev = math.log2(max(1.0, med_ratio))
+                    reported_dual_ev = (
+                        eff_dual_ev
+                        if abs(actual_dual_ev - eff_dual_ev) < 0.02
+                        else round(actual_dual_ev, 2)
                     )
-                if progress_cb:
-                    progress_cb(0.96, "듀얼 노출 서브픽셀 정렬 및 선형 병합 중...")
-                full_rgb, dual_diag = merge_dual_exposure(
-                    full_rgb, high_rgb, ev_offset=actual_dual_ev
-                )
-                dual_exp_info = asdict(dual_diag)
-                self._log_debug("dual_exposure_merge", {
-                    "model": self.profile.model_key,
-                    "adapter": self.display_adapter_name(),
-                    "dpi": real_dpi,
-                    "base_exposures": exposures,
-                    "high_exposures": high_exposures,
-                    "actual_dual_ev": round(actual_dual_ev, 3),
-                    **dual_exp_info,
-                })
+                    self.wait_ready(timeout_s=30.0, poll_interval_s=0.01, cancel_event=cancel_event)
+                    restore_lw = lw - 1 if (bit_depth <= 8 and (lw & 1) and lw > 2) else lw
+                    try:
+                        high_rgb, _ = _acquire_averaged_pass(
+                            high_exposures, False, 0.55, 0.40, f"듀얼 노출 2/2 (+{reported_dual_ev:.1f} EV) · "
+                        )
+                    finally:
+                        self._restore_base_exposures_after_dual_pass(
+                            base_exposures=exposures,
+                            x_off_mud=x_off_mud,
+                            y_off_mud=hw_y_start_mud,
+                            w_mud=restore_lw * pitch,
+                            h_mud=hw_h_mud,
+                            real_dpi=real_dpi,
+                            bit_depth=bit_depth,
+                        )
+                    if progress_cb:
+                        progress_cb(0.96, "듀얼 노출 서브픽셀 정렬 및 선형 병합 중...")
+                    full_rgb, dual_diag = merge_dual_exposure(
+                        full_rgb, high_rgb, ev_offset=actual_dual_ev
+                    )
+                    dual_exp_info = asdict(dual_diag)
+                    self._log_debug("dual_exposure_merge", {
+                        "model": self.profile.model_key,
+                        "adapter": self.display_adapter_name(),
+                        "dpi": real_dpi,
+                        "base_exposures": exposures,
+                        "high_exposures": high_exposures,
+                        "actual_dual_ev": round(actual_dual_ev, 3),
+                        **dual_exp_info,
+                    })
             else:
                 full_rgb, full_ir = _acquire_averaged_pass(exposures, include_ir, 0.15, 0.85, "")
             out_dpi = real_dpi
@@ -3256,7 +3317,7 @@ class CoolscanScanner:
                 bit_depth=effective_bpp,
                 width_px=int(full_rgb.shape[1]),
                 height_px=int(full_rgb.shape[0]),
-                x_mm=x_off_mud * 25.4 / mud,
+                x_mm=max(0.0, (x_off_mud - x_origin_mud) * 25.4 / mud),
                 y_mm=max(0.0, hw_y_mm - holder_y_origin_mm),
                 w_mm=actual_w_mm,
                 h_mm=actual_h_mm,
@@ -3328,6 +3389,7 @@ class CoolscanScanner:
             and not include_ir
             and effective_samples == 1
         )
+        x_origin_mud = self._ls9000_holder_x_origin_mud()
         if use_ls9000_fast_preview:
             min_x = max(666, int(self.profile.min_x_dpi or 666))
             min_y = max(333, int(self.profile.min_y_dpi or 333))
@@ -3335,7 +3397,8 @@ class CoolscanScanner:
             real_dpi = mud // pitch
             pitch_y = max(pitch, mud // min_y)
             y_dpi = mud // pitch_y
-            lw = max(4, (min(self.profile.max_x_mud - x_off_mud, int(round(w_mm * mud / 25.4))) // pitch) & ~1)
+            max_x_end = x_origin_mud + self.profile.max_x_mud
+            lw = max(4, (min(max_x_end - x_off_mud, int(round(w_mm * mud / 25.4))) // pitch) & ~1)
         else:
             pitch_y = pitch
             y_dpi = real_dpi
@@ -3499,11 +3562,12 @@ class CoolscanScanner:
                 focus_pos = af_res.get("focus_pos")
 
             if skip_ae:
-                if (
-                    film_type in ("slide_positive", "positive")
-                    and self.profile.model_key != "LS-9000"
-                ):
-                    exposures = dict(self.SLIDE_FIXED_EXPOSURES)
+                if film_type in ("slide_positive", "positive"):
+                    exposures = dict(
+                        self.LS9000_SLIDE_FIXED_EXPOSURES
+                        if self.profile.model_key == "LS-9000"
+                        else self.SLIDE_FIXED_EXPOSURES
+                    )
                 else:
                     base_exp = self._strip_overview_exposures or self._cached_exposures
                     exposures = (
@@ -3533,30 +3597,37 @@ class CoolscanScanner:
 
             do_dual_exp = bool(dual_exposure and not fast_preview)
             eff_dual_ev = max(0.25, float(dual_exposure_ev)) if do_dual_exp else 0.0
-            max_dual_exp = 420_000 if self.profile.model_key == "LS-9000" else 600_000
+            max_dual_exp = (
+                self.LS9000_MAX_DUAL_EXPOSURE
+                if self.profile.model_key == "LS-9000"
+                else 600_000
+            )
             high_exposures = (
                 compute_high_pass_exposures(exposures, eff_dual_ev, max_exposure=max_dual_exp)
                 if do_dual_exp
                 else {}
             )
             if do_dual_exp:
-                self._last_dual_base_exposures = {int(k): int(v) for k, v in exposures.items()}
-                self._last_dual_high_exposures = {int(k): int(v) for k, v in high_exposures.items()}
                 exp_ratios = [
                     float(high_exposures[w]) / float(max(1, exposures[w]))
                     for w in (1, 2, 3)
                     if w in exposures and w in high_exposures
                 ]
-                actual_dual_ev = (
-                    math.log2(max(1.0, float(np.median(exp_ratios))))
-                    if exp_ratios
-                    else eff_dual_ev
-                )
-                reported_dual_ev = (
-                    eff_dual_ev
-                    if abs(actual_dual_ev - eff_dual_ev) < 0.02
-                    else round(actual_dual_ev, 2)
-                )
+                med_ratio = float(np.median(exp_ratios)) if exp_ratios else 1.0
+                if med_ratio < 1.04:
+                    do_dual_exp = False
+                    high_exposures = {}
+                    actual_dual_ev = 0.0
+                    reported_dual_ev = 0.0
+                else:
+                    self._last_dual_base_exposures = {int(k): int(v) for k, v in exposures.items()}
+                    self._last_dual_high_exposures = {int(k): int(v) for k, v in high_exposures.items()}
+                    actual_dual_ev = math.log2(max(1.0, med_ratio))
+                    reported_dual_ev = (
+                        eff_dual_ev
+                        if abs(actual_dual_ev - eff_dual_ev) < 0.02
+                        else round(actual_dual_ev, 2)
+                    )
             else:
                 actual_dual_ev = 0.0
                 reported_dual_ev = 0.0
@@ -3797,7 +3868,7 @@ class CoolscanScanner:
                 bit_depth=effective_bpp,
                 width_px=int(full_rgb.shape[1]),
                 height_px=int(full_rgb.shape[0]),
-                x_mm=x_off_mud * 25.4 / mud,
+                x_mm=max(0.0, (x_off_mud - x_origin_mud) * 25.4 / mud),
                 y_mm=max(0.0, pano_start_hw_mud * 25.4 / mud - holder_y_origin_mm),
                 w_mm=actual_w_mm,
                 h_mm=actual_h_mm,
@@ -4303,6 +4374,8 @@ class CoolscanScanner:
         height_mm: Optional[float] = None,
         cancel_event: Optional[threading.Event] = None,
         progress_cb: Optional[Callable[[float, str], None]] = None,
+        skip_ae: bool = False,
+        film_type: str = "color_negative",
         t0: Optional[float] = None,
     ) -> ScanResult:
         """Scan LS-9000 holder overview in 3 non-vignetting passes (Pass 1 <=74mm, Pass 2..N <=63mm, 2mm overlap)."""
@@ -4331,16 +4404,19 @@ class CoolscanScanner:
             px = max(1, mud // x_dpi)
             py = max(1, mud // y_dpi)
 
-            eff_w_mm = min(self.max_x_mm, float(height_mm)) if height_mm is not None else self.strip_height_mm
+            eff_w_mm = min(self.strip_height_mm, float(height_mm)) if height_mm is not None else self.strip_height_mm
+            x_origin_mud = self._ls9000_holder_x_origin_mud()
             y_origin_mm = self._ls9000_holder_y_origin_mm()
             y_origin_mud = min(max(0, int(round(y_origin_mm * mud / 25.4))), max(0, max_y_mud - py * 8))
             avail_y_mud = max(py * 8, max_y_mud - y_origin_mud)
             max_len_mm = avail_y_mud * 25.4 / mud
             target_len_mm = min(float(length_mm), max_len_mm)
             total_h_mud = min(avail_y_mud, max(py * 8, (int(round(target_len_mm * mud / 25.4)) // py) * py))
-            lw = max(4, (min(max_x_mud, int(round(eff_w_mm * mud / 25.4))) // px) & ~1)
+            req_w_mud = min(max_x_mud, int(round(eff_w_mm * mud / 25.4)))
+            max_even_lw = max(4, (max_x_mud // px) & ~1)
+            lw = min(max_even_lw, max(4, int(round(req_w_mud / (2.0 * px))) * 2))
             # Anchor overview to x_mm=0.0 (top edge) so trimming eff_w_mm excludes the lower 3.4mm FH-869 metal rail
-            hw_x_off_mud = max(0, max_x_mud - lw * px)
+            hw_x_off_mud = x_origin_mud + max(0, max_x_mud - lw * px)
 
             total_lines = max(8, total_h_mud // py)
             tile_ranges: list[tuple[int, int]] = []
@@ -4385,26 +4461,58 @@ class CoolscanScanner:
 
             if progress_cb:
                 progress_cb(0.04, "홀더 기준 자동 노출(AE) 측정 중...")
-            # Run real hardware AE ONCE before Pass 1 and lock exact per-channel exposures
-            # across the entire overview so '스트립 컬러,노출 잠금' uses true film-calibrated RGB exposures.
+            # Run real hardware AE ONCE before Pass 1 (or single fixed-exposure gain probe for LS-9000 slides)
+            # so '스트립 컬러,노출 잠금' and IT8 ICC slide scans share exact 1:1 hardware RGB exposure.
             ae_py = max(1, mud // max(333, int(self.profile.min_y_dpi or 333)))
-            ae_rel_mm = min(28.0, max(12.0, target_len_mm * 0.20))
+            ae_rel_mm = 18.0 if self._is_ls9000_fh835m_holder() else min(28.0, max(12.0, target_len_mm * 0.20))
             ae_y = min(
                 max(y_origin_mud, y_origin_mud + int(round(ae_rel_mm * mud / 25.4))),
                 max(0, max_y_mud - ae_py * 32),
             )
             ae_w_mud = max(px * 4, int(lw * px * 0.70))
-            ae_x_mud = min(max(0, hw_x_off_mud + int(lw * px * 0.15)), max(0, max_x_mud - ae_w_mud))
+            max_hw_x_end = x_origin_mud + max_x_mud
+            ae_x_mud = min(max(x_origin_mud, hw_x_off_mud + int(lw * px * 0.15)), max(0, max_hw_x_end - ae_w_mud))
             self._last_ls9000_ae_probe = None
-            exposures = self._measure_ls9000_auto_exposure(
-                x_off_mud=ae_x_mud,
-                y_off_mud=ae_y,
-                w_mud=ae_w_mud,
-                h_mud=ae_py * 32,
-                cancel_event=cancel_event,
-                target_dn=28000.0,
-                max_exp=1_400_000,
-            )
+            if skip_ae and film_type in ("slide_positive", "positive"):
+                exposures = dict(self.LS9000_SLIDE_FIXED_EXPOSURES)
+                self._cached_exposures = dict(exposures)
+                # Capture a fast 32-line sk=0x01 reference probe at LS9000_SLIDE_FIXED_EXPOSURES so
+                # _calibrate_ls9000_overview_to_ref() measures live 83x83 hardware gain (1.0x vs 5.82x).
+                pr_px = max(1, mud // max(666, int(self.profile.min_x_dpi or 666)))
+                pr_lw = max(4, (min(ae_w_mud, max_hw_x_end - ae_x_mud) // pr_px) & ~1)
+                pr_rgb, _ = self._scan_single_tile(
+                    x_off_mud=ae_x_mud,
+                    y_off_mud=ae_y,
+                    lw=pr_lw,
+                    lh=32,
+                    pitch=pr_px,
+                    real_dpi=mud // pr_px,
+                    bit_depth=16,
+                    include_ir=False,
+                    exposures=exposures,
+                    cancel_event=cancel_event,
+                    y_dpi=mud // ae_py,
+                    pitch_y=ae_py,
+                    skip_shading=False,
+                )
+                self._last_ls9000_ae_probe = {
+                    "x_off_mud": ae_x_mud,
+                    "y_off_mud": ae_y,
+                    "w_mud": pr_lw * pr_px,
+                    "h_mud": 32 * ae_py,
+                    "exposures": dict(exposures),
+                    "rgb": pr_rgb,
+                }
+            else:
+                exposures = self._measure_ls9000_auto_exposure(
+                    x_off_mud=ae_x_mud,
+                    y_off_mud=ae_y,
+                    w_mud=ae_w_mud,
+                    h_mud=ae_py * 32,
+                    cancel_event=cancel_event,
+                    target_dn=28000.0,
+                    max_exp=1_400_000,
+                )
             self._strip_overview_exposures = dict(exposures)
             if ov_scan_kind == 0x02:
                 # Scan 83x83 (scan_kind=0x02) with conservative /LS9000_OVERVIEW83_GAIN headroom so highlights
@@ -4572,6 +4680,8 @@ class CoolscanScanner:
                 height_mm=height_mm,
                 cancel_event=cancel_event,
                 progress_cb=progress_cb,
+                skip_ae=skip_ae,
+                film_type=film_type,
                 t0=t0,
             )
 
