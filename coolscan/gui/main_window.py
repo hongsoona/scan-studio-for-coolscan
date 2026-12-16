@@ -449,11 +449,17 @@ class ScanWorker(QThread):
                 use_frame_ae = bool(self.scan_cfg.get("use_frame_ae", True))
                 film_type = str(self.scan_cfg.get("film_type", "color_negative"))
                 is_ma21_scan = bool(getattr(self.scanner, "is_single_slide_adapter", False))
+                is_ls9000_scan = getattr(getattr(self.scanner, "profile", None), "model_key", "") == "LS-9000"
                 use_continuous = bool(self.scan_cfg.get("use_continuous", True))
                 ov_extra: dict[str, Any] = {}
-                if is_ma21_scan:
+                if is_ma21_scan or is_ls9000_scan:
                     ov_extra["skip_ae"] = not use_frame_ae
                     ov_extra["film_type"] = film_type
+                if is_ls9000_scan:
+                    # Always use the live holder's strip_length_mm / strip_height_mm probed inside scan_strip_overview
+                    # so swapping FH-835M <-> FH-869* never carries stale dimensions from the previous holder.
+                    length_mm = 0.0
+                    height_mm = None
                 if not auto_y_cal:
                     res = self.scanner.scan_strip_overview(
                         dpi=dpi,
@@ -2601,8 +2607,15 @@ class CoolscanMainWindow(QMainWindow):
             return
 
         if (prev_ready is False) or media_changed:
-            self._active_scanner().clear_exposure_cache()
+            scanner = self._active_scanner()
+            scanner.clear_exposure_cache()
+            prev_adapter = self._connected_adapter
+            if self._scanner_model_key(scanner) == "LS-9000" and getattr(scanner, "_adapter", None) is not None:
+                self._connected_adapter = scanner.display_adapter_name()
             self._clear_film_session_state()
+            if self._scanner_model_key(scanner) == "LS-9000":
+                self._sync_panorama_limits()
+                self._sync_ls9000_ui(auto_apply_holder_preset=(self._connected_adapter != prev_adapter))
 
         if self._chk_auto_preview.isChecked():
             if from_diagnostics:
@@ -2653,7 +2666,11 @@ class CoolscanMainWindow(QMainWindow):
 
         scanner = self._active_scanner()
         product = self._connected_product or scanner.display_model_name()
-        adapter = self._connected_adapter or scanner.display_adapter_name()
+        adapter = (
+            scanner.display_adapter_name()
+            if (media_changed and self._scanner_model_key(scanner) == "LS-9000" and getattr(scanner, "_adapter", None) is not None)
+            else (self._connected_adapter or scanner.display_adapter_name())
+        )
         self._update_status_badge(product, adapter, sense)
         self._handle_film_state(film_ready=film_ready, media_changed=media_changed, from_diagnostics=False)
 
@@ -2724,7 +2741,7 @@ class CoolscanMainWindow(QMainWindow):
 
         if auto_apply_holder_preset and self._raw_strip_result is None:
             cur_frames = self._strip_canvas.frames
-            looks_like_35mm = (not cur_frames) or all(f.height_mm <= 26.5 for f in cur_frames)
+            looks_like_35mm = (not cur_frames) or all(f.height_mm <= 38.0 for f in cur_frames)
             if holder in ("FH-869G", "FH-869S", "FH-869GR") and looks_like_35mm:
                 self._apply_ls9000_preset("mf_66")
             elif holder == "FH-835S" and len(cur_frames) <= 6:
@@ -2916,11 +2933,11 @@ class CoolscanMainWindow(QMainWindow):
             return
 
         if preset_key == "fh835m_5":
-            # FH-835M: 35mm mounted slides (5 slots, 36.0 x 24.5 mm)
-            flen, pitch = 24.5, 40.0
-            slide_h = min(36.0, max_h)
+            # FH-835M: 35mm mounted slides (real-hardware verified 5 slots across 255mm, pitch 54.1mm, 36.5 x 24.5 mm)
+            flen, pitch = 24.5, 54.1
+            slide_h = min(36.5, max_h)
             x_off = round(max(0.0, (max_h - slide_h) * 0.5), 2)
-            start = 3.0
+            start = 6.9
             for i in range(5):
                 y0 = round(start + i * pitch, 2)
                 if y0 + flen > strip_len + 0.5:
@@ -3985,7 +4002,17 @@ class CoolscanMainWindow(QMainWindow):
                 "썸네일은 수신되었으나 본 스캔 전 필름을 다시 삽입해 주세요. "
                 "반복 시 '슬롯 프리뷰' 체크 또는 '필름 삽입 시 자동 프리뷰' 해제를 시도해 주세요."
             )
-        if is_ma21:
+        is_ls9000 = self._scanner_model_key(self._active_scanner()) == "LS-9000"
+        if is_ls9000:
+            scanner = self._active_scanner()
+            if getattr(scanner, "_adapter", None) is not None:
+                self._connected_adapter = scanner.display_adapter_name()
+            self._sync_panorama_limits()
+            self._sync_ls9000_ui(auto_apply_holder_preset=False)
+        if is_ma21 or is_ls9000:
+            # MA-21 single slide and LS-9000 fixed SL-1 holders (FH-869*, FH-835M/S) already have exact
+            # holder-bounded lengths; skipping aggressive 3mm/1.5mm trailing trim preserves empty slide slots
+            # and prevents slicing into dark slide borders or P27 F7 right edge.
             trimmed_mm = 0.0
         else:
             res, trimmed_mm = self._trim_strip_trailing_empty(res, pad_mm=1.5)
