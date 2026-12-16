@@ -9,6 +9,12 @@ from typing import Callable, Optional
 
 import numpy as np
 
+try:
+    import cv2
+except Exception:  # pragma: no cover
+    cv2 = None
+
+from .hdr_exposure import merge_dual_exposure
 from .panorama import (
     DEFAULT_MAX_PANORAMA_MM,
     plan_panorama_tiles_mm,
@@ -43,8 +49,13 @@ class SimulatedCoolscanScanner:
     MAX_SINGLE_PASS_MM = 37.84
     MAX_PANORAMA_MM = DEFAULT_MAX_PANORAMA_MM
 
-    def __init__(self, strip_length_mm: float = 232.0):
-        self.strip_length_mm = strip_length_mm
+    def __init__(self, strip_length_mm: float = 232.0, adapter_model: str = "SA-21"):
+        self._adapter_model = str(adapter_model or "SA-21").strip() or "SA-21"
+        self.strip_length_mm = (
+            min(float(strip_length_mm), self.MAX_SINGLE_PASS_MM)
+            if self.is_single_slide_adapter
+            else float(strip_length_mm)
+        )
         self._opened = False
         self._lock = threading.Lock()
         self._ejected = False
@@ -56,13 +67,16 @@ class SimulatedCoolscanScanner:
 
         # Frame layout intentionally includes a slight offset (+2.5mm) so users can test
         # manual frame adjustment vs auto-presets, plus frame 4 is a dark night scene.
-        self._frame_starts_mm = [2.5, 40.5, 78.5, 116.5, 154.5, 192.5]
+        if self.is_single_slide_adapter:
+            self._frame_starts_mm = [round(max(0.0, (self.strip_length_mm - 36.0) * 0.5), 2)]
+        else:
+            self._frame_starts_mm = [2.5, 40.5, 78.5, 116.5, 154.5, 192.5]
         self._frame_width_mm = 36.0
         self._frame_height_mm = 24.0
 
         # Deterministic dust specks & hairline scratches in (y_mm, x_mm) strip coordinates
         rng = np.random.default_rng(20260501)
-        self._dust_y = rng.uniform(3.0, strip_length_mm - 3.0, size=65)
+        self._dust_y = rng.uniform(3.0, max(4.0, self.strip_length_mm - 3.0), size=65)
         self._dust_x = rng.uniform(1.5, 22.5, size=65)
         self._dust_r = rng.uniform(0.08, 0.24, size=65)
         # 5 hairline scratches: (y0, x0, y1, x1, width_mm)
@@ -117,6 +131,8 @@ class SimulatedCoolscanScanner:
         return self.test_unit_ready()
 
     def eject_film(self, cancel_event: Optional[threading.Event] = None) -> None:
+        if self.is_single_slide_adapter:
+            return
         time.sleep(0.15)
         self._ejected = True
         self._pending_media_change = False
@@ -129,6 +145,10 @@ class SimulatedCoolscanScanner:
         pass
 
     @property
+    def is_single_slide_adapter(self) -> bool:
+        return self._adapter_model in ("MA-21", "Mount")
+
+    @property
     def max_x_mm(self) -> float:
         return self.MAX_X_MM
 
@@ -138,10 +158,20 @@ class SimulatedCoolscanScanner:
 
     @property
     def max_panorama_mm(self) -> float:
+        if self.is_single_slide_adapter:
+            return self.MAX_SINGLE_PASS_MM
         return round(min(float(self.profile.max_panorama_mm), self.strip_length_mm), 2)
 
     @property
+    def max_frame_length_mm(self) -> float:
+        if self.is_single_slide_adapter:
+            return self.MAX_SINGLE_PASS_MM
+        return self.max_panorama_mm if self.supports_panorama_tiling else self.MAX_SINGLE_PASS_MM
+
+    @property
     def supports_panorama_tiling(self) -> bool:
+        if self.is_single_slide_adapter:
+            return False
         return bool(self.profile.supports_panorama_tiling)
 
     @property
@@ -166,7 +196,7 @@ class SimulatedCoolscanScanner:
         return "LS-50 ED (SIM)"
 
     def display_adapter_name(self) -> str:
-        return "SA-21"
+        return "MA-21" if self.is_single_slide_adapter else "SA-21"
 
     def poll_film_state(self) -> tuple[bool, bool, SenseInfo]:
         s = self.test_unit_ready()
@@ -189,6 +219,13 @@ class SimulatedCoolscanScanner:
         return {"focus_pos": self._af_pos, "x_mm": x_mm, "y_mm": y_mm, "simulated": True}
 
     def get_adapter_info(self) -> AdapterInfo:
+        if self.is_single_slide_adapter:
+            return AdapterInfo(
+                raw_code="Mount",
+                model="MA-21",
+                description_ko="MA-21 (35mm 슬라이드 마운트 어댑터 · 시뮬레이션)",
+                vpd_pages={},
+            )
         return AdapterInfo(
             raw_code="6Strip",
             model="SA-21",
@@ -426,19 +463,29 @@ class SimulatedCoolscanScanner:
         progress_cb: Optional[Callable[[float, str], None]] = None,
         skip_ae: bool = False,
         y_offset_mm: Optional[float] = None,
+        fast_preview: bool = False,
+        dual_exposure: bool = False,
+        dual_exposure_ev: float = 1.5,
+        film_type: str = "color_negative",
     ) -> ScanResult:
-        del skip_ae
+        del skip_ae, film_type
         t0 = time.perf_counter()
         eff_offset = float(y_offset_mm) if y_offset_mm is not None else self.get_y_offset_mm()
         hw_y_mm = max(0.0, y_mm + eff_offset)
         phys_y_mm = max(0.0, hw_y_mm - self.simulated_strip_drift_mm)
         avail_h_mm = max(1.0, self.strip_length_mm - phys_y_mm)
         eff_h_mm = min(float(h_mm), avail_h_mm)
+        do_dual_exp = bool(dual_exposure and not fast_preview)
+        eff_dual_ev = max(0.25, float(dual_exposure_ev)) if do_dual_exp else 0.0
 
         effective_samples = (
-            int(multisampling)
-            if (self.supports_multisampling and int(multisampling) in (1, 2, 4, 8, 16))
-            else 1
+            1
+            if do_dual_exp
+            else (
+                int(multisampling)
+                if (self.supports_multisampling and int(multisampling) in (1, 2, 4, 8, 16))
+                else 1
+            )
         )
 
         if eff_h_mm > self.max_single_pass_mm + 1e-6 and self.supports_panorama_tiling:
@@ -455,6 +502,8 @@ class SimulatedCoolscanScanner:
                 effective_samples=effective_samples,
                 cancel_event=cancel_event,
                 progress_cb=progress_cb,
+                dual_exposure=do_dual_exp,
+                dual_exposure_ev=eff_dual_ev,
                 t0=t0,
             )
 
@@ -527,6 +576,41 @@ class SimulatedCoolscanScanner:
             rgb_out = rgb_u16
             ir_out = ir_u16
 
+        dual_info: Optional[dict] = None
+        if do_dual_exp:
+            high_u16, _ = self._render_region(
+                x_mm=x_mm,
+                y_mm=phys_y_mm,
+                w_mm=w_mm,
+                h_mm=eff_h_mm,
+                dpi=dpi,
+                include_ir=False,
+                grain_seed_offset=907,
+                progress_cb=None,
+                cancel_event=cancel_event,
+            )
+            gain = float(2.0 ** eff_dual_ev)
+            high_f = np.clip(
+                high_u16.astype(np.float32) * np.float32(gain / 65535.0) + np.float32(0.004),
+                0.0,
+                1.0,
+            )
+            if cv2 is not None and high_f.shape[0] >= 32 and high_f.shape[1] >= 32:
+                sh_m = np.array([[1.0, 0.0, 1.3], [0.0, 1.0, -1.8]], dtype=np.float32)
+                high_f = cv2.warpAffine(
+                    high_f,
+                    sh_m,
+                    (high_f.shape[1], high_f.shape[0]),
+                    flags=cv2.INTER_CUBIC,
+                    borderMode=cv2.BORDER_REPLICATE,
+                )
+            if bit_depth <= 8:
+                high_out = np.clip(np.rint(high_f * 255.0), 0.0, 255.0).astype(np.uint8)
+            else:
+                high_out = np.clip(np.rint(high_f * 65535.0), 0.0, 65535.0).astype(np.uint16)
+            rgb_out, dual_diag = merge_dual_exposure(rgb_out, high_out, ev_offset=eff_dual_ev)
+            dual_info = asdict(dual_diag)
+
         effective_bpp = self.profile.max_bits if bit_depth > 8 else 8
         return ScanResult(
             rgb=rgb_out,
@@ -542,6 +626,9 @@ class SimulatedCoolscanScanner:
             elapsed_s=time.perf_counter() - t0,
             focus_pos=focus_pos,
             multisampling=effective_samples,
+            dual_exposure=do_dual_exp,
+            dual_exposure_ev=eff_dual_ev,
+            dual_exposure_info=dual_info,
         )
 
     def _scan_panorama_simulated(
@@ -559,8 +646,12 @@ class SimulatedCoolscanScanner:
         effective_samples: int,
         cancel_event: Optional[threading.Event],
         progress_cb: Optional[Callable[[float, str], None]],
+        dual_exposure: bool = False,
+        dual_exposure_ev: float = 1.5,
         t0: float,
     ) -> ScanResult:
+        if dual_exposure:
+            effective_samples = 1
         focus_pos: Optional[int] = None
         if autofocus_first:
             if progress_cb:
@@ -663,6 +754,22 @@ class SimulatedCoolscanScanner:
         if progress_cb:
             progress_cb(1.0, "파노라마 스캔 완료")
 
+        pano_dual_info: Optional[dict] = None
+        if dual_exposure:
+            gain = float(2.0 ** max(0.25, float(dual_exposure_ev)))
+            high_f = np.clip(
+                full_rgb.astype(np.float32) * np.float32(gain / (65535.0 if full_rgb.dtype == np.uint16 else 255.0))
+                + np.float32(0.004),
+                0.0,
+                1.0,
+            )
+            if full_rgb.dtype == np.uint16:
+                high_p = np.clip(np.rint(high_f * 65535.0), 0.0, 65535.0).astype(np.uint16)
+            else:
+                high_p = np.clip(np.rint(high_f * 255.0), 0.0, 255.0).astype(np.uint8)
+            full_rgb, p_diag = merge_dual_exposure(full_rgb, high_p, ev_offset=float(dual_exposure_ev))
+            pano_dual_info = asdict(p_diag)
+
         effective_bpp = self.profile.max_bits if bit_depth > 8 else 8
         return ScanResult(
             rgb=full_rgb,
@@ -680,6 +787,9 @@ class SimulatedCoolscanScanner:
             multisampling=effective_samples,
             tile_count=n_tiles,
             stitch_info={"seams": [asdict(s) for s in seam_stats]},
+            dual_exposure=bool(dual_exposure),
+            dual_exposure_ev=float(dual_exposure_ev) if dual_exposure else 0.0,
+            dual_exposure_info=pano_dual_info,
         )
 
     def calibrate_strip_y_offset(
@@ -688,6 +798,8 @@ class SimulatedCoolscanScanner:
         cancel_event: Optional[threading.Event] = None,
         progress_cb: Optional[Callable[[float, str], None]] = None,
     ) -> tuple[Optional[float], float, int]:
+        if self.is_single_slide_adapter:
+            return None, 0.0, 1
         if (
             overview_result is None
             or overview_result.rgb is None
@@ -767,10 +879,39 @@ class SimulatedCoolscanScanner:
         cancel_event: Optional[threading.Event] = None,
         progress_cb: Optional[Callable[[float, str], None]] = None,
         prepend_lead: bool = False,
+        skip_ae: bool = False,
+        film_type: str = "color_negative",
         use_continuous: bool = True,
     ) -> ScanResult:
-        del prepend_lead, use_continuous
+        del prepend_lead, skip_ae, film_type, use_continuous
         t0 = time.perf_counter()
+        if self.is_single_slide_adapter:
+            eff_len = min(float(length_mm), self.MAX_SINGLE_PASS_MM) if float(length_mm) > 0.0 else self.MAX_SINGLE_PASS_MM
+            eff_h = min(float(height_mm), self.MAX_X_MM)
+            eff_dpi = max(int(dpi), 400)
+            rgb_u16, _ = self._render_region(
+                x_mm=0.0,
+                y_mm=0.0,
+                w_mm=eff_h,
+                h_mm=eff_len,
+                dpi=eff_dpi,
+                include_ir=False,
+                progress_cb=progress_cb,
+                cancel_event=cancel_event,
+            )
+            return ScanResult(
+                rgb=rgb_u16,
+                ir=None,
+                dpi=eff_dpi,
+                bit_depth=self.profile.max_bits,
+                width_px=rgb_u16.shape[1],
+                height_px=rgb_u16.shape[0],
+                x_mm=0.0,
+                y_mm=0.0,
+                w_mm=eff_h,
+                h_mm=eff_len,
+                elapsed_s=time.perf_counter() - t0,
+            )
         rgb_u16, _ = self._render_region(
             x_mm=0.0,
             y_mm=0.0,

@@ -20,6 +20,12 @@ try:
 except Exception:  # pragma: no cover
     cv2 = None
 
+from .hdr_exposure import (
+    DualExposureConfig,
+    DualExposureDiagnostics,
+    compute_high_pass_exposures,
+    merge_dual_exposure,
+)
 from .panorama import (
     DEFAULT_MAX_PANORAMA_MM,
     SeamStitchStats,
@@ -535,6 +541,10 @@ class CoolscanScanner:
     LS50_Y_SCALE = 1.0195
     LS5000_Y_SCALE = 1.0195  # LS-5000 실기 400/2000/4000 DPI 타일 정합 실측 모터 이송비 (오버뷰 피치는 LS5000_OVERVIEW_LINE_PITCH_MUD로 분리)
     LS50_MAX_BASE_MUD = 2500
+    LS5000_MAX_BASE_MUD = 854  # LS-5000 SA-21 F6 bd_starts[0] <= 856 (7의 배수 최대값 = 7 * 122)
+    LS5000_SLOT6_Y_CORR_MM = -0.52  # LS-5000 SA-21 Slot 6(F6, target_y_mud >= 30000) 말단 롤러 이송 보정
+    # Nikon LS-5000 power-on neutral slide reference exposures (avoids C-41 orange-mask defaults)
+    SLIDE_FIXED_EXPOSURES: dict[int, int] = {1: 58566, 2: 53629, 3: 45359}
 
     def _log_debug(self, func_name: str, details: dict) -> None:
         """Write detailed scan/hardware operation log to logs/scan_debug.log without locking."""
@@ -570,7 +580,16 @@ class CoolscanScanner:
         return round(self.profile.slot_max_h_mud * 25.4 / self.profile.mud, 2)
 
     @property
+    def is_single_slide_adapter(self) -> bool:
+        """Return True only when MA-21 single slide mount adapter ('Mount') is attached (never SA-21/LS-9000/None)."""
+        if self.profile.model_key == "LS-9000" or self._adapter is None:
+            return False
+        return self._adapter.model == "MA-21" or self._adapter.raw_code == "Mount"
+
+    @property
     def max_panorama_mm(self) -> float:
+        if self.is_single_slide_adapter:
+            return self.max_single_pass_mm
         span_mud = max(
             int(self.profile.max_y_mud),
             self.profile.max_slots * self.profile.slot_pitch_mud,
@@ -579,7 +598,15 @@ class CoolscanScanner:
         return round(min(float(self.profile.max_panorama_mm), max_strip_mm), 2)
 
     @property
+    def max_frame_length_mm(self) -> float:
+        if self.is_single_slide_adapter:
+            return self.max_single_pass_mm
+        return self.max_panorama_mm if self.supports_panorama_tiling else self.max_single_pass_mm
+
+    @property
     def supports_panorama_tiling(self) -> bool:
+        if self.is_single_slide_adapter:
+            return False
         return bool(self.profile.supports_panorama_tiling)
 
     def _is_ls9000_fh869_holder(self) -> bool:
@@ -605,7 +632,9 @@ class CoolscanScanner:
 
     @property
     def strip_length_mm(self) -> float:
-        """Usable strip/holder length along feed axis (232mm for 35mm SA-21; holder-specific for LS-9000)."""
+        """Usable strip/holder length along feed axis (MA-21 single slide; 232mm for SA-21; holder-specific for LS-9000)."""
+        if self.is_single_slide_adapter:
+            return self.max_single_pass_mm
         if self.profile.model_key != "LS-9000":
             return 232.0
         max_y_mm = round(self._max_y_span_mud() * 25.4 / max(1, self.profile.mud), 2)
@@ -620,6 +649,8 @@ class CoolscanScanner:
         return round(min(200.0, max_y_mm), 2) if max_y_mm >= 180.0 else max_y_mm
 
     def _max_y_span_mud(self) -> int:
+        if self.is_single_slide_adapter:
+            return int(self.profile.slot_max_h_mud)
         if self.profile.model_key == "LS-9000":
             if int(self.profile.max_y_mud) > 0:
                 return int(self.profile.max_y_mud)
@@ -640,7 +671,10 @@ class CoolscanScanner:
         self._auto_transport = transport is None
         self._cached_exposures: Optional[dict[int, int]] = None
         self._strip_overview_exposures: Optional[dict[int, int]] = None
+        self._last_dual_base_exposures: Optional[dict[int, int]] = None
+        self._last_dual_high_exposures: Optional[dict[int, int]] = None
         self._y_offset_override_mm: Optional[float] = None
+        self._ma21_y_offset_mm: float = 0.0
         self._overview_lead_mm: float = 0.0
         self._last_overview_result: Optional["ScanResult"] = None
         if transport is not None and transport.summary is not None:
@@ -657,6 +691,8 @@ class CoolscanScanner:
         self._last_ls9000_ae_probe: Optional[dict] = None
 
     def default_y_offset_mm(self) -> float:
+        if self.is_single_slide_adapter:
+            return 0.0
         if self.profile.model_key == "LS-50":
             return float(self.LS50_Y_OFFSET_MM)
         if self.profile.model_key == "LS-5000":
@@ -666,14 +702,21 @@ class CoolscanScanner:
         return float(self.LS4000_Y_OFFSET_MM)
 
     def get_y_offset_mm(self) -> float:
+        if self.is_single_slide_adapter:
+            return float(self._ma21_y_offset_mm)
         if self._y_offset_override_mm is not None:
             return float(self._y_offset_override_mm)
         return self.default_y_offset_mm()
 
     def set_y_offset_mm(self, offset_mm: Optional[float]) -> None:
+        if self.is_single_slide_adapter:
+            self._ma21_y_offset_mm = 0.0 if offset_mm is None else float(offset_mm)
+            return
         self._y_offset_override_mm = None if offset_mm is None else float(offset_mm)
 
     def y_scale(self) -> float:
+        if self.is_single_slide_adapter:
+            return 1.0
         if self.profile.model_key == "LS-50":
             return float(self.LS50_Y_SCALE)
         if self.profile.model_key == "LS-5000":
@@ -1300,33 +1343,36 @@ class CoolscanScanner:
         hw_y_start_mud: int,
         max_slots: int,
         slot_pitch_mud: int,
+        max_base_mud: int = LS50_MAX_BASE_MUD,
     ) -> list[tuple[int, int]]:
-        """Build 6-slot LS-50 boundary ranges anchored near y=0 when hw_y falls just below a 6000-MUD slot boundary."""
+        """Build 6-slot LS-50/LS-5000 boundary ranges anchored near y=0 when hw_y falls above max_base_mud."""
         hw_y = max(0, int(hw_y_start_mud))
+        max_base = max(0, int(max_base_mud))
         slot_idx = min(max_slots - 1, hw_y // slot_pitch_mud)
         raw_base = max(0, hw_y - slot_idx * slot_pitch_mud)
-        if raw_base <= CoolscanScanner.LS50_MAX_BASE_MUD or slot_idx >= max_slots - 1:
-            base = min(CoolscanScanner.LS50_MAX_BASE_MUD, raw_base)
+        if raw_base <= max_base or (slot_idx >= max_slots - 1 and max_base >= CoolscanScanner.LS50_MAX_BASE_MUD):
+            base = min(max_base, raw_base)
             return [
                 (base + i * slot_pitch_mud, base + (i + 1) * slot_pitch_mud - 1)
                 for i in range(max_slots)
             ]
 
-        target_slot = min(max_slots - 1, slot_idx + 1)
+        target_slot = min(max_slots - 1, slot_idx + 1) if slot_idx < max_slots - 1 else max_slots - 1
         starts = [0]
         for i in range(1, target_slot):
             s_i, _, _ = CoolscanScanner._encode_transport_origin(
-                int(round(hw_y_start_mud * i / target_slot))
+                int(round(hw_y * i / target_slot))
             )
-            s_i = max(starts[-1] + 7, min(hw_y_start_mud - 7 * (target_slot - i), s_i))
+            s_i = max(starts[-1] + 7, min(hw_y - 7 * (target_slot - i), s_i))
             starts.append(s_i)
         for j in range(target_slot, max_slots):
-            starts.append(hw_y_start_mud + (j - target_slot) * slot_pitch_mud)
+            starts.append(hw_y + (j - target_slot) * slot_pitch_mud)
 
+        max_end = max_slots * slot_pitch_mud + CoolscanScanner.LS50_MAX_BASE_MUD - 1
         ranges: list[tuple[int, int]] = []
         for i in range(len(starts) - 1):
             ranges.append((starts[i], starts[i + 1] - 1))
-        ranges.append((starts[-1], starts[-1] + slot_pitch_mud - 1))
+        ranges.append((starts[-1], min(max_end, starts[-1] + slot_pitch_mud - 1)))
         return ranges
 
     @staticmethod
@@ -1474,6 +1520,12 @@ class CoolscanScanner:
         """Eject strip film from SA-21 using RESERVE + 0xE0(0xD0, 13B) + 0xC1 with 0x02/04/02 init recovery."""
         self._cached_exposures = None
         self._overview_lead_mm = 0.0
+        if self.is_single_slide_adapter:
+            self._log_debug("eject_film_manual_ma21", {
+                "model": self.profile.model_key,
+                "adapter": self.display_adapter_name(),
+            })
+            return
         reserved = False
         try:
             self.open()
@@ -1882,7 +1934,12 @@ class CoolscanScanner:
         w[43] = 0x04 if (skip_shading and self.profile.model_key == "LS-9000") else 0x02
         w[44] = 0x02
         w[45] = 0xFF
-        struct.pack_into(">I", w, 46, 0 if wid == 9 else max(1, int(exposure)))
+        exp_val = (
+            0
+            if (wid == 9 or (scan_kind == 0x40 and int(exposure) == 0))
+            else max(1, int(exposure))
+        )
+        struct.pack_into(">I", w, 46, exp_val)
 
         cdb = bytes([0x24, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x3A, self.profile.set_window_ctrl_byte])
         _, sense = self.transport.execute_cdb(
@@ -2066,48 +2123,74 @@ class CoolscanScanner:
                 )
             t_ae = time.perf_counter()
 
-            def _set_ae_windows() -> None:
-                for wid in (1, 2, 3):
-                    s_w = self._retry_on_sequence_error(
-                        lambda w_id=wid: self.set_window(
-                            wid=w_id,
-                            x_res=real_dpi,
-                            y_res=real_dpi,
-                            x_off_mud=x_off_mud,
-                            y_off_mud=y_off_mud,
-                            w_mud=w_mud,
-                            h_mud=h_mud,
-                            bpp=self.profile.max_bits,
-                            scan_kind=0x40,
-                            exposure=50000,
-                        ),
-                        cancel_event=cancel_event,
-                    )
-                    if not s_w.is_ok:
-                        raise self.ScannerSenseError(s_w, f"AE SET WINDOW(wid={wid}) 실패: {s_w.summary_ko()}")
+            def _run_ae_once(init_exp: int) -> tuple[dict[int, int], float, float]:
+                def _set_ae_windows() -> None:
+                    for wid in (1, 2, 3):
+                        s_w = self._retry_on_sequence_error(
+                            lambda w_id=wid, i_exp=init_exp: self.set_window(
+                                wid=w_id,
+                                x_res=real_dpi,
+                                y_res=real_dpi,
+                                x_off_mud=x_off_mud,
+                                y_off_mud=y_off_mud,
+                                w_mud=w_mud,
+                                h_mud=h_mud,
+                                bpp=self.profile.max_bits,
+                                scan_kind=0x40,
+                                exposure=i_exp,
+                            ),
+                            cancel_event=cancel_event,
+                        )
+                        if not s_w.is_ok:
+                            raise self.ScannerSenseError(s_w, f"AE SET WINDOW(wid={wid}) 실패: {s_w.summary_ko()}")
 
-            _set_ae_windows()
-
-            t_scan = time.perf_counter()
-            s_scan = self._issue_scan([1, 2, 3])
-            if self._is_command_sequence_error(s_scan):
-                self._cleanup_after_abort(needs_transport_recover=False)
-                self.wait_ready(timeout_s=10.0, poll_interval_s=0.1, cancel_event=cancel_event)
                 _set_ae_windows()
+
+                t_scan = time.perf_counter()
                 s_scan = self._issue_scan([1, 2, 3])
-            scan_s = time.perf_counter() - t_scan
-            if not s_scan.is_ok and not s_scan.is_busy_warming_up:
-                raise self.ScannerSenseError(s_scan, f"자동 노출(AE) 스캔 실패: {s_scan.summary_ko()}")
+                if self._is_command_sequence_error(s_scan):
+                    self._cleanup_after_abort(needs_transport_recover=False)
+                    self.wait_ready(timeout_s=10.0, poll_interval_s=0.1, cancel_event=cancel_event)
+                    _set_ae_windows()
+                    s_scan = self._issue_scan([1, 2, 3])
+                sc_s = time.perf_counter() - t_scan
+                if not s_scan.is_ok and not s_scan.is_busy_warming_up:
+                    raise self.ScannerSenseError(s_scan, f"자동 노출(AE) 스캔 실패: {s_scan.summary_ko()}")
 
-            t_wait = time.perf_counter()
-            self.wait_ready(timeout_s=60.0, poll_interval_s=0.05, cancel_event=cancel_event)
-            wait_s = time.perf_counter() - t_wait
+                t_wait = time.perf_counter()
+                self.wait_ready(timeout_s=60.0, poll_interval_s=0.05, cancel_event=cancel_event)
+                wt_s = time.perf_counter() - t_wait
 
-            exposures: dict[int, int] = {}
-            for wid in (1, 2, 3):
-                gw = self.get_window(wid)
-                exp = struct.unpack(">I", gw[54:58])[0] if len(gw) >= 58 else 60000
-                exposures[wid] = exp if exp > 0 else 60000
+                res_exp: dict[int, int] = {}
+                for wid in (1, 2, 3):
+                    gw = self.get_window(wid)
+                    exp = struct.unpack(">I", gw[54:58])[0] if len(gw) >= 58 else 60000
+                    res_exp[wid] = exp if exp > 0 else 60000
+                return res_exp, sc_s, wt_s
+
+            exposures, scan_s, wait_s = _run_ae_once(50000)
+            if (
+                self._last_dual_high_exposures is not None
+                and exposures == self._last_dual_high_exposures
+            ):
+                exposures_retry, scan_s_r, wait_s_r = _run_ae_once(0)
+                scan_s += scan_s_r
+                wait_s += wait_s_r
+                if exposures_retry == self._last_dual_high_exposures:
+                    fallback_exp = (
+                        dict(self._last_dual_base_exposures)
+                        if self._last_dual_base_exposures
+                        else dict(self.SLIDE_FIXED_EXPOSURES)
+                    )
+                    self._log_debug("measure_auto_exposure_stale_latch_fallback", {
+                        "model": self.profile.model_key,
+                        "dpi": real_dpi,
+                        "stale_exposures": exposures_retry,
+                        "fallback_exposures": fallback_exp,
+                    })
+                    exposures = fallback_exp
+                else:
+                    exposures = exposures_retry
             self._cached_exposures = exposures
             self._log_debug("measure_auto_exposure", {
                 "model": self.profile.model_key,
@@ -2478,15 +2561,34 @@ class CoolscanScanner:
         cancel_event: Optional[threading.Event] = None,
     ) -> list[int]:
         """Configure SA-21 slot boundaries (0x88) and frame table (0x8F) for a given hardware Y window."""
+        if self.is_single_slide_adapter:
+            y0 = max(0, int(hw_y_start_mud))
+            self._log_debug("apply_tile_boundaries", {
+                "model": self.profile.model_key,
+                "adapter": self.display_adapter_name(),
+                "hw_y_start_mud": y0,
+                "tile_h_mud": tile_h_mud,
+                "skipped": "MA-21",
+            })
+            return [y0]
         if self.profile.model_key == "LS-9000":
             # LS-9000 SL-1 motorized holder addresses full Y travel directly in SET WINDOW without 0x88/0x8F
             return [max(0, int(hw_y_start_mud))]
+        ls5000_non_uniform_oversized = False
         if self.profile.model_key in ("LS-50", "LS-5000"):
+            max_base_mud = (
+                self.LS5000_MAX_BASE_MUD if self.profile.model_key == "LS-5000" else self.LS50_MAX_BASE_MUD
+            )
             custom_ranges: Optional[list[tuple[int, int]]] = self._build_ls50_frame_table(
                 hw_y_start_mud,
                 self.profile.max_slots,
                 self.profile.slot_pitch_mud,
+                max_base_mud=max_base_mud,
             )
+            if self.profile.model_key == "LS-5000" and custom_ranges is not None:
+                ls5000_non_uniform_oversized = any(
+                    (y1 - y0 + 1) > self.profile.slot_pitch_mud for y0, y1 in custom_ranges
+                )
         else:
             custom_ranges = self._build_ls4000_tile_boundaries(
                 hw_y_start_mud,
@@ -2495,35 +2597,82 @@ class CoolscanScanner:
                 self.profile.slot_pitch_mud,
             )
 
-        def _send_bd() -> SenseInfo:
-            if custom_ranges is None:
+        def _commit_ranges(
+            target_ranges: Optional[list[tuple[int, int]]],
+        ) -> tuple[list[int], SenseInfo, Optional[SenseInfo]]:
+            def _send_bd() -> SenseInfo:
+                if target_ranges is None:
+                    return self.set_strip_boundaries(
+                        n_frames=self.profile.max_slots,
+                        frame_step_mud=self.profile.slot_pitch_mud,
+                        max_x_mud=self.profile.max_x_mud,
+                        base_offset_mud=0,
+                    )
                 return self.set_strip_boundaries(
-                    n_frames=self.profile.max_slots,
-                    frame_step_mud=self.profile.slot_pitch_mud,
                     max_x_mud=self.profile.max_x_mud,
-                    base_offset_mud=0,
+                    frame_ranges_mud=target_ranges,
                 )
-            return self.set_strip_boundaries(
-                max_x_mud=self.profile.max_x_mud,
-                frame_ranges_mud=custom_ranges,
+
+            cur_starts = (
+                [i * self.profile.slot_pitch_mud for i in range(self.profile.max_slots)]
+                if target_ranges is None
+                else [y0 for y0, _ in target_ranges]
             )
+            s_bd_cur = self._retry_on_ua(_send_bd)
+            if not s_bd_cur.is_ok:
+                try:
+                    self.abort()
+                    self.wait_ready(timeout_s=10.0, poll_interval_s=0.1, cancel_event=cancel_event)
+                except InterruptedError:
+                    raise
+                except Exception:
+                    pass
+                s_bd_cur = self._retry_on_ua(_send_bd)
+            if not s_bd_cur.is_ok:
+                return cur_starts, s_bd_cur, None
 
-        starts = (
-            [i * self.profile.slot_pitch_mud for i in range(self.profile.max_slots)]
-            if custom_ranges is None
-            else [y0 for y0, _ in custom_ranges]
-        )
+            s_8f_cur = self._retry_on_ua(lambda: self.set_frame_table_8f(cur_starts))
+            if not s_8f_cur.is_ok:
+                try:
+                    self.abort()
+                    self.wait_ready(timeout_s=10.0, poll_interval_s=0.1, cancel_event=cancel_event)
+                except InterruptedError:
+                    raise
+                except Exception:
+                    pass
+                s_8f_cur = self._retry_on_ua(lambda: self.set_frame_table_8f(cur_starts))
+            return cur_starts, s_bd_cur, s_8f_cur
 
-        s_bd = self._retry_on_ua(_send_bd)
-        if not s_bd.is_ok:
-            try:
-                self.abort()
-                self.wait_ready(timeout_s=10.0, poll_interval_s=0.1, cancel_event=cancel_event)
-            except InterruptedError:
+        try:
+            starts, s_bd, s_8f = _commit_ranges(custom_ranges)
+        except InterruptedError:
+            raise
+        except Exception as exc:
+            if not ls5000_non_uniform_oversized:
                 raise
-            except Exception:
-                pass
-            s_bd = self._retry_on_ua(_send_bd)
+            starts, s_bd, s_8f = [], SenseInfo(b"", 0x02, 0x05, 0x24, 0x00), None
+            self._log_debug("apply_tile_boundaries_fallback_exc", {
+                "model": self.profile.model_key,
+                "hw_y_start_mud": hw_y_start_mud,
+                "error": repr(exc),
+            })
+
+        if ls5000_non_uniform_oversized and (not s_bd.is_ok or s_8f is None or not s_8f.is_ok):
+            fb_base = self.LS5000_MAX_BASE_MUD
+            fallback_ranges = [
+                (fb_base + i * self.profile.slot_pitch_mud, fb_base + (i + 1) * self.profile.slot_pitch_mud - 1)
+                for i in range(self.profile.max_slots)
+            ]
+            self._log_debug("apply_tile_boundaries_fallback", {
+                "model": self.profile.model_key,
+                "hw_y_start_mud": hw_y_start_mud,
+                "rejected_starts": starts,
+                "s_bd": s_bd.summary_ko(),
+                "s_8f": s_8f.summary_ko() if s_8f is not None else "None",
+                "fallback_base_mud": fb_base,
+            })
+            starts, s_bd, s_8f = _commit_ranges(fallback_ranges)
+
         if not s_bd.is_ok:
             self._log_debug("apply_tile_boundaries", {
                 "model": self.profile.model_key,
@@ -2534,16 +2683,7 @@ class CoolscanScanner:
             })
             raise self.ScannerSenseError(s_bd, f"SET BOUNDARY 실패: {s_bd.summary_ko()}")
 
-        s_8f = self._retry_on_ua(lambda: self.set_frame_table_8f(starts))
-        if not s_8f.is_ok:
-            try:
-                self.abort()
-                self.wait_ready(timeout_s=10.0, poll_interval_s=0.1, cancel_event=cancel_event)
-            except InterruptedError:
-                raise
-            except Exception:
-                pass
-            s_8f = self._retry_on_ua(lambda: self.set_frame_table_8f(starts))
+        assert s_8f is not None
         self._log_debug("apply_tile_boundaries", {
             "model": self.profile.model_key,
             "hw_y_start_mud": hw_y_start_mud,
@@ -2634,6 +2774,37 @@ class CoolscanScanner:
 
         return out_rgb, out_ir
 
+    def _restore_base_exposures_after_dual_pass(
+        self,
+        *,
+        base_exposures: dict[int, int],
+        x_off_mud: int,
+        y_off_mud: int,
+        w_mud: int,
+        h_mud: int,
+        real_dpi: int,
+        bit_depth: int,
+    ) -> None:
+        """Restore 0 EV base exposures to hardware RGB windows and cache so Pass-2 boosted exposures never latch."""
+        self._cached_exposures = {int(k): int(v) for k, v in base_exposures.items()}
+        try:
+            for wid in (1, 2, 3):
+                if wid in base_exposures:
+                    self.set_window(
+                        wid=wid,
+                        x_res=real_dpi,
+                        y_res=real_dpi,
+                        x_off_mud=x_off_mud,
+                        y_off_mud=y_off_mud,
+                        w_mud=w_mud,
+                        h_mud=h_mud,
+                        bpp=bit_depth,
+                        scan_kind=0x01,
+                        exposure=int(base_exposures[wid]),
+                    )
+        except Exception:
+            pass
+
     def scan_window(
         self,
         x_mm: float,
@@ -2650,21 +2821,33 @@ class CoolscanScanner:
         skip_ae: bool = False,
         y_offset_mm: Optional[float] = None,
         fast_preview: bool = False,
+        dual_exposure: bool = False,
+        dual_exposure_ev: float = 1.5,
+        film_type: str = "color_negative",
     ) -> ScanResult:
         """Execute a single continuous scan (SET WINDOW 1회 → SCAN 1회 → READ 루프 → 단일 이미지 반환)."""
         t0 = time.perf_counter()
         self._prepare_and_wait_ready(cancel_event=cancel_event)
         mud = self.profile.mud
+        do_dual_exp = bool(dual_exposure and not fast_preview)
         effective_samples = (
-            int(multisampling)
-            if (self.profile.supports_multisampling and int(multisampling) in (1, 2, 4, 8, 16))
-            else 1
+            1
+            if do_dual_exp
+            else (
+                int(multisampling)
+                if (self.profile.supports_multisampling and int(multisampling) in (1, 2, 4, 8, 16))
+                else 1
+            )
         )
 
         pitch, real_dpi, x_off_mud, y_start_mud, lw, h_mud = self._compute_window_geometry(
             x_mm=x_mm, y_mm=y_mm, w_mm=w_mm, h_mm=h_mm, dpi=dpi
         )
-        if h_mud > self.profile.slot_max_h_mud and self.profile.supports_panorama_tiling:
+        if (
+            h_mud > self.profile.slot_max_h_mud
+            and self.profile.supports_panorama_tiling
+            and not self.is_single_slide_adapter
+        ):
             return self._scan_panorama_tiled(
                 x_mm=x_mm,
                 y_mm=y_mm,
@@ -2674,12 +2857,15 @@ class CoolscanScanner:
                 bit_depth=bit_depth,
                 include_ir=include_ir,
                 autofocus_first=autofocus_first,
-                multisampling=multisampling,
+                multisampling=effective_samples,
                 cancel_event=cancel_event,
                 progress_cb=progress_cb,
                 skip_ae=skip_ae,
                 y_offset_mm=y_offset_mm,
                 fast_preview=fast_preview,
+                dual_exposure=dual_exposure,
+                dual_exposure_ev=dual_exposure_ev,
+                film_type=film_type,
                 t0=t0,
             )
 
@@ -2713,6 +2899,15 @@ class CoolscanScanner:
         holder_y_origin_mm = self._ls9000_holder_y_origin_mm()
         calibrated_y_mm = max(0.0, (y_mm - lead_mm) * self.y_scale() + eff_offset_mm + holder_y_origin_mm)
         target_y_mud = int(round(calibrated_y_mm * mud / 25.4))
+        slot6_corr_mm = 0.0
+        if (
+            self.profile.model_key == "LS-5000"
+            and not self.is_single_slide_adapter
+            and target_y_mud >= (self.profile.max_slots - 1) * self.profile.slot_pitch_mud
+        ):
+            slot6_corr_mm = float(self.LS5000_SLOT6_Y_CORR_MM)
+            calibrated_y_mm = max(0.0, calibrated_y_mm + slot6_corr_mm)
+            target_y_mud = int(round(calibrated_y_mm * mud / 25.4))
 
         # 2. LS-50/LS-5000/LS-4000은 7 MUD 단위 정렬, LS-9000은 전동 홀더 전체 Y범위 직접 지정
         max_span_mud = self._max_y_span_mud()
@@ -2724,14 +2919,18 @@ class CoolscanScanner:
 
         hw_lh = max(2, hw_h_mud // pitch_y)
 
-        if self.profile.model_key == "LS-9000":
+        if self.profile.model_key == "LS-9000" or self.is_single_slide_adapter:
             planned_ranges = None
             bd_starts = [hw_y_start_mud]
         elif self.profile.model_key in ("LS-50", "LS-5000"):
+            max_base_mud = (
+                self.LS5000_MAX_BASE_MUD if self.profile.model_key == "LS-5000" else self.LS50_MAX_BASE_MUD
+            )
             planned_ranges = self._build_ls50_frame_table(
                 hw_y_start_mud,
                 self.profile.max_slots,
                 self.profile.slot_pitch_mud,
+                max_base_mud=max_base_mud,
             )
             bd_starts = [y0 for y0, _ in planned_ranges]
         else:
@@ -2752,8 +2951,10 @@ class CoolscanScanner:
         )
 
         self._log_debug("scan_window", {
+            "adapter": self.display_adapter_name(),
             "requested_mm": f"x={x_mm:.2f}, y={y_mm:.2f}, w={w_mm:.2f}, h={h_mm:.2f}, dpi={dpi}, bpp={bit_depth}",
             "y_offset_mm": f"{eff_offset_mm:+.2f}",
+            "slot6_corr_mm": f"{slot6_corr_mm:+.2f}",
             "overview_lead_mm": f"{lead_mm:.2f}",
             "skip_ae": skip_ae,
             "target_vs_hw_mud": target_vs_hw_str,
@@ -2773,7 +2974,7 @@ class CoolscanScanner:
             if not s_ms.is_ok:
                 raise self.ScannerSenseError(s_ms, f"MODE SELECT({self.profile.mud}) 실패: {s_ms.summary_ko()}")
 
-            self._apply_tile_transport_boundaries(
+            bd_starts = self._apply_tile_transport_boundaries(
                 hw_y_start_mud,
                 hw_h_mud,
                 cancel_event=cancel_event,
@@ -2788,12 +2989,18 @@ class CoolscanScanner:
                 focus_pos = af_res.get("focus_pos")
 
             if skip_ae:
-                base_exp = self._strip_overview_exposures or self._cached_exposures
-                exposures = (
-                    dict(base_exp)
-                    if base_exp
-                    else {1: 72851, 2: 112781, 3: 126529}
-                )
+                if (
+                    film_type in ("slide_positive", "positive")
+                    and self.profile.model_key != "LS-9000"
+                ):
+                    exposures = dict(self.SLIDE_FIXED_EXPOSURES)
+                else:
+                    base_exp = self._strip_overview_exposures or self._cached_exposures
+                    exposures = (
+                        dict(base_exp)
+                        if base_exp
+                        else {1: 72851, 2: 112781, 3: 126529}
+                    )
             else:
                 if progress_cb:
                     progress_cb(0.10, "자동 노출(AE · 중앙 30%) 측정 중...")
@@ -2821,66 +3028,135 @@ class CoolscanScanner:
                         cancel_event=cancel_event,
                     )
 
-            acc_rgb: Optional[np.ndarray] = None
-            acc_ir: Optional[np.ndarray] = None
-            total_units = effective_samples
-            for sample_idx in range(effective_samples):
-                if cancel_event and cancel_event.is_set():
-                    raise InterruptedError("사용자 요청으로 스캔이 취소되었습니다.")
+            do_dual_exp = bool(dual_exposure and not fast_preview)
+            eff_dual_ev = max(0.25, float(dual_exposure_ev)) if do_dual_exp else 0.0
 
-                def single_cb(
-                    frac: float,
-                    msg: str,
-                    s_idx: int = sample_idx,
-                ) -> None:
-                    if progress_cb:
-                        overall = 0.15 + 0.85 * ((s_idx + frac) / total_units)
-                        if effective_samples > 1:
-                            pass_msg = f"샘플링 {s_idx + 1}/{effective_samples}회차 스캔 중... ({msg})"
-                        else:
-                            pass_msg = msg
-                        progress_cb(overall, pass_msg)
+            def _acquire_averaged_pass(
+                pass_exposures: dict[int, int],
+                pass_include_ir: bool,
+                p_start: float,
+                p_span: float,
+                pass_prefix: str = "",
+            ) -> tuple[np.ndarray, Optional[np.ndarray]]:
+                acc_rgb_p: Optional[np.ndarray] = None
+                acc_ir_p: Optional[np.ndarray] = None
+                for sample_idx in range(effective_samples):
+                    if cancel_event and cancel_event.is_set():
+                        raise InterruptedError("사용자 요청으로 스캔이 취소되었습니다.")
 
-                pass_rgb, pass_ir = self._scan_single_tile(
-                    x_off_mud=x_off_mud,
-                    y_off_mud=hw_y_start_mud,
-                    lw=lw,
-                    lh=hw_lh,
-                    pitch=pitch,
-                    real_dpi=real_dpi,
-                    bit_depth=bit_depth,
-                    include_ir=include_ir,
-                    exposures=exposures,
-                    cancel_event=cancel_event,
-                    progress_cb=single_cb,
-                    y_dpi=y_dpi if use_ls9000_fast_preview else None,
-                    pitch_y=pitch_y if use_ls9000_fast_preview else None,
-                )
+                    def single_cb(
+                        frac: float,
+                        msg: str,
+                        s_idx: int = sample_idx,
+                    ) -> None:
+                        if progress_cb:
+                            overall = p_start + p_span * ((s_idx + frac) / effective_samples)
+                            if effective_samples > 1:
+                                pass_msg = f"{pass_prefix}샘플링 {s_idx + 1}/{effective_samples}회차 스캔 중... ({msg})"
+                            else:
+                                pass_msg = f"{pass_prefix}{msg}"
+                            progress_cb(overall, pass_msg)
 
-                if effective_samples == 1:
-                    acc_rgb, acc_ir = pass_rgb, pass_ir
-                else:
-                    if acc_rgb is None:
-                        acc_rgb = pass_rgb.astype(np.uint32)
+                    pass_rgb, pass_ir = self._scan_single_tile(
+                        x_off_mud=x_off_mud,
+                        y_off_mud=hw_y_start_mud,
+                        lw=lw,
+                        lh=hw_lh,
+                        pitch=pitch,
+                        real_dpi=real_dpi,
+                        bit_depth=bit_depth,
+                        include_ir=pass_include_ir,
+                        exposures=pass_exposures,
+                        cancel_event=cancel_event,
+                        progress_cb=single_cb,
+                        y_dpi=y_dpi if use_ls9000_fast_preview else None,
+                        pitch_y=pitch_y if use_ls9000_fast_preview else None,
+                    )
+
+                    if effective_samples == 1:
+                        acc_rgb_p, acc_ir_p = pass_rgb, pass_ir
                     else:
-                        acc_rgb += pass_rgb
-                    if pass_ir is not None:
-                        if acc_ir is None:
-                            acc_ir = pass_ir.astype(np.uint32)
+                        if acc_rgb_p is None:
+                            acc_rgb_p = pass_rgb.astype(np.uint32)
                         else:
-                            acc_ir += pass_ir
+                            acc_rgb_p += pass_rgb
+                        if pass_ir is not None:
+                            if acc_ir_p is None:
+                                acc_ir_p = pass_ir.astype(np.uint32)
+                            else:
+                                acc_ir_p += pass_ir
 
-            if effective_samples > 1:
-                assert acc_rgb is not None
-                out_dtype = np.uint16 if bit_depth > 8 else np.uint8
-                max_val = 65535 if bit_depth > 8 else 255
-                acc_rgb = np.clip((acc_rgb + (effective_samples // 2)) // effective_samples, 0, max_val).astype(out_dtype)
-                if acc_ir is not None:
-                    acc_ir = np.clip((acc_ir + (effective_samples // 2)) // effective_samples, 0, max_val).astype(out_dtype)
+                if effective_samples > 1:
+                    assert acc_rgb_p is not None
+                    out_dtype = np.uint16 if bit_depth > 8 else np.uint8
+                    max_val = 65535 if bit_depth > 8 else 255
+                    acc_rgb_p = np.clip((acc_rgb_p + (effective_samples // 2)) // effective_samples, 0, max_val).astype(out_dtype)
+                    if acc_ir_p is not None:
+                        acc_ir_p = np.clip((acc_ir_p + (effective_samples // 2)) // effective_samples, 0, max_val).astype(out_dtype)
 
-            assert acc_rgb is not None
-            full_rgb = acc_rgb
-            full_ir = acc_ir
+                assert acc_rgb_p is not None
+                return acc_rgb_p, acc_ir_p
+
+            dual_exp_info: Optional[dict] = None
+            reported_dual_ev = eff_dual_ev
+            if do_dual_exp:
+                full_rgb, full_ir = _acquire_averaged_pass(
+                    exposures, include_ir, 0.15, 0.40, "듀얼 노출 1/2 (기준) · "
+                )
+                max_dual_exp = 420_000 if self.profile.model_key == "LS-9000" else 600_000
+                high_exposures = compute_high_pass_exposures(
+                    exposures, eff_dual_ev, max_exposure=max_dual_exp
+                )
+                self._last_dual_base_exposures = {int(k): int(v) for k, v in exposures.items()}
+                self._last_dual_high_exposures = {int(k): int(v) for k, v in high_exposures.items()}
+                exp_ratios = [
+                    float(high_exposures[w]) / float(max(1, exposures[w]))
+                    for w in (1, 2, 3)
+                    if w in exposures and w in high_exposures
+                ]
+                actual_dual_ev = (
+                    math.log2(max(1.0, float(np.median(exp_ratios))))
+                    if exp_ratios
+                    else eff_dual_ev
+                )
+                reported_dual_ev = (
+                    eff_dual_ev
+                    if abs(actual_dual_ev - eff_dual_ev) < 0.02
+                    else round(actual_dual_ev, 2)
+                )
+                self.wait_ready(timeout_s=30.0, poll_interval_s=0.01, cancel_event=cancel_event)
+                restore_lw = lw - 1 if (bit_depth <= 8 and (lw & 1) and lw > 2) else lw
+                try:
+                    high_rgb, _ = _acquire_averaged_pass(
+                        high_exposures, False, 0.55, 0.40, f"듀얼 노출 2/2 (+{reported_dual_ev:.1f} EV) · "
+                    )
+                finally:
+                    self._restore_base_exposures_after_dual_pass(
+                        base_exposures=exposures,
+                        x_off_mud=x_off_mud,
+                        y_off_mud=hw_y_start_mud,
+                        w_mud=restore_lw * pitch,
+                        h_mud=hw_h_mud,
+                        real_dpi=real_dpi,
+                        bit_depth=bit_depth,
+                    )
+                if progress_cb:
+                    progress_cb(0.96, "듀얼 노출 서브픽셀 정렬 및 선형 병합 중...")
+                full_rgb, dual_diag = merge_dual_exposure(
+                    full_rgb, high_rgb, ev_offset=actual_dual_ev
+                )
+                dual_exp_info = asdict(dual_diag)
+                self._log_debug("dual_exposure_merge", {
+                    "model": self.profile.model_key,
+                    "adapter": self.display_adapter_name(),
+                    "dpi": real_dpi,
+                    "base_exposures": exposures,
+                    "high_exposures": high_exposures,
+                    "actual_dual_ev": round(actual_dual_ev, 3),
+                    **dual_exp_info,
+                })
+            else:
+                full_rgb, full_ir = _acquire_averaged_pass(exposures, include_ir, 0.15, 0.85, "")
             out_dpi = real_dpi
             if use_ls9000_fast_preview and pitch_y > pitch and full_rgb.shape[1] >= 4:
                 # Resample asymmetric 666x333 fast preview along X to exact square 333 DPI
@@ -2918,6 +3194,7 @@ class CoolscanScanner:
             hw_y_mm = hw_y_start_mud * 25.4 / mud
             if (
                 self.profile.model_key == "LS-5000"
+                and not self.is_single_slide_adapter
                 and self._last_overview_result is not None
                 and real_dpi <= 600
             ):
@@ -2937,9 +3214,26 @@ class CoolscanScanner:
                     if imp_off is not None:
                         m_y_mm = (float(hw_y_mm) - float(imp_off)) / max(1e-6, y_sc)
                         d_mm = m_y_mm - float(y_mm)
+                        raw_d_mm: Optional[float] = d_mm
                     else:
                         m_y_mm = None
                         d_mm = None
+                        raw_imp_off, _ = estimate_y_offset_from_probe(
+                            overview_rgb=ov.rgb,
+                            overview_h_mm=float(ov.h_mm),
+                            probe_rgb=full_rgb,
+                            probe_h_mm=float(actual_h_mm),
+                            probe_hw_y_mm=float(hw_y_mm),
+                            probe_req_y_mm=float(y_mm),
+                            y_scale=y_sc,
+                            min_confidence=0.0,
+                            overview_lead_mm=float(self._overview_lead_mm),
+                        )
+                        if raw_imp_off is not None:
+                            raw_m_y_mm = (float(hw_y_mm) - float(raw_imp_off)) / max(1e-6, y_sc)
+                            raw_d_mm = raw_m_y_mm - float(y_mm)
+                        else:
+                            raw_d_mm = None
                     self._log_debug("ls5000_frame_ov_diag", {
                         "req_y_mm": f"{y_mm:.2f}",
                         "hw_y_mm": f"{hw_y_mm:.2f}",
@@ -2947,7 +3241,10 @@ class CoolscanScanner:
                         "implied_offset_mm": f"{imp_off:+.2f}" if imp_off is not None else "None",
                         "matched_y_mm": f"{m_y_mm:.2f}" if m_y_mm is not None else "None",
                         "delta_mm": f"{d_mm:+.2f}" if d_mm is not None else "None",
+                        "raw_delta_mm": f"{raw_d_mm:+.2f}" if raw_d_mm is not None else "None",
                         "conf": f"{diag_conf:.4f}",
+                        "bd_starts_0": int(bd_starts[0]) if bd_starts else 0,
+                        "bd_starts": bd_starts,
                     })
                 except Exception:
                     pass
@@ -2967,6 +3264,9 @@ class CoolscanScanner:
                 focus_pos=focus_pos,
                 multisampling=effective_samples,
                 exposures={int(k): int(v) for k, v in exposures.items()},
+                dual_exposure=do_dual_exp,
+                dual_exposure_ev=reported_dual_ev,
+                dual_exposure_info=dual_exp_info,
             )
 
         except BaseException as exc:
@@ -2999,6 +3299,9 @@ class CoolscanScanner:
         skip_ae: bool = False,
         y_offset_mm: Optional[float] = None,
         fast_preview: bool = False,
+        dual_exposure: bool = False,
+        dual_exposure_ev: float = 1.5,
+        film_type: str = "color_negative",
         t0: Optional[float] = None,
     ) -> ScanResult:
         """Execute multi-tile seamless panorama scan (>37.84mm) with single center AF/AE lock and raw RGB+IR stitch."""
@@ -3006,10 +3309,15 @@ class CoolscanScanner:
             t0 = time.perf_counter()
 
         mud = self.profile.mud
+        do_dual_exp = bool(dual_exposure and not fast_preview)
         effective_samples = (
-            int(multisampling)
-            if (self.profile.supports_multisampling and int(multisampling) in (1, 2, 4, 8, 16))
-            else 1
+            1
+            if do_dual_exp
+            else (
+                int(multisampling)
+                if (self.profile.supports_multisampling and int(multisampling) in (1, 2, 4, 8, 16))
+                else 1
+            )
         )
         pitch, real_dpi, x_off_mud, _, lw, _ = self._compute_window_geometry(
             x_mm=x_mm, y_mm=y_mm, w_mm=w_mm, h_mm=h_mm, dpi=dpi
@@ -3088,10 +3396,19 @@ class CoolscanScanner:
             )
 
         hw_tiles: list[dict] = []
+        slot6_thresh_mud = (self.profile.max_slots - 1) * self.profile.slot_pitch_mud
         for plan in tile_plans:
             cal_y_mm = max(0.0, (plan.req_y_mm - lead_mm) * y_scale + eff_offset_mm + holder_y_origin_mm)
+            raw_y_unclamped = int(round(cal_y_mm * mud / 25.4))
+            if (
+                self.profile.model_key == "LS-5000"
+                and not self.is_single_slide_adapter
+                and raw_y_unclamped >= slot6_thresh_mud
+            ):
+                cal_y_mm = max(0.0, cal_y_mm + float(self.LS5000_SLOT6_Y_CORR_MM))
+                raw_y_unclamped = int(round(cal_y_mm * mud / 25.4))
             raw_y_mud = min(
-                max(0, int(round(cal_y_mm * mud / 25.4))),
+                max(0, raw_y_unclamped),
                 max(0, max_span_mud - pitch_y * 2),
             )
             hw_y_mud = raw_y_mud if self.profile.model_key == "LS-9000" else ((raw_y_mud // 7) * 7)
@@ -3182,12 +3499,18 @@ class CoolscanScanner:
                 focus_pos = af_res.get("focus_pos")
 
             if skip_ae:
-                base_exp = self._strip_overview_exposures or self._cached_exposures
-                exposures = (
-                    dict(base_exp)
-                    if base_exp
-                    else {1: 72851, 2: 112781, 3: 126529}
-                )
+                if (
+                    film_type in ("slide_positive", "positive")
+                    and self.profile.model_key != "LS-9000"
+                ):
+                    exposures = dict(self.SLIDE_FIXED_EXPOSURES)
+                else:
+                    base_exp = self._strip_overview_exposures or self._cached_exposures
+                    exposures = (
+                        dict(base_exp)
+                        if base_exp
+                        else {1: 72851, 2: 112781, 3: 126529}
+                    )
             else:
                 if progress_cb:
                     progress_cb(0.09, "파노라마 중앙 30% 자동 노출(AE) 측정 중...")
@@ -3208,11 +3531,43 @@ class CoolscanScanner:
                     cancel_event=cancel_event,
                 )
 
+            do_dual_exp = bool(dual_exposure and not fast_preview)
+            eff_dual_ev = max(0.25, float(dual_exposure_ev)) if do_dual_exp else 0.0
+            max_dual_exp = 420_000 if self.profile.model_key == "LS-9000" else 600_000
+            high_exposures = (
+                compute_high_pass_exposures(exposures, eff_dual_ev, max_exposure=max_dual_exp)
+                if do_dual_exp
+                else {}
+            )
+            if do_dual_exp:
+                self._last_dual_base_exposures = {int(k): int(v) for k, v in exposures.items()}
+                self._last_dual_high_exposures = {int(k): int(v) for k, v in high_exposures.items()}
+                exp_ratios = [
+                    float(high_exposures[w]) / float(max(1, exposures[w]))
+                    for w in (1, 2, 3)
+                    if w in exposures and w in high_exposures
+                ]
+                actual_dual_ev = (
+                    math.log2(max(1.0, float(np.median(exp_ratios))))
+                    if exp_ratios
+                    else eff_dual_ev
+                )
+                reported_dual_ev = (
+                    eff_dual_ev
+                    if abs(actual_dual_ev - eff_dual_ev) < 0.02
+                    else round(actual_dual_ev, 2)
+                )
+            else:
+                actual_dual_ev = 0.0
+                reported_dual_ev = 0.0
+            passes_per_tile = 2 if do_dual_exp else 1
+
             n_tiles = len(hw_tiles)
-            total_units = n_tiles * effective_samples
+            total_units = n_tiles * effective_samples * passes_per_tile
             tiles_rgb: list[np.ndarray] = []
             tiles_ir: Optional[list[Optional[np.ndarray]]] = [] if include_ir else None
             frozen_tiles: list[dict] = []
+            tile_dual_diags: list[dict] = []
 
             for ti, tile in enumerate(hw_tiles):
                 if cancel_event and cancel_event.is_set():
@@ -3226,67 +3581,111 @@ class CoolscanScanner:
                         cancel_event=cancel_event,
                     )
 
-                    acc_rgb: Optional[np.ndarray] = None
-                    acc_ir: Optional[np.ndarray] = None
-                    for sample_idx in range(effective_samples):
-                        if cancel_event and cancel_event.is_set():
-                            raise InterruptedError("사용자 요청으로 스캔이 취소되었습니다.")
+                    def _acquire_tile_pass(
+                        pass_exposures: dict[int, int],
+                        pass_include_ir: bool,
+                        pass_idx: int,
+                        pass_tag: str = "",
+                    ) -> tuple[np.ndarray, Optional[np.ndarray]]:
+                        t_acc_rgb: Optional[np.ndarray] = None
+                        t_acc_ir: Optional[np.ndarray] = None
+                        for sample_idx in range(effective_samples):
+                            if cancel_event and cancel_event.is_set():
+                                raise InterruptedError("사용자 요청으로 스캔이 취소되었습니다.")
 
-                        unit_idx = ti * effective_samples + sample_idx
+                            unit_idx = (ti * passes_per_tile + pass_idx) * effective_samples + sample_idx
 
-                        def tile_cb(
-                            frac: float,
-                            msg: str,
-                            u_idx: int = unit_idx,
-                            t_idx: int = ti,
-                            s_idx: int = sample_idx,
-                        ) -> None:
-                            if progress_cb:
-                                overall = 0.12 + 0.80 * ((u_idx + frac) / max(1, total_units))
-                                if effective_samples > 1:
-                                    p_msg = f"파노라마 타일 {t_idx + 1}/{n_tiles} · 샘플링 {s_idx + 1}/{effective_samples} ({msg})"
-                                else:
-                                    p_msg = f"파노라마 타일 {t_idx + 1}/{n_tiles} 스캔 중 ({msg})"
-                                progress_cb(overall, p_msg)
+                            def tile_cb(
+                                frac: float,
+                                msg: str,
+                                u_idx: int = unit_idx,
+                                t_idx: int = ti,
+                                s_idx: int = sample_idx,
+                                p_tag: str = pass_tag,
+                            ) -> None:
+                                if progress_cb:
+                                    overall = 0.12 + 0.80 * ((u_idx + frac) / max(1, total_units))
+                                    if effective_samples > 1:
+                                        p_msg = f"파노라마 타일 {t_idx + 1}/{n_tiles}{p_tag} · 샘플링 {s_idx + 1}/{effective_samples} ({msg})"
+                                    else:
+                                        p_msg = f"파노라마 타일 {t_idx + 1}/{n_tiles}{p_tag} 스캔 중 ({msg})"
+                                    progress_cb(overall, p_msg)
 
-                        pass_rgb, pass_ir = self._scan_single_tile(
-                            x_off_mud=x_off_mud,
-                            y_off_mud=tile["hw_y_mud"],
-                            lw=lw,
-                            lh=tile["hw_lh"],
-                            pitch=pitch,
-                            real_dpi=real_dpi,
-                            bit_depth=bit_depth,
-                            include_ir=include_ir,
-                            exposures=exposures,
-                            cancel_event=cancel_event,
-                            progress_cb=tile_cb,
-                            y_dpi=y_dpi,
-                            pitch_y=pitch_y,
-                        )
+                            pass_rgb, pass_ir = self._scan_single_tile(
+                                x_off_mud=x_off_mud,
+                                y_off_mud=tile["hw_y_mud"],
+                                lw=lw,
+                                lh=tile["hw_lh"],
+                                pitch=pitch,
+                                real_dpi=real_dpi,
+                                bit_depth=bit_depth,
+                                include_ir=pass_include_ir,
+                                exposures=pass_exposures,
+                                cancel_event=cancel_event,
+                                progress_cb=tile_cb,
+                                y_dpi=y_dpi,
+                                pitch_y=pitch_y,
+                            )
 
-                        if effective_samples == 1:
-                            acc_rgb, acc_ir = pass_rgb, pass_ir
-                        else:
-                            if acc_rgb is None:
-                                acc_rgb = pass_rgb.astype(np.uint32)
+                            if effective_samples == 1:
+                                t_acc_rgb, t_acc_ir = pass_rgb, pass_ir
                             else:
-                                acc_rgb += pass_rgb
-                            if pass_ir is not None:
-                                if acc_ir is None:
-                                    acc_ir = pass_ir.astype(np.uint32)
+                                if t_acc_rgb is None:
+                                    t_acc_rgb = pass_rgb.astype(np.uint32)
                                 else:
-                                    acc_ir += pass_ir
+                                    t_acc_rgb += pass_rgb
+                                if pass_ir is not None:
+                                    if t_acc_ir is None:
+                                        t_acc_ir = pass_ir.astype(np.uint32)
+                                    else:
+                                        t_acc_ir += pass_ir
 
-                    if effective_samples > 1:
-                        assert acc_rgb is not None
-                        out_dtype = np.uint16 if bit_depth > 8 else np.uint8
-                        max_val = 65535 if bit_depth > 8 else 255
-                        acc_rgb = np.clip((acc_rgb + (effective_samples // 2)) // effective_samples, 0, max_val).astype(out_dtype)
-                        if acc_ir is not None:
-                            acc_ir = np.clip((acc_ir + (effective_samples // 2)) // effective_samples, 0, max_val).astype(out_dtype)
+                        if effective_samples > 1:
+                            assert t_acc_rgb is not None
+                            out_dtype = np.uint16 if bit_depth > 8 else np.uint8
+                            max_val = 65535 if bit_depth > 8 else 255
+                            t_acc_rgb = np.clip((t_acc_rgb + (effective_samples // 2)) // effective_samples, 0, max_val).astype(out_dtype)
+                            if t_acc_ir is not None:
+                                t_acc_ir = np.clip((t_acc_ir + (effective_samples // 2)) // effective_samples, 0, max_val).astype(out_dtype)
 
-                    assert acc_rgb is not None
+                        assert t_acc_rgb is not None
+                        return t_acc_rgb, t_acc_ir
+
+                    if do_dual_exp:
+                        acc_rgb, acc_ir = _acquire_tile_pass(exposures, include_ir, 0, " [듀얼 1/2]")
+                        self.wait_ready(timeout_s=30.0, poll_interval_s=0.01, cancel_event=cancel_event)
+                        restore_lw = lw - 1 if (bit_depth <= 8 and (lw & 1) and lw > 2) else lw
+                        try:
+                            tile_high_rgb, _ = _acquire_tile_pass(
+                                high_exposures, False, 1, f" [듀얼 2/2 +{reported_dual_ev:.1f}EV]"
+                            )
+                        finally:
+                            self._restore_base_exposures_after_dual_pass(
+                                base_exposures=exposures,
+                                x_off_mud=x_off_mud,
+                                y_off_mud=tile["hw_y_mud"],
+                                w_mud=restore_lw * pitch,
+                                h_mud=tile["hw_h_mud"],
+                                real_dpi=real_dpi,
+                                bit_depth=bit_depth,
+                            )
+                        acc_rgb, t_dual_diag = merge_dual_exposure(
+                            acc_rgb, tile_high_rgb, ev_offset=actual_dual_ev
+                        )
+                        t_diag_d = asdict(t_dual_diag)
+                        tile_dual_diags.append({"tile": ti, **t_diag_d})
+                        self._log_debug("dual_exposure_merge", {
+                            "model": self.profile.model_key,
+                            "adapter": self.display_adapter_name(),
+                            "tile": ti,
+                            "dpi": real_dpi,
+                            "base_exposures": exposures,
+                            "high_exposures": high_exposures,
+                            "actual_dual_ev": round(actual_dual_ev, 3),
+                            **t_diag_d,
+                        })
+                    else:
+                        acc_rgb, acc_ir = _acquire_tile_pass(exposures, include_ir, 0, "")
                     if use_ls9000_fast_preview and y_dpi < real_dpi:
                         # Resample asymmetric 666x333 tile to square 333 DPI before stitching
                         out_w = max(2, int(round(acc_rgb.shape[1] * y_dpi / real_dpi)))
@@ -3377,6 +3776,20 @@ class CoolscanScanner:
             actual_w_mm = full_rgb.shape[1] * 25.4 / out_dpi
             actual_h_mm = full_rgb.shape[0] * 25.4 / out_dpi
             effective_bpp = self.profile.max_bits if bit_depth > 8 else 8
+            pano_dual_info: Optional[dict] = None
+            if do_dual_exp and tile_dual_diags:
+                n_d = float(len(tile_dual_diags))
+                pano_dual_info = {
+                    "ev_requested": reported_dual_ev,
+                    "dx_px": sum(float(d["dx_px"]) for d in tile_dual_diags) / n_d,
+                    "dy_px": sum(float(d["dy_px"]) for d in tile_dual_diags) / n_d,
+                    "k_eff": tuple(
+                        sum(float(d["k_eff"][c]) for d in tile_dual_diags) / n_d for c in range(3)
+                    ),
+                    "align_fallback": any(bool(d["align_fallback"]) for d in tile_dual_diags),
+                    "merge_fallback": any(bool(d["merge_fallback"]) for d in tile_dual_diags),
+                    "tiles": tile_dual_diags,
+                }
             return ScanResult(
                 rgb=full_rgb,
                 ir=full_ir,
@@ -3394,6 +3807,9 @@ class CoolscanScanner:
                 tile_count=n_tiles,
                 stitch_info={"seams": [asdict(s) for s in seam_stats], "frozen_tiles": frozen_tiles},
                 exposures={int(k): int(v) for k, v in exposures.items()},
+                dual_exposure=do_dual_exp,
+                dual_exposure_ev=reported_dual_ev,
+                dual_exposure_info=pano_dual_info,
             )
         except BaseException as exc:
             self._log_debug("scan_panorama_error", {"error": repr(exc)})
@@ -3416,6 +3832,8 @@ class CoolscanScanner:
         progress_cb: Optional[Callable[[float, str], None]] = None,
     ) -> tuple[Optional[float], float, int]:
         """Run a fast single-pass scan_kind=0x01 probe and calibrate Y offset against the overview."""
+        if self.is_single_slide_adapter:
+            return None, 0.0, 1
         if (
             overview_result is None
             or overview_result.rgb is None
@@ -4139,6 +4557,8 @@ class CoolscanScanner:
         cancel_event: Optional[threading.Event] = None,
         progress_cb: Optional[Callable[[float, str], None]] = None,
         prepend_lead: bool = True,
+        skip_ae: bool = False,
+        film_type: str = "color_negative",
         use_continuous: bool = True,
     ) -> ScanResult:
         """Scan 6-slot 35mm strip panorama at fast 100 DPI (or LS-9000 holder overview) with shared AE."""
@@ -4154,6 +4574,49 @@ class CoolscanScanner:
                 progress_cb=progress_cb,
                 t0=t0,
             )
+
+        if self.is_single_slide_adapter:
+            eff_height_mm = min(float(height_mm), self.max_x_mm) if height_mm is not None else self.max_x_mm
+            slide_len_mm = (
+                min(float(length_mm), self.max_single_pass_mm)
+                if float(length_mm) > 0.0
+                else self.max_single_pass_mm
+            )
+            res = self.scan_window(
+                x_mm=0.0,
+                y_mm=0.0,
+                w_mm=eff_height_mm,
+                h_mm=slide_len_mm,
+                dpi=400,
+                bit_depth=14,
+                include_ir=False,
+                autofocus_first=False,
+                multisampling=1,
+                cancel_event=cancel_event,
+                progress_cb=progress_cb,
+                skip_ae=skip_ae,
+                y_offset_mm=0.0,
+                film_type=film_type,
+            )
+            ov_exp = res.exposures or self._cached_exposures
+            if ov_exp:
+                self._strip_overview_exposures = dict(ov_exp)
+            ov_res = ScanResult(
+                rgb=res.rgb,
+                ir=None,
+                dpi=res.dpi,
+                bit_depth=res.bit_depth,
+                width_px=res.width_px,
+                height_px=res.height_px,
+                x_mm=0.0,
+                y_mm=0.0,
+                w_mm=res.w_mm,
+                h_mm=res.h_mm,
+                elapsed_s=time.perf_counter() - t0,
+                exposures=dict(ov_exp) if ov_exp else None,
+            )
+            self._last_overview_result = ov_res
+            return ov_res
 
         eff_height_mm = float(height_mm) if height_mm is not None else self.max_x_mm
         max_addressable_mm = self.profile.max_slots * self.profile.slot_pitch_mud * 25.4 / self.profile.mud
@@ -4441,7 +4904,7 @@ class CoolscanScanner:
                         if n_lines >= 10:
                             non_empty = np.where(full_rgb.max(axis=(1, 2)) > 4)[0]
                             if len(non_empty) > 0:
-                                keep_lines = max(min(n_lines, 200), min(n_lines, int(non_empty[-1]) + 12))
+                                keep_lines = max(min(n_lines, 200), min(n_lines, int(non_empty[-1]) + 4))
                                 full_rgb = full_rgb[:keep_lines]
                             cont_done = True
                             cont_result = ScanResult(
@@ -4645,4 +5108,7 @@ class ScanResult:
     measured_y_offset_mm: Optional[float] = None
     y_offset_confidence: float = 0.0
     exposures: Optional[dict[int, int]] = None
+    dual_exposure: bool = False
+    dual_exposure_ev: float = 0.0
+    dual_exposure_info: Optional[dict] = None
     film_ejected_after_overview: bool = False

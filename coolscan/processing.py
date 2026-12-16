@@ -48,7 +48,7 @@ class RenderParams:
     tint: float = 0.0                  # -50 .. +50 (green <-> magenta)
     black_clip_pct: float = 0.1        # 0.0 .. 3.0 (%)
     white_clip_pct: float = 0.1        # 0.0 .. 3.0 (%)
-    saturation: float = 0.92           # 0.0 .. 2.0
+    saturation: float = 1.0            # 0.0 .. 2.0
     sharpness: float = 0.0             # 0.0 .. 1.5
     ir_dust_removal: bool = True
     ir_sensitivity: float = 0.55       # 0.1 .. 1.0
@@ -59,6 +59,11 @@ class RenderParams:
     cmy_y: int = 0                     # Noritsu Yellow CC steps (-50 .. +50; +Y lowers B, -Y raises B)
     cmy_d: int = 0                     # Noritsu Density steps (-50 .. +50; -D brighter, +D darker)
     locked_calibration: Optional[dict[str, Any]] = None  # Optional roll/strip-wide locked base/density/WB calibration
+    slide_auto_levels: bool = True     # Slide: per-frame percentile auto-levels (GUI defaults OFF; bypassed when ICC active)
+    icc_profile_path: Optional[str] = None  # Slide: scanner input ICC (IT8 calibrated) applied on linear post-IR RGB
+    icc_output_space: str = "sRGB"     # "sRGB" | "AdobeRGB" | "Display P3"
+    icc_embed_profile: bool = True     # Embed output-space ICC into exported TIFF/JPEG
+    linear_raw_mode: bool = False      # Slide: return pure linear RGB (IT8 target capture / external profiling)
 
 
 def append_scan_debug_log(func_name: str, details: dict) -> None:
@@ -2196,18 +2201,49 @@ def _develop_to_pos_f32(
         else:
             return None
 
-        if use_lock and "pos_lo" in lock and "pos_hi" in lock:
-            lo, hi = float(lock["pos_lo"]), float(lock["pos_hi"])
+        def _orient_only(arr: np.ndarray) -> np.ndarray:
+            k_rot = (rotation_deg % 360) // 90
+            if k_rot:
+                arr = np.rot90(arr, k=4 - k_rot)
+            return np.fliplr(arr) if flip_horizontal else arr
+
+        if bool(getattr(params, "linear_raw_mode", False)):
+            # IT8 target capture / external profiling: pure linear post-IR RGB, orientation only
+            return _orient_only(img)
+
+        icc_path = getattr(params, "icc_profile_path", None)
+        icc_pos: Optional[np.ndarray] = None
+        if icc_path and os.path.isfile(str(icc_path)):
+            try:
+                from .it8_calibration import apply_icc_profile_f32
+
+                icc_pos = apply_icc_profile_f32(
+                    img,
+                    str(icc_path),
+                    output_space=str(getattr(params, "icc_output_space", "sRGB") or "sRGB"),
+                )
+            except Exception as exc:
+                append_scan_debug_log("icc_transform_fallback", {"icc_profile_path": str(icc_path), "error": repr(exc)})
+                icc_pos = None
+
+        if icc_pos is not None:
+            # Calibrated colorimetry: bypass per-frame auto-levels and the generic 1/2.2 gamma entirely.
+            pos = np.clip(icc_pos, np.float32(0.0), np.float32(1.0)).astype(np.float32, copy=False)
         else:
-            roi = img[y0:y1:stride, x0:x1:stride]
-            roi_lum = 0.299 * roi[..., 0] + 0.587 * roi[..., 1] + 0.114 * roi[..., 2]
-            vm = roi_lum > 0.015
-            has_valid = np.count_nonzero(vm) > max(64, int(roi_lum.size * 0.05))
-            roi_valid = roi[vm] if has_valid else roi.reshape(-1, 3)
-            pcts = np.percentile(roi_valid, [black_clip_pct, 100.0 - white_clip_pct])
-            lo, hi = float(pcts[0]), float(pcts[1])
-        pos = np.clip((img - np.float32(lo)) / np.float32(max(hi - lo, 0.05)), np.float32(0.0), np.float32(1.0))
-        pos = np.power(pos, np.float32(1.0 / 2.2))
+            if not bool(getattr(params, "slide_auto_levels", True)):
+                lo, hi = 0.0, 1.0
+            elif use_lock and "pos_lo" in lock and "pos_hi" in lock:
+                lo, hi = float(lock["pos_lo"]), float(lock["pos_hi"])
+            else:
+                roi = img[y0:y1:stride, x0:x1:stride]
+                roi_lum = 0.299 * roi[..., 0] + 0.587 * roi[..., 1] + 0.114 * roi[..., 2]
+                vm = roi_lum > 0.015
+                has_valid = np.count_nonzero(vm) > max(64, int(roi_lum.size * 0.05))
+                roi_valid = roi[vm] if has_valid else roi.reshape(-1, 3)
+                pcts = np.percentile(roi_valid, [black_clip_pct, 100.0 - white_clip_pct])
+                lo, hi = float(pcts[0]), float(pcts[1])
+            pos = np.clip((img - np.float32(lo)) / np.float32(max(hi - lo, 0.05)), np.float32(0.0), np.float32(1.0))
+            pos = np.power(pos, np.float32(1.0 / 2.2))
 
         if abs(eff_ev) > 1e-3:
             pos = np.clip(pos * np.float32(2.0 ** eff_ev), np.float32(0.0), np.float32(1.0))
@@ -2224,8 +2260,9 @@ def _develop_to_pos_f32(
                 np.float32(1.0),
             )
 
-    if abs(saturation - 1.0) > 1e-3 and film_type != "bw_negative":
-        s = float(saturation)
+    eff_sat = float(saturation) * 0.92 if film_type == "color_negative" else float(saturation)
+    if abs(eff_sat - 1.0) > 1e-3 and film_type != "bw_negative":
+        s = eff_sat
         inv_s = 1.0 - s
         m_sat = np.array(
             [
@@ -2354,9 +2391,109 @@ def develop_film_frame_pair(
     return img16, img8
 
 
-def save_image(rgb: np.ndarray, path: str, dpi: int = 4000, jpeg_quality: int = 100) -> None:
-    """Save 8-bit/16-bit RGB array to TIFF or JPEG with Unicode path support on Windows."""
+def _write_tiff_with_icc(rgb: np.ndarray, path: str, dpi: int, icc_profile: bytes) -> None:
+    """Pure-struct uncompressed baseline TIFF 6.0 (8/16-bit RGB) with DPI tags and ICCProfile tag 34675."""
+    import struct
+
+    arr = np.asarray(rgb)
+    if arr.ndim == 2:
+        arr = np.repeat(arr[..., None], 3, axis=2)
+    arr = arr[..., :3]
+    if arr.dtype == np.uint16:
+        bps = 16
+        data = np.ascontiguousarray(arr.astype("<u2", copy=False))
+    elif arr.dtype == np.uint8:
+        bps = 8
+        data = np.ascontiguousarray(arr)
+    else:
+        bps = 16
+        data = np.ascontiguousarray(np.clip(np.rint(arr.astype(np.float64) * 65535.0), 0, 65535).astype("<u2"))
+    h, w = int(data.shape[0]), int(data.shape[1])
+    row_bytes = w * 3 * (bps // 8)
+    rows_per_strip = max(1, min(h, (1 << 20) // max(1, row_bytes)))
+    n_strips = (h + rows_per_strip - 1) // rows_per_strip
+    strip_counts = [min(rows_per_strip, h - i * rows_per_strip) * row_bytes for i in range(n_strips)]
+    icc = bytes(icc_profile)
+    res = int(max(1, dpi))
+
+    SHORT, LONG, RATIONAL, UNDEFINED = 3, 4, 5, 7
+    n_tags = 15
+    ifd_off = 8
+    extra_off = ifd_off + 2 + 12 * n_tags + 4
+    extra = bytearray()
+
+    def _alloc(blob: bytes) -> int:
+        nonlocal extra
+        if len(extra) % 2:
+            extra += b"\x00"
+        off = extra_off + len(extra)
+        extra += blob
+        return off
+
+    bps_off = _alloc(struct.pack("<3H", bps, bps, bps))
+    xres_off = _alloc(struct.pack("<II", res, 1))
+    yres_off = _alloc(struct.pack("<II", res, 1))
+    icc_off = _alloc(icc)
+    counts_off = _alloc(struct.pack(f"<{n_strips}I", *strip_counts)) if n_strips > 1 else 0
+    offsets_off = _alloc(b"\x00" * (4 * n_strips)) if n_strips > 1 else 0
+    if len(extra) % 2:
+        extra += b"\x00"
+    data_off = extra_off + len(extra)
+    if data_off + h * row_bytes >= (1 << 32):
+        raise RuntimeError("TIFF 파일 크기가 4GB를 초과합니다.")
+    strip_offsets = [data_off + i * rows_per_strip * row_bytes for i in range(n_strips)]
+    if n_strips > 1:
+        rel = offsets_off - extra_off
+        extra[rel:rel + 4 * n_strips] = struct.pack(f"<{n_strips}I", *strip_offsets)
+
+    def _entry(tag: int, typ: int, count: int, value: int) -> bytes:
+        if typ == SHORT and count == 1:
+            return struct.pack("<HHIHH", tag, typ, count, value, 0)
+        return struct.pack("<HHII", tag, typ, count, value)
+
+    entries = [
+        _entry(256, LONG, 1, w),
+        _entry(257, LONG, 1, h),
+        _entry(258, SHORT, 3, bps_off),
+        _entry(259, SHORT, 1, 1),
+        _entry(262, SHORT, 1, 2),
+        _entry(273, LONG, n_strips, strip_offsets[0] if n_strips == 1 else offsets_off),
+        _entry(277, SHORT, 1, 3),
+        _entry(278, LONG, 1, rows_per_strip),
+        _entry(279, LONG, n_strips, strip_counts[0] if n_strips == 1 else counts_off),
+        _entry(282, RATIONAL, 1, xres_off),
+        _entry(283, RATIONAL, 1, yres_off),
+        _entry(284, SHORT, 1, 1),
+        _entry(296, SHORT, 1, 2),
+        _entry(339, SHORT, 1, 1),
+        _entry(34675, UNDEFINED, len(icc), icc_off),
+    ]
+    assert len(entries) == n_tags
+    with open(path, "wb") as f:
+        f.write(b"II" + struct.pack("<HI", 42, ifd_off))
+        f.write(struct.pack("<H", n_tags) + b"".join(entries) + struct.pack("<I", 0))
+        f.write(bytes(extra))
+        f.write(memoryview(data).cast("B"))
+
+
+def save_image(
+    rgb: np.ndarray,
+    path: str,
+    dpi: int = 4000,
+    jpeg_quality: int = 100,
+    icc_profile: Optional[bytes] = None,
+) -> None:
+    """Save 8-bit/16-bit RGB array to TIFF or JPEG with Unicode path support (optional embedded ICC)."""
     ext = path.lower().rsplit(".", 1)[-1] if "." in path else "tif"
+    if icc_profile:
+        if ext in ("tif", "tiff"):
+            _write_tiff_with_icc(rgb, path, dpi, icc_profile)
+        else:
+            rgb8 = (rgb >> 8).astype(np.uint8) if rgb.dtype == np.uint16 else rgb
+            pil_img = Image.fromarray(np.ascontiguousarray(rgb8))
+            q = max(1, min(100, int(jpeg_quality)))
+            pil_img.save(path, quality=q, subsampling=0, dpi=(dpi, dpi), icc_profile=bytes(icc_profile))
+        return
     if ext in ("tif", "tiff"):
         # Encode 16-bit or 8-bit BGR via OpenCV imencode so Korean/Unicode paths work reliably
         bgr = cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)
