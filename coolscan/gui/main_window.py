@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections import OrderedDict
 from dataclasses import fields as dataclass_fields, replace
+import inspect
 import os
 from pathlib import Path
 import queue
@@ -67,6 +68,11 @@ from ..processing import (
 )
 from ..scanner import CoolscanScanner, DiagnosticSnapshot, ScanResult
 from ..simulator import SimulatedCoolscanScanner
+from ..spectral import (
+    adapt_locked_calibration_for_exposures,
+    resolve_spectral_preset,
+    sample_circular_trimmed_mean,
+)
 from ..transport import DeviceSummary, TransportError, create_transport, discover_all_scanners
 from .histogram_widget import HistogramWidget
 from .strip_canvas import FrameBox, StripCanvasWidget
@@ -283,50 +289,129 @@ def _format_duration(seconds: float) -> str:
     return f"{m:02d}:{s:02d}"
 
 
+def _filter_supported_kwargs(fn: Any, extra: dict[str, Any]) -> dict[str, Any]:
+    """Return subset of ``extra`` accepted by ``fn`` (safe with mocks, ``**kwargs``, and evolving signatures)."""
+    if not extra:
+        return {}
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return dict(extra)
+    if any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()):
+        return dict(extra)
+    return {k: v for k, v in extra.items() if k in sig.parameters}
+
+
+def _map_display_to_raw_xy(
+    ix: int,
+    iy: int,
+    raw_h: int,
+    raw_w: int,
+    rotation_deg: int,
+    flip_horizontal: bool,
+) -> tuple[float, float]:
+    """Map displayed Tab 2 coordinates ``(ix, iy)`` back to raw landscape buffer ``(rx, ry)``."""
+    rot = int(rotation_deg) % 360
+    rot_w, rot_h = (raw_h, raw_w) if rot in (90, 270) else (raw_w, raw_h)
+    x1 = (rot_w - 1 - int(ix)) if flip_horizontal else int(ix)
+    y1 = int(iy)
+    if rot == 90:
+        rx, ry = y1, raw_h - 1 - x1
+    elif rot == 180:
+        rx, ry = raw_w - 1 - x1, raw_h - 1 - y1
+    elif rot == 270:
+        rx, ry = raw_w - 1 - y1, x1
+    else:
+        rx, ry = x1, y1
+    return (
+        float(max(0, min(raw_w - 1, rx))),
+        float(max(0, min(raw_h - 1, ry))),
+    )
+
+
 class ImagePreviewLabel(QLabel):
-    """QLabel with mouse tracking that maps hover positions to original-image (x, y) coordinates."""
+    """QLabel with mouse tracking that maps hover/click positions to original-image (x, y) coordinates."""
 
     mouseHovered = pyqtSignal(int, int)
     mouseLeft = pyqtSignal()
+    mouseClicked = pyqtSignal(int, int)
+    eyedropperCancelled = pyqtSignal()
 
     def __init__(self, text: str = "", parent: Optional[QWidget] = None):
         super().__init__(text, parent)
         self.setMouseTracking(True)
         self._source_w = 0
         self._source_h = 0
+        self._eyedropper_mode = False
+
+    def is_eyedropper_mode(self) -> bool:
+        return bool(self._eyedropper_mode)
+
+    def set_eyedropper_mode(self, enabled: bool) -> None:
+        val = bool(enabled)
+        if self._eyedropper_mode == val:
+            return
+        self._eyedropper_mode = val
+        self.setCursor(Qt.CrossCursor if val else Qt.ArrowCursor)
+        if val:
+            self.setFocus()
 
     def set_source_size(self, width: int, height: int) -> None:
         self._source_w = max(0, int(width))
         self._source_h = max(0, int(height))
 
-    def mouseMoveEvent(self, event) -> None:
+    def _map_pos_to_image(self, pos) -> Optional[tuple[int, int]]:
         pm = self.pixmap()
         if pm is None or pm.isNull() or self._source_w <= 0 or self._source_h <= 0:
-            self.mouseLeft.emit()
-            super().mouseMoveEvent(event)
-            return
-
+            return None
         dpr = pm.devicePixelRatio() or 1.0
         pw = pm.width() / dpr
         ph = pm.height() / dpr
         if pw <= 0.0 or ph <= 0.0:
-            self.mouseLeft.emit()
-            super().mouseMoveEvent(event)
-            return
-
+            return None
         cr = self.contentsRect()
         left = cr.left() + (cr.width() - pw) * 0.5
         top = cr.top() + (cr.height() - ph) * 0.5
-        pos = event.pos()
         rx = pos.x() - left
         ry = pos.y() - top
         if 0.0 <= rx < pw and 0.0 <= ry < ph:
             ix = min(self._source_w - 1, max(0, int(rx * self._source_w / pw)))
             iy = min(self._source_h - 1, max(0, int(ry * self._source_h / ph)))
-            self.mouseHovered.emit(ix, iy)
+            return (ix, iy)
+        return None
+
+    def mouseMoveEvent(self, event) -> None:
+        mapped = self._map_pos_to_image(event.pos())
+        if mapped is not None:
+            self.mouseHovered.emit(mapped[0], mapped[1])
         else:
             self.mouseLeft.emit()
         super().mouseMoveEvent(event)
+
+    def mousePressEvent(self, event) -> None:
+        if self._eyedropper_mode:
+            if event.button() == Qt.RightButton:
+                self.set_eyedropper_mode(False)
+                self.eyedropperCancelled.emit()
+                event.accept()
+                return
+            if event.button() == Qt.LeftButton:
+                mapped = self._map_pos_to_image(event.pos())
+                if mapped is not None:
+                    self.set_eyedropper_mode(False)
+                    self.mouseClicked.emit(mapped[0], mapped[1])
+                    event.accept()
+                    return
+            return
+        super().mousePressEvent(event)
+
+    def keyPressEvent(self, event) -> None:
+        if self._eyedropper_mode and event.key() == Qt.Key_Escape:
+            self.set_eyedropper_mode(False)
+            self.eyedropperCancelled.emit()
+            event.accept()
+            return
+        super().keyPressEvent(event)
 
     def leaveEvent(self, event) -> None:
         self.mouseLeft.emit()
@@ -553,6 +638,14 @@ class ScanWorker(QThread):
                 }
                 if is_ls9000:
                     scan_kwargs["fast_preview"] = True
+                locked_exposures = self.scan_cfg.get("locked_exposures")
+                if isinstance(locked_exposures, dict) and lock_exposure:
+                    scan_kwargs.update(
+                        _filter_supported_kwargs(
+                            self.scanner.scan_window,
+                            {"locked_exposures": dict(locked_exposures)},
+                        )
+                    )
                 res = self.scanner.scan_window(**scan_kwargs)
                 self.framePreviewed.emit(box.index, res, float(box.length_mm))
                 self._emit_prog(1.0, "빠른 프리뷰 완료")
@@ -576,6 +669,12 @@ class ScanWorker(QThread):
                 dual_exposure = bool(self.scan_cfg.get("dual_exposure", False))
                 dual_exposure_ev = float(self.scan_cfg.get("dual_exposure_ev", 1.5))
                 multisampling = 1 if dual_exposure else int(self.scan_cfg.get("multisampling", 1))
+                fast_scan = bool(self.scan_cfg.get("fast_scan", True))
+                locked_exposures = self.scan_cfg.get("locked_exposures")
+                opt_scan_kw: dict[str, Any] = {"fast_scan": fast_scan}
+                if isinstance(locked_exposures, dict) and lock_exposure:
+                    opt_scan_kw["locked_exposures"] = dict(locked_exposures)
+                opt_scan_kw = _filter_supported_kwargs(self.scanner.scan_window, opt_scan_kw)
 
                 for i, box in enumerate(self.frames):
                     if self.cancel_event.is_set():
@@ -601,6 +700,7 @@ class ScanWorker(QThread):
                         dual_exposure_ev=dual_exposure_ev,
                         cancel_event=self.cancel_event,
                         progress_cb=sub_cb,
+                        **opt_scan_kw,
                     )
                     if float(res.h_mm) < float(box.length_mm) - (2.5 if getattr(res, "tile_count", 1) > 1 else 0.5):
                         self._emit_prog(
@@ -682,7 +782,15 @@ def _export_scan_result(
     ir_mask: Optional[np.ndarray] = None
     ir_state: Optional[dict[str, Any]] = None
     if params.ir_dust_removal and raw_ir is not None and params.film_type != "bw_negative":
-        need_rgb = _is_positive_film(params.film_type) or fmt in ("linear_tif", "linear_both")
+        is_spectral_neg = (
+            params.film_type == "color_negative"
+            and getattr(params, "develop_engine", "classic") == "spectral"
+        )
+        need_rgb = (
+            _is_positive_film(params.film_type)
+            or fmt in ("linear_tif", "linear_both")
+            or is_spectral_neg
+        )
         work_rgb, ir_mask, ir_state = remove_dust_ir_density(
             raw_rgb,
             raw_ir,
@@ -997,7 +1105,11 @@ class PreviewWorker(QThread):
                 new_analysis_entry = analysis
 
             ir_diag: dict[str, Any] = {}
-            need_rgb = _is_positive_film(params.film_type)
+            is_spectral_neg = (
+                params.film_type == "color_negative"
+                and getattr(params, "develop_engine", "classic") == "spectral"
+            )
+            need_rgb = _is_positive_film(params.film_type) or is_spectral_neg
             if analysis is not None:
                 src_rgb = full_rgb if (full_rgb is not None and need_rgb) else proxy_rgb
                 work_rgb, ir_mask, ir_state = restore_from_ir_analysis(
@@ -1040,6 +1152,7 @@ class PreviewWorker(QThread):
             }
             new_cache_entry = active_entry
 
+        spectral_diag_box: dict[str, Any] = {}
         if mode == 0:
             if compare_orig:
                 render_params = RenderParams(
@@ -1056,7 +1169,15 @@ class PreviewWorker(QThread):
                 render_params = replace(params, ir_dust_removal=False)
                 if active_entry is not None and params.ir_dust_removal and proxy_ir is not None and params.film_type != "bw_negative":
                     work_rgb = active_entry["cleaned_rgb"]
-                    dev_ir_state = None if _is_positive_film(params.film_type) else active_entry["ir_state"]
+                    is_spectral_neg = (
+                        params.film_type == "color_negative"
+                        and getattr(params, "develop_engine", "classic") == "spectral"
+                    )
+                    dev_ir_state = (
+                        None
+                        if (_is_positive_film(params.film_type) or is_spectral_neg)
+                        else active_entry["ir_state"]
+                    )
                     reason = (active_entry.get("diag") or {}).get("skipped_reason")
                     if reason == "dark_leader":
                         ir_label = "IR 보정 생략 (dark_leader)"
@@ -1069,6 +1190,10 @@ class PreviewWorker(QThread):
                     dev_ir_state = None
                     ir_label = "IR 보정 OFF"
 
+            dev_extra = _filter_supported_kwargs(
+                develop_film_frame,
+                {"spectral_diag_out": spectral_diag_box},
+            )
             disp_u8 = develop_film_frame(
                 work_rgb,
                 render_params,
@@ -1076,6 +1201,7 @@ class PreviewWorker(QThread):
                 output_16bit=False,
                 dpi=proxy_dpi,
                 ir_state=dev_ir_state,
+                **dev_extra,
             )
             is_gray = params.film_type == "bw_negative"
         else:
@@ -1099,6 +1225,7 @@ class PreviewWorker(QThread):
             "cache_entry": new_cache_entry,
             "analysis_key": analysis_key,
             "analysis_entry": new_analysis_entry,
+            "spectral_diag": spectral_diag_box.get("diagnostics"),
         }
 
 
@@ -1180,6 +1307,10 @@ class CoolscanMainWindow(QMainWindow):
         self._strip_base_disp_u8: Optional[np.ndarray] = None
         self._strip_overlays_active: bool = False
         self._strip_locked_cal: Optional[dict[str, Any]] = None
+        self._persist_strip_lock: bool = False
+        self._strip_locked_exposures: Optional[dict[int, int]] = None
+        self._strip_locked_spectral_base_rgb: Optional[tuple[float, float, float]] = None
+        self._cut_spectral_base_override: Optional[tuple[float, float, float]] = None
         self._icc_profile_path: Optional[str] = None
         self._strip_cut_raw_cache: dict[int, tuple[int, int, int, np.ndarray]] = {}
         self._frame_scanned_geom: dict[int, tuple[float, float, float, float]] = {}
@@ -1243,6 +1374,8 @@ class CoolscanMainWindow(QMainWindow):
         self._sync_film_type_ui(self._default_params.film_type)
         self._update_multisampling_ui()
         self._update_frame_ae_ui()
+        self._sync_persist_strip_lock_ui()
+        self._sync_spectral_ui()
         self._sync_ls9000_ui(auto_apply_holder_preset=False)
         self._sync_ma21_ui(auto_apply_preset=False)
 
@@ -1400,6 +1533,16 @@ class CoolscanMainWindow(QMainWindow):
         self._chk_lock_strip_color.setToolTip(self._LOCK_STRIP_COLOR_TOOLTIP)
         self._chk_lock_strip_color.toggled.connect(self._on_lock_strip_color_toggled)
         row1_opts.addWidget(self._chk_lock_strip_color)
+
+        self._chk_persist_strip_lock = QCheckBox("현재 잠금 설정 유지")
+        self._chk_persist_strip_lock.setChecked(False)
+        self._chk_persist_strip_lock.setEnabled(False)
+        self._chk_persist_strip_lock.setToolTip(
+            "체크 시 필름 배출·다음 스트립 삽입 후에도 현재 롤의 컬러·노출·스펙트럼 베이스 잠금 기준을 "
+            "그대로 유지합니다 (세션 전용 · 앱 재시작 시 자동 해제)."
+        )
+        self._chk_persist_strip_lock.toggled.connect(self._on_persist_strip_lock_toggled)
+        row1_opts.addWidget(self._chk_persist_strip_lock)
 
         self._chk_safe_slot_preview = QCheckBox("슬롯 프리뷰")
         self._chk_safe_slot_preview.setChecked(False)
@@ -1569,6 +1712,8 @@ class CoolscanMainWindow(QMainWindow):
         self._strip_canvas.deleteRequested.connect(self._on_del_frame_clicked)
         self._strip_canvas.zoomChanged.connect(self._on_strip_zoom_changed)
         self._strip_canvas.maxLengthExceeded.connect(self._on_drag_length_exceeded)
+        self._strip_canvas.eyedropper_clicked.connect(self._on_strip_eyedropper_clicked)
+        self._strip_canvas.eyedropper_cancelled.connect(self._on_strip_eyedropper_cancelled)
 
         self._strip_scroll = QScrollArea()
         self._strip_scroll.setWidgetResizable(True)
@@ -1667,6 +1812,8 @@ class CoolscanMainWindow(QMainWindow):
         self._preview_label.setStyleSheet("background-color: #101318; color: #7d8798; border-radius: 6px;")
         self._preview_label.mouseHovered.connect(self._on_dev_image_hovered)
         self._preview_label.mouseLeft.connect(self._on_dev_image_left)
+        self._preview_label.mouseClicked.connect(self._on_cut_eyedropper_clicked)
+        self._preview_label.eyedropperCancelled.connect(self._on_cut_eyedropper_cancelled)
         self._preview_scroll.setWidget(self._preview_label)
         left_col.addWidget(self._preview_scroll, stretch=1)
         lay.addLayout(left_col, stretch=1)
@@ -1733,6 +1880,8 @@ class CoolscanMainWindow(QMainWindow):
 
         form.addLayout(fl)
         form.addWidget(self._build_noritsu_keypad_box())
+        self._spectral_group = self._build_spectral_box()
+        form.addWidget(self._spectral_group)
         form.addWidget(self._build_icc_box())
 
         btn_apply_all = QPushButton("이 보정값을 모든 프레임에 적용")
@@ -1790,6 +1939,302 @@ class CoolscanMainWindow(QMainWindow):
         row.addWidget(lbl)
         form.addRow(title, row)
         return sld, lbl
+
+    def _build_spectral_box(self) -> QGroupBox:
+        """Tab 2: C-41 Spectral LED dye-unmixing engine controls (visible for color_negative only)."""
+        box = QGroupBox("현상 엔진 · Spectral (C-41)")
+        v = QVBoxLayout(box)
+        v.setContentsMargins(6, 6, 6, 6)
+        v.setSpacing(5)
+
+        eng_row = QHBoxLayout()
+        eng_row.setSpacing(4)
+        eng_row.addWidget(QLabel("현상 엔진:"))
+        self._combo_develop_engine = QComboBox()
+        self._combo_develop_engine.addItem("Classic", "classic")
+        self._combo_develop_engine.addItem("Spectral (LED 역산)", "spectral")
+        self._combo_develop_engine.setToolTip(
+            "Classic: 기존 필름 농도 반전 엔진\n"
+            "Spectral (LED 역산): Coolscan 협대역 RGB LED 스펙트럼 염료 분리 엔진 (C-41 전용)"
+        )
+        self._combo_develop_engine.currentIndexChanged.connect(self._on_develop_engine_changed)
+        eng_row.addWidget(self._combo_develop_engine, stretch=1)
+        v.addLayout(eng_row)
+
+        self._spectral_params_widget = QWidget()
+        sv = QVBoxLayout(self._spectral_params_widget)
+        sv.setContentsMargins(0, 2, 0, 0)
+        sv.setSpacing(4)
+
+        sf = QFormLayout()
+        sf.setVerticalSpacing(4)
+        sf.setContentsMargins(0, 0, 0, 0)
+
+        self._combo_spectral_preset = QComboBox()
+        self._combo_spectral_preset.addItem("Generic C-41", "generic_c41")
+        self._combo_spectral_preset.addItem("Portrait Neutral", "portra_neutral")
+        self._combo_spectral_preset.addItem("Cool Daylight", "fuji_cool")
+        self._combo_spectral_preset.currentIndexChanged.connect(self._on_spectral_preset_changed)
+        sf.addRow("스톡 프리셋:", self._combo_spectral_preset)
+
+        self._spin_spectral_unmix = QDoubleSpinBox()
+        self._spin_spectral_unmix.setRange(0.0, 1.0)
+        self._spin_spectral_unmix.setSingleStep(0.05)
+        self._spin_spectral_unmix.setDecimals(2)
+        self._spin_spectral_unmix.setValue(1.0)
+        self._spin_spectral_unmix.valueChanged.connect(self._on_spectral_param_changed)
+        sf.addRow("역산 강도:", self._spin_spectral_unmix)
+
+        self._spin_spectral_preflash = QDoubleSpinBox()
+        self._spin_spectral_preflash.setRange(0.0, 0.15)
+        self._spin_spectral_preflash.setSingleStep(0.005)
+        self._spin_spectral_preflash.setDecimals(3)
+        self._spin_spectral_preflash.setValue(0.0)
+        self._spin_spectral_preflash.valueChanged.connect(self._on_spectral_param_changed)
+        sf.addRow("프리플래시:", self._spin_spectral_preflash)
+        sv.addLayout(sf)
+
+        g_lbl = QLabel("프린트 감마 (R / G / B):")
+        sv.addWidget(g_lbl)
+        g_row = QHBoxLayout()
+        g_row.setSpacing(3)
+        self._spin_spectral_gamma_r = QDoubleSpinBox()
+        self._spin_spectral_gamma_g = QDoubleSpinBox()
+        self._spin_spectral_gamma_b = QDoubleSpinBox()
+        for sp_w, pfx in (
+            (self._spin_spectral_gamma_r, "R "),
+            (self._spin_spectral_gamma_g, "G "),
+            (self._spin_spectral_gamma_b, "B "),
+        ):
+            sp_w.setRange(0.50, 2.00)
+            sp_w.setSingleStep(0.02)
+            sp_w.setDecimals(2)
+            sp_w.setValue(1.00)
+            sp_w.setPrefix(pfx)
+            sp_w.valueChanged.connect(self._on_spectral_param_changed)
+            g_row.addWidget(sp_w, stretch=1)
+        sv.addLayout(g_row)
+
+        eye_row = QHBoxLayout()
+        eye_row.setSpacing(4)
+        self._btn_cut_spectral_eyedropper = QPushButton("컷 스포이드")
+        self._btn_cut_spectral_eyedropper.setCheckable(True)
+        self._btn_cut_spectral_eyedropper.setToolTip(
+            "Tab 2 프리뷰에서 필름 베이스(미노출 테두리)를 클릭해 이 컷의 Spectral 베이스 RGB를 샘플링합니다."
+        )
+        self._btn_cut_spectral_eyedropper.toggled.connect(self._on_cut_eyedropper_toggled)
+        self._btn_cut_spectral_base_reset = QPushButton("베이스 초기화")
+        self._btn_cut_spectral_base_reset.setToolTip("수동 샘플링한 필름 베이스를 지우고 자동(99.6%) 추정으로 되돌립니다.")
+        self._btn_cut_spectral_base_reset.clicked.connect(self._on_spectral_base_reset_clicked)
+        eye_row.addWidget(self._btn_cut_spectral_eyedropper, stretch=1)
+        eye_row.addWidget(self._btn_cut_spectral_base_reset)
+        sv.addLayout(eye_row)
+
+        self._btn_strip_spectral_eyedropper = QPushButton("오버뷰 스포이드 (스트립 베이스)")
+        self._btn_strip_spectral_eyedropper.setCheckable(True)
+        self._btn_strip_spectral_eyedropper.setToolTip(
+            "Tab 1 통스트립 오버뷰에서 컷 박스를 숨기고 필름 베이스를 클릭해 스트립 잠금 베이스 RGB를 샘플링합니다."
+        )
+        self._btn_strip_spectral_eyedropper.toggled.connect(self._on_strip_eyedropper_toggled)
+        sv.addWidget(self._btn_strip_spectral_eyedropper)
+
+        self._lbl_spectral_diag = QLabel("Spectral 진단: 대기 중")
+        self._lbl_spectral_diag.setWordWrap(True)
+        self._lbl_spectral_diag.setStyleSheet("color: #94a3b8; font-size: 11px;")
+        sv.addWidget(self._lbl_spectral_diag)
+
+        v.addWidget(self._spectral_params_widget)
+        return box
+
+    def _spectral_ui_fields(self, *, base_override: Optional[tuple[float, float, float]]) -> dict[str, Any]:
+        """Collect Spectral RenderParams fields supported by the current RenderParams dataclass."""
+        names = {f.name for f in dataclass_fields(RenderParams)}
+        if not hasattr(self, "_combo_develop_engine"):
+            return {}
+        raw = {
+            "develop_engine": str(self._combo_develop_engine.currentData() or "classic"),
+            "spectral_preset": str(self._combo_spectral_preset.currentData() or "generic_c41"),
+            "spectral_unmix_strength": float(self._spin_spectral_unmix.value()),
+            "spectral_preflash": float(self._spin_spectral_preflash.value()),
+            "spectral_print_gamma_rgb": (
+                float(self._spin_spectral_gamma_r.value()),
+                float(self._spin_spectral_gamma_g.value()),
+                float(self._spin_spectral_gamma_b.value()),
+            ),
+            "spectral_base_rgb_override": base_override,
+        }
+        return {k: v for k, v in raw.items() if k in names}
+
+    def _sync_spectral_ui(self) -> None:
+        if not hasattr(self, "_spectral_group"):
+            return
+        is_c41 = self._active_film_type() == "color_negative"
+        self._spectral_group.setVisible(is_c41)
+        is_spec = is_c41 and str(self._combo_develop_engine.currentData() or "classic") == "spectral"
+        self._spectral_params_widget.setVisible(is_spec)
+        locked = self._is_strip_color_locked()
+        if hasattr(self, "_btn_cut_spectral_eyedropper"):
+            self._btn_cut_spectral_eyedropper.setEnabled(is_spec and not locked)
+            if locked:
+                self._btn_cut_spectral_eyedropper.setToolTip(
+                    "스트립 컬러,노출 잠금 중에는 '오버뷰 스포이드 (스트립 베이스)'를 사용해 주세요."
+                )
+                if self._btn_cut_spectral_eyedropper.isChecked():
+                    with QSignalBlocker(self._btn_cut_spectral_eyedropper):
+                        self._btn_cut_spectral_eyedropper.setChecked(False)
+                    self._preview_label.set_eyedropper_mode(False)
+            else:
+                self._btn_cut_spectral_eyedropper.setToolTip(
+                    "Tab 2 프리뷰에서 필름 베이스(미노출 테두리)를 클릭해 이 컷의 Spectral 베이스 RGB를 샘플링합니다."
+                )
+        if hasattr(self, "_btn_strip_spectral_eyedropper"):
+            has_strip = self._strip_landscape_raw is not None
+            self._btn_strip_spectral_eyedropper.setEnabled(is_spec and has_strip and not self._is_ma21_adapter())
+
+    def _on_develop_engine_changed(self, *_args) -> None:
+        self._sync_spectral_ui()
+        if self._updating_controls:
+            return
+        self._on_dev_param_changed()
+        if self._is_strip_color_locked() and self._raw_strip_result is not None:
+            self._render_strip_overview()
+
+    def _on_spectral_param_changed(self, *_args) -> None:
+        if self._updating_controls:
+            return
+        self._on_dev_param_changed()
+        if self._is_strip_color_locked() and self._raw_strip_result is not None:
+            self._render_strip_overview()
+
+    def _on_spectral_preset_changed(self, *_args) -> None:
+        if self._updating_controls:
+            return
+        key = str(self._combo_spectral_preset.currentData() or "generic_c41")
+        preset = resolve_spectral_preset(key)
+        self._updating_controls = True
+        try:
+            self._spin_spectral_unmix.setValue(float(preset.unmix_strength))
+            self._spin_spectral_preflash.setValue(float(preset.preflash))
+            self._spin_spectral_gamma_r.setValue(float(preset.print_gamma[0]))
+            self._spin_spectral_gamma_g.setValue(float(preset.print_gamma[1]))
+            self._spin_spectral_gamma_b.setValue(float(preset.print_gamma[2]))
+        finally:
+            self._updating_controls = False
+        self._on_dev_param_changed()
+        if self._is_strip_color_locked() and self._raw_strip_result is not None:
+            self._render_strip_overview()
+
+    def _on_cut_eyedropper_toggled(self, checked: bool) -> None:
+        if checked:
+            fidx = self._combo_dev_frame.currentData()
+            if fidx is None or fidx not in self._scanned_frames or self._is_strip_color_locked():
+                with QSignalBlocker(self._btn_cut_spectral_eyedropper):
+                    self._btn_cut_spectral_eyedropper.setChecked(False)
+                return
+            self._preview_label.set_eyedropper_mode(True)
+            self._lbl_progress.setText("컷 스포이드 모드: Tab 2 프리뷰에서 필름 베이스를 클릭하세요 (우클릭/ESC 취소).")
+        else:
+            self._preview_label.set_eyedropper_mode(False)
+
+    def _on_cut_eyedropper_cancelled(self) -> None:
+        if hasattr(self, "_btn_cut_spectral_eyedropper"):
+            with QSignalBlocker(self._btn_cut_spectral_eyedropper):
+                self._btn_cut_spectral_eyedropper.setChecked(False)
+        self._lbl_progress.setText("컷 스포이드 모드가 취소되었습니다.")
+
+    def _on_cut_eyedropper_clicked(self, ix: int, iy: int) -> None:
+        if hasattr(self, "_btn_cut_spectral_eyedropper"):
+            with QSignalBlocker(self._btn_cut_spectral_eyedropper):
+                self._btn_cut_spectral_eyedropper.setChecked(False)
+        fidx = self._combo_dev_frame.currentData()
+        if fidx is None or fidx not in self._scanned_frames:
+            return
+        res = self._scanned_frames[fidx]
+        raw_rgb, _ = _orient_scan_landscape(res)
+        cur_p = self._frame_params.get(fidx, self._default_params)
+        raw_h, raw_w = int(raw_rgb.shape[0]), int(raw_rgb.shape[1])
+        rx, ry = _map_display_to_raw_xy(ix, iy, raw_h, raw_w, cur_p.rotation_deg, cur_p.flip_horizontal)
+        sampled = sample_circular_trimmed_mean(raw_rgb, rx, ry, radius_px=6)
+        self._cut_spectral_base_override = sampled
+        names = {f.name for f in dataclass_fields(cur_p)}
+        if "spectral_base_rgb_override" in names:
+            self._frame_params[fidx] = replace(cur_p, spectral_base_rgb_override=sampled)
+        self._log(
+            f"[Spectral] F{fidx} 컷 베이스 샘플링: ({sampled[0]:.4f}, {sampled[1]:.4f}, {sampled[2]:.4f})"
+        )
+        self._update_develop_preview()
+
+    def _on_strip_eyedropper_toggled(self, checked: bool) -> None:
+        if checked:
+            if self._strip_landscape_raw is None:
+                with QSignalBlocker(self._btn_strip_spectral_eyedropper):
+                    self._btn_strip_spectral_eyedropper.setChecked(False)
+                return
+            self._tabs.setCurrentIndex(0)
+            self._strip_canvas.set_eyedropper_mode(True)
+            self._lbl_progress.setText("오버뷰 스포이드 모드: 필름 베이스 영역을 클릭하세요 (우클릭/ESC 취소).")
+        else:
+            self._strip_canvas.set_eyedropper_mode(False)
+
+    def _on_strip_eyedropper_cancelled(self) -> None:
+        if hasattr(self, "_btn_strip_spectral_eyedropper"):
+            with QSignalBlocker(self._btn_strip_spectral_eyedropper):
+                self._btn_strip_spectral_eyedropper.setChecked(False)
+        self._lbl_progress.setText("오버뷰 스포이드 모드가 취소되었습니다.")
+
+    def _on_strip_eyedropper_clicked(self, nx: float, ny: float) -> None:
+        if hasattr(self, "_btn_strip_spectral_eyedropper"):
+            with QSignalBlocker(self._btn_strip_spectral_eyedropper):
+                self._btn_strip_spectral_eyedropper.setChecked(False)
+        if self._strip_landscape_raw is None:
+            return
+        h, w = int(self._strip_landscape_raw.shape[0]), int(self._strip_landscape_raw.shape[1])
+        cx = float(nx) * max(0.0, float(w - 1))
+        cy = float(ny) * max(0.0, float(h - 1))
+        sampled = sample_circular_trimmed_mean(self._strip_landscape_raw, cx, cy, radius_px=6)
+        self._strip_locked_spectral_base_rgb = sampled
+        if self._strip_locked_exposures is None:
+            self._strip_locked_exposures = self._capture_strip_lock_exposures()
+        self._log(
+            f"[Spectral] 스트립 오버뷰 베이스 샘플링: ({sampled[0]:.4f}, {sampled[1]:.4f}, {sampled[2]:.4f})"
+        )
+        self._render_strip_overview()
+        if self._scanned_frames:
+            self._update_develop_preview()
+
+    def _on_spectral_base_reset_clicked(self) -> None:
+        if self._is_strip_color_locked():
+            self._strip_locked_spectral_base_rgb = None
+            self._log("[Spectral] 스트립 잠금 베이스를 자동 추정(99.6%)으로 초기화했습니다.")
+            if self._raw_strip_result is not None:
+                self._render_strip_overview()
+        else:
+            self._cut_spectral_base_override = None
+            fidx = self._combo_dev_frame.currentData()
+            if fidx is not None and fidx in self._frame_params:
+                p = self._frame_params[fidx]
+                if "spectral_base_rgb_override" in {f.name for f in dataclass_fields(p)}:
+                    self._frame_params[fidx] = replace(p, spectral_base_rgb_override=None)
+            self._log("[Spectral] 현재 컷 베이스를 자동 추정(99.6%)으로 초기화했습니다.")
+        self._update_develop_preview()
+
+    def _update_spectral_diag_label(self, diag: Any) -> None:
+        if not hasattr(self, "_lbl_spectral_diag"):
+            return
+        if diag is None:
+            self._lbl_spectral_diag.setText("Spectral 진단: 대기 중")
+            self._lbl_spectral_diag.setStyleSheet("color: #94a3b8; font-size: 11px;")
+            return
+        cond = float(getattr(diag, "condition_number", 0.0))
+        base = getattr(diag, "effective_base_rgb", (0.0, 0.0, 0.0))
+        warn = bool(getattr(diag, "clipping_warning", False))
+        txt = f"κ₂={cond:.2f} · Base=({base[0]:.3f}, {base[1]:.3f}, {base[2]:.3f})"
+        if warn:
+            txt += " · 클리핑 경고 >0.1%"
+            self._lbl_spectral_diag.setStyleSheet("color: #fbbf24; font-weight: bold; font-size: 11px;")
+        else:
+            self._lbl_spectral_diag.setStyleSheet("color: #86efac; font-size: 11px;")
+        self._lbl_spectral_diag.setText(txt)
 
     def _build_icc_box(self) -> QGroupBox:
         """Tab 2: ICC 색 관리(입력 프로파일/IT8 캘리브레이션/출력 색공간) + 슬라이드 자동 레벨."""
@@ -2042,6 +2487,16 @@ class CoolscanMainWindow(QMainWindow):
         self._combo_multisampling.currentIndexChanged.connect(self._on_multisampling_changed)
         f_scan.addRow("멀티샘플링:", self._combo_multisampling)
 
+        self._lbl_scan_speed = QLabel("스캔 속도:")
+        self._combo_scan_speed = QComboBox()
+        self._combo_scan_speed.addItem("고속 (2-Line CCD)", True)
+        self._combo_scan_speed.addItem("일반 (1-Line)", False)
+        self._combo_scan_speed.setToolTip(
+            "LS-5000 ED 4000 DPI 전용: 2-Line CCD 동시 리드아웃으로 스캔 속도를 높입니다. "
+            "이상 발생 시 '일반 (1-Line)'으로 전환하세요."
+        )
+        f_scan.addRow(self._lbl_scan_speed, self._combo_scan_speed)
+
         self._chk_ir_scan = QCheckBox("IR 적외선 동시 스캔 (컬러 전용)")
         self._chk_ir_scan.setToolTip("일반 은염 흑백(B&W) 필름은 적외선을 차단하므로 흑백 스캔 시에는 체크 해제를 권장합니다.")
         self._chk_ir_scan.setChecked(True)
@@ -2263,9 +2718,14 @@ class CoolscanMainWindow(QMainWindow):
             self._combo_multisampling.setEnabled(False)
             self._combo_dual_ev.setEnabled(False)
             self._chk_frame_ae.setEnabled(False)
+            if hasattr(self, "_combo_scan_speed"):
+                self._combo_scan_speed.setEnabled(False)
+            if hasattr(self, "_chk_persist_strip_lock"):
+                self._chk_persist_strip_lock.setEnabled(False)
         else:
             self._update_multisampling_ui()
             self._update_frame_ae_ui()
+            self._sync_persist_strip_lock_ui()
             self._combo_dual_ev.setEnabled(self._chk_dual_exposure.isChecked())
             self._sync_ma21_ui(auto_apply_preset=False)
 
@@ -2339,6 +2799,21 @@ class CoolscanMainWindow(QMainWindow):
                 )
         finally:
             self._combo_multisampling.blockSignals(False)
+        self._update_scan_speed_ui()
+
+    def _is_ls5000_fast_scan_enabled(self) -> bool:
+        if hasattr(self, "_combo_scan_speed"):
+            return bool(self._combo_scan_speed.currentData())
+        return True
+
+    def _update_scan_speed_ui(self) -> None:
+        if not hasattr(self, "_combo_scan_speed"):
+            return
+        is_ls5000 = self._scanner_model_key(self._active_scanner()) == "LS-5000"
+        if hasattr(self, "_lbl_scan_speed"):
+            self._lbl_scan_speed.setVisible(is_ls5000)
+        self._combo_scan_speed.setVisible(is_ls5000)
+        self._combo_scan_speed.setEnabled(is_ls5000 and not self._is_busy)
 
     def _max_single_pass_mm(self) -> float:
         return float(
@@ -2583,11 +3058,19 @@ class CoolscanMainWindow(QMainWindow):
         )
 
     def _clear_film_session_state(self) -> None:
+        keep_roll_lock = bool(self._persist_strip_lock and self._is_strip_color_locked())
         self._raw_strip_result = None
         self._strip_landscape_raw = None
         self._strip_base_disp_u8 = None
         self._strip_overlays_active = False
-        self._strip_locked_cal = None
+        if not keep_roll_lock:
+            self._strip_locked_cal = None
+            self._strip_locked_exposures = None
+            self._strip_locked_spectral_base_rgb = None
+        if hasattr(self, "_strip_canvas"):
+            self._strip_canvas.set_eyedropper_mode(False)
+        if hasattr(self, "_preview_label"):
+            self._preview_label.set_eyedropper_mode(False)
         self._strip_cut_raw_cache.clear()
         self._frame_scanned_geom.clear()
         self._pending_scan_geom.clear()
@@ -2847,6 +3330,7 @@ class CoolscanMainWindow(QMainWindow):
                 "_chk_safe_slot_preview",
                 "_chk_lock_strip_color",
                 "_chk_lock_strip_color_dev",
+                "_chk_persist_strip_lock",
                 "_chk_panorama_mode",
                 "_btn_preset_xpan",
                 "_btn_auto_align",
@@ -2866,6 +3350,8 @@ class CoolscanMainWindow(QMainWindow):
 
         self._sync_y_offset_ui_for_scanner()
         self._update_frame_ae_ui()
+        self._sync_persist_strip_lock_ui()
+        self._sync_spectral_ui()
         self._update_window_title()
 
         if not is_ma21:
@@ -4156,6 +4642,7 @@ class CoolscanMainWindow(QMainWindow):
             self._btn_toggle_strip_inv.setVisible(not is_pos)
         if hasattr(self, "_chk_slide_auto_levels"):
             self._chk_slide_auto_levels.setVisible(is_pos)
+        self._sync_spectral_ui()
 
     def _on_toggle_strip_view(self) -> None:
         if _is_positive_film(self._default_params.film_type):
@@ -4210,6 +4697,57 @@ class CoolscanMainWindow(QMainWindow):
             )
         return replace(params, **updates) if updates else params
 
+    def _capture_strip_lock_exposures(self) -> Optional[dict[int, int]]:
+        """Extract valid {1, 2, 3} strip/scanner hardware exposures for roll-lock persistence."""
+        scanner = self._active_scanner()
+        candidates = (
+            getattr(self._raw_strip_result, "exposures", None) if self._raw_strip_result is not None else None,
+            getattr(scanner, "_strip_overview_exposures", None),
+            getattr(scanner, "_cached_exposures", None),
+        )
+        for cand in candidates:
+            if isinstance(cand, dict) and all(int(cand.get(c, 0) or 0) > 0 for c in (1, 2, 3)):
+                return {1: int(cand[1]), 2: int(cand[2]), 3: int(cand[3])}
+        return None
+
+    def _sync_persist_strip_lock_ui(self) -> None:
+        chk = getattr(self, "_chk_persist_strip_lock", None)
+        if chk is None:
+            return
+        locked = self._is_strip_color_locked()
+        is_ma21 = self._is_ma21_adapter()
+        if not locked or is_ma21:
+            self._persist_strip_lock = False
+            with QSignalBlocker(chk):
+                chk.setChecked(False)
+            chk.setEnabled(False)
+        else:
+            with QSignalBlocker(chk):
+                chk.setChecked(bool(self._persist_strip_lock))
+            chk.setEnabled(not self._is_busy)
+
+    def _on_persist_strip_lock_toggled(self, checked: bool) -> None:
+        if not self._is_strip_color_locked() or self._is_ma21_adapter():
+            self._persist_strip_lock = False
+            self._sync_persist_strip_lock_ui()
+            return
+        self._persist_strip_lock = bool(checked)
+        if self._persist_strip_lock:
+            if self._strip_locked_exposures is None:
+                self._strip_locked_exposures = self._capture_strip_lock_exposures()
+            if self._strip_locked_cal is None and self._raw_strip_result is not None:
+                landscape_rgb = self._strip_landscape_raw
+                if landscape_rgb is None:
+                    landscape_rgb, _ = _orient_scan_landscape(self._raw_strip_result)
+                    self._strip_landscape_raw = landscape_rgb
+                self._strip_locked_cal = extract_strip_calibration(
+                    landscape_rgb,
+                    film_type=self._default_params.film_type,
+                )
+            self._log("[롤 잠금] 현재 잠금 설정 유지 ON — 다음 스트립에도 현재 컬러·노출·베이스 기준을 유지합니다.")
+        else:
+            self._log("[롤 잠금] 현재 잠금 설정 유지 OFF — 다음 스트립 삽입 시 잠금 기준이 초기화됩니다.")
+
     def _effective_frame_params_lock(
         self,
         params: RenderParams,
@@ -4222,34 +4760,43 @@ class CoolscanMainWindow(QMainWindow):
             and self._strip_locked_cal.get("film_type") == params.film_type
         ):
             cal = self._strip_locked_cal
-            # If the frame was scanned with different hardware exposures than the strip overview
-            # (e.g. toggling color/exposure lock ON after a per-frame AE scan on LS-9000),
-            # scale base_rgb_norm / pos bounds linearly by frame_exp / overview_exp so optical
-            # density D = -log10(raw / base) stays invariant instead of crushing or blowing out.
             fr_exp = getattr(res, "exposures", None) if res is not None else None
-            ov_exp = (
-                getattr(self._raw_strip_result, "exposures", None)
-                if self._raw_strip_result is not None
-                else None
+            base_exp = (
+                self._strip_locked_exposures
+                if isinstance(self._strip_locked_exposures, dict)
+                else (
+                    getattr(self._raw_strip_result, "exposures", None)
+                    if self._raw_strip_result is not None
+                    else None
+                )
             )
-            if isinstance(fr_exp, dict) and isinstance(ov_exp, dict):
+            adapted_cal, adapted_sb = adapt_locked_calibration_for_exposures(
+                cal,
+                self._strip_locked_spectral_base_rgb,
+                base_exp,
+                fr_exp,
+            )
+            cal_use = adapted_cal if adapted_cal is not None else dict(cal)
+            # Also adapt slide pos_lo/pos_hi bounds if frame exposures differ from base_exp
+            if (
+                isinstance(fr_exp, dict)
+                and isinstance(base_exp, dict)
+                and "pos_lo" in cal_use
+                and "pos_hi" in cal_use
+            ):
                 ratios: list[float] = []
                 for wid in (1, 2, 3):
                     fe = float(fr_exp.get(wid, 0) or 0)
-                    oe = float(ov_exp.get(wid, 0) or 0)
+                    oe = float(base_exp.get(wid, 0) or 0)
                     ratios.append(fe / oe if (fe > 0.0 and oe > 0.0) else 1.0)
                 if any(abs(r - 1.0) > 1e-3 for r in ratios):
-                    cal = dict(cal)
-                    if "base_rgb_norm" in cal and len(cal["base_rgb_norm"]) == 3:
-                        cal["base_rgb_norm"] = [
-                            float(max(0.01, min(16.0, float(b) * ratios[i])))
-                            for i, b in enumerate(cal["base_rgb_norm"])
-                        ]
-                    elif "pos_lo" in cal and "pos_hi" in cal:
-                        mean_r = float(sum(ratios) / 3.0)
-                        cal["pos_lo"] = float(cal["pos_lo"]) * mean_r
-                        cal["pos_hi"] = float(cal["pos_hi"]) * mean_r
-            return replace(params, locked_calibration=cal)
+                    mean_r = float(sum(ratios) / 3.0)
+                    cal_use["pos_lo"] = float(cal_use["pos_lo"]) * mean_r
+                    cal_use["pos_hi"] = float(cal_use["pos_hi"]) * mean_r
+            updates: dict[str, Any] = {"locked_calibration": cal_use}
+            if params.film_type == "color_negative":
+                updates.update(self._spectral_ui_fields(base_override=adapted_sb))
+            return replace(params, **updates)
         if params.locked_calibration is not None:
             return replace(params, locked_calibration=None)
         return params
@@ -4257,15 +4804,24 @@ class CoolscanMainWindow(QMainWindow):
     def _on_lock_strip_color_toggled(self, checked: bool) -> None:
         self._set_lock_strip_color_checked(checked)
         self._update_frame_ae_ui()
-        if self._raw_strip_result is not None and self._strip_locked_cal is None:
-            landscape_rgb = self._strip_landscape_raw
-            if landscape_rgb is None:
-                landscape_rgb, _ = _orient_scan_landscape(self._raw_strip_result)
-                self._strip_landscape_raw = landscape_rgb
-            self._strip_locked_cal = extract_strip_calibration(
-                landscape_rgb,
-                film_type=self._default_params.film_type,
-            )
+        if checked:
+            if self._strip_locked_exposures is None:
+                self._strip_locked_exposures = self._capture_strip_lock_exposures()
+            if self._raw_strip_result is not None and self._strip_locked_cal is None:
+                landscape_rgb = self._strip_landscape_raw
+                if landscape_rgb is None:
+                    landscape_rgb, _ = _orient_scan_landscape(self._raw_strip_result)
+                    self._strip_landscape_raw = landscape_rgb
+                self._strip_locked_cal = extract_strip_calibration(
+                    landscape_rgb,
+                    film_type=self._default_params.film_type,
+                )
+        else:
+            self._persist_strip_lock = False
+            self._strip_locked_exposures = None
+            self._strip_locked_spectral_base_rgb = None
+        self._sync_persist_strip_lock_ui()
+        self._sync_spectral_ui()
         if self._raw_strip_result is not None and self._strip_base_disp_u8 is not None:
             self._apply_strip_frame_overlays()
         if self._scanned_frames:
@@ -4283,15 +4839,39 @@ class CoolscanMainWindow(QMainWindow):
             return
         landscape_rgb, _ = _orient_scan_landscape(self._raw_strip_result)
         self._strip_landscape_raw = landscape_rgb
-        self._strip_locked_cal = extract_strip_calibration(
-            landscape_rgb,
-            film_type=self._default_params.film_type,
+        keep_roll_lock = bool(
+            self._persist_strip_lock
+            and self._is_strip_color_locked()
+            and self._strip_locked_cal is not None
+            and self._strip_locked_cal.get("film_type") == self._default_params.film_type
         )
+        if not keep_roll_lock:
+            self._strip_locked_cal = extract_strip_calibration(
+                landscape_rgb,
+                film_type=self._default_params.film_type,
+            )
+            cap_exp = self._capture_strip_lock_exposures()
+            if cap_exp is not None:
+                self._strip_locked_exposures = cap_exp
+        self._sync_spectral_ui()
         if self._effective_strip_show_positive():
+            ov_cal = self._strip_locked_cal
+            ov_sb = self._strip_locked_spectral_base_rgb
+            if keep_roll_lock:
+                ov_cal, ov_sb = adapt_locked_calibration_for_exposures(
+                    ov_cal,
+                    ov_sb,
+                    self._strip_locked_exposures,
+                    getattr(self._raw_strip_result, "exposures", None),
+                )
+            extra_sp: dict[str, Any] = {}
+            if self._default_params.film_type == "color_negative":
+                extra_sp = self._spectral_ui_fields(base_override=ov_sb)
             base_params = RenderParams(
                 film_type=self._default_params.film_type,
                 ir_dust_removal=False,
-                locked_calibration=self._strip_locked_cal,
+                locked_calibration=ov_cal,
+                **extra_sp,
             )
             self._strip_base_disp_u8 = develop_film_frame(landscape_rgb, base_params, output_16bit=False)
         else:
@@ -4480,7 +5060,14 @@ class CoolscanMainWindow(QMainWindow):
             if dual_exp
             else (int(self._combo_multisampling.currentData() or 1) if self._combo_multisampling.isEnabled() else 1)
         )
-        return {
+        lock_exp = bool(
+            self._is_strip_color_locked()
+            and (
+                self._raw_strip_result is not None
+                or (self._persist_strip_lock and self._strip_locked_cal is not None)
+            )
+        )
+        cfg: dict[str, Any] = {
             "dpi": int(self._combo_dpi.currentData()),
             "bit_depth": int(self._combo_depth.currentData()),
             "include_ir": self._chk_ir_scan.isChecked(),
@@ -4488,10 +5075,14 @@ class CoolscanMainWindow(QMainWindow):
             "use_frame_ae": bool(self._chk_frame_ae.isChecked()),
             "film_type": self._active_film_type(),
             "multisampling": ms_val,
-            "lock_exposure": bool(self._is_strip_color_locked() and self._raw_strip_result is not None),
+            "lock_exposure": lock_exp,
             "dual_exposure": dual_exp,
             "dual_exposure_ev": float(self._combo_dual_ev.currentData() or 1.5),
+            "fast_scan": self._is_ls5000_fast_scan_enabled(),
         }
+        if self._persist_strip_lock and lock_exp and isinstance(self._strip_locked_exposures, dict):
+            cfg["locked_exposures"] = dict(self._strip_locked_exposures)
+        return cfg
 
     def _validate_frame_lengths(self, targets: list[FrameBox]) -> bool:
         max_mm = self._active_max_frame_length_mm()
@@ -4519,9 +5110,18 @@ class CoolscanMainWindow(QMainWindow):
             return
         self._last_task_is_batch = False
         self._log(f"선택 프레임 F{box.index} 빠른 프리뷰 시작 (미저장 · {box.y_mm:.1f}~{box.end_mm():.1f}mm)...")
+        lock_exp = bool(
+            self._is_strip_color_locked()
+            and (
+                self._raw_strip_result is not None
+                or (self._persist_strip_lock and self._strip_locked_cal is not None)
+            )
+        )
         prev_cfg: dict[str, Any] = {
-            "lock_exposure": bool(self._is_strip_color_locked() and self._raw_strip_result is not None),
+            "lock_exposure": lock_exp,
         }
+        if self._persist_strip_lock and lock_exp and isinstance(self._strip_locked_exposures, dict):
+            prev_cfg["locked_exposures"] = dict(self._strip_locked_exposures)
         use_frame_ae = bool(self._chk_frame_ae.isChecked()) if hasattr(self, "_chk_frame_ae") else True
         film_type = self._active_film_type()
         if not use_frame_ae and not prev_cfg["lock_exposure"]:
@@ -4809,6 +5409,26 @@ class CoolscanMainWindow(QMainWindow):
             self._cmy_m = int(p.cmy_m)
             self._cmy_y = int(p.cmy_y)
             self._cmy_d = int(p.cmy_d)
+            if hasattr(self, "_combo_develop_engine"):
+                eng = str(getattr(p, "develop_engine", "classic") or "classic")
+                ei = self._combo_develop_engine.findData(eng)
+                if ei >= 0:
+                    self._combo_develop_engine.setCurrentIndex(ei)
+                pk = str(getattr(p, "spectral_preset", "generic_c41") or "generic_c41")
+                pi = self._combo_spectral_preset.findData(pk)
+                if pi >= 0:
+                    self._combo_spectral_preset.setCurrentIndex(pi)
+                self._spin_spectral_unmix.setValue(float(getattr(p, "spectral_unmix_strength", 1.0)))
+                self._spin_spectral_preflash.setValue(float(getattr(p, "spectral_preflash", 0.0)))
+                pg = getattr(p, "spectral_print_gamma_rgb", (1.0, 1.0, 1.0)) or (1.0, 1.0, 1.0)
+                if len(pg) == 3:
+                    self._spin_spectral_gamma_r.setValue(float(pg[0]))
+                    self._spin_spectral_gamma_g.setValue(float(pg[1]))
+                    self._spin_spectral_gamma_b.setValue(float(pg[2]))
+                ov = getattr(p, "spectral_base_rgb_override", None)
+                self._cut_spectral_base_override = (
+                    (float(ov[0]), float(ov[1]), float(ov[2])) if (ov is not None and len(ov) == 3) else None
+                )
             self._last_film_type = p.film_type
             self._sync_film_type_ui(p.film_type)
             self._refresh_slider_labels()
@@ -4880,6 +5500,7 @@ class CoolscanMainWindow(QMainWindow):
         self._lbl_ir_sens.setText(f"{self._sld_ir_sens.value() / 100.0:.2f}")
 
     def _read_params_from_controls(self) -> RenderParams:
+        extra_sp = self._spectral_ui_fields(base_override=self._cut_spectral_base_override)
         return RenderParams(
             film_type=str(self._combo_film_type.currentData()),
             exposure_ev=self._sld_ev.value() / 100.0,
@@ -4898,6 +5519,7 @@ class CoolscanMainWindow(QMainWindow):
             cmy_m=self._cmy_m,
             cmy_y=self._cmy_y,
             cmy_d=self._cmy_d,
+            **extra_sp,
         )
 
     def _on_film_type_changed(self, source_combo: Optional[QComboBox] = None) -> None:
@@ -5092,6 +5714,7 @@ class CoolscanMainWindow(QMainWindow):
 
         res = self._scanned_frames[fidx]
         icc_applied = (result.get("mode", 0) == 0) and (not bool(result.get("compare_orig", False)))
+        self._update_spectral_diag_label(result.get("spectral_diag"))
         self._apply_preview_display(
             fidx=fidx,
             res=res,
@@ -5119,7 +5742,17 @@ class CoolscanMainWindow(QMainWindow):
         proxy_rgb, proxy_ir, proxy_dpi = self._get_preview_proxy(fidx, res)
         scan_gen = self._frame_scan_gen.get(fidx, 0)
         analysis_key = (fidx, scan_gen, params.film_type)
-        cache_key = (fidx, scan_gen, params.film_type, int(round(params.ir_sensitivity * 100)))
+        is_spectral_neg = (
+            params.film_type == "color_negative"
+            and getattr(params, "develop_engine", "classic") == "spectral"
+        )
+        cache_key = (
+            fidx,
+            scan_gen,
+            params.film_type,
+            int(round(params.ir_sensitivity * 100)),
+            1 if is_spectral_neg else 0,
+        )
 
         mode = self._combo_view_mode.currentIndex()
         self._btn_compare_orig.setEnabled(mode == 0)
@@ -5457,6 +6090,12 @@ class CoolscanMainWindow(QMainWindow):
             ms_saved = int(s.value("scan/multisampling", 1, type=int))
             if ms_saved in (1, 2, 4, 8, 16):
                 self._saved_multisampling = ms_saved
+        if hasattr(self, "_combo_scan_speed"):
+            fast_saved = s.value("scan/ls5000_fast_scan", True, type=bool)
+            si = self._combo_scan_speed.findData(bool(fast_saved))
+            if si >= 0:
+                with QSignalBlocker(self._combo_scan_speed):
+                    self._combo_scan_speed.setCurrentIndex(si)
         if s.contains("scan/include_ir"):
             self._chk_ir_scan.setChecked(s.value("scan/include_ir", True, type=bool))
         if not s.value("app/af_default_v2", False, type=bool):
@@ -5513,6 +6152,7 @@ class CoolscanMainWindow(QMainWindow):
         if s.contains("develop/lock_strip_color"):
             self._set_lock_strip_color_checked(s.value("develop/lock_strip_color", False, type=bool))
         self._update_frame_ae_ui()
+        self._sync_persist_strip_lock_ui()
         with QSignalBlocker(self._chk_slide_auto_levels):
             self._chk_slide_auto_levels.setChecked(s.value("develop/slide_auto_levels", False, type=bool))
         with QSignalBlocker(self._chk_icc_embed):
@@ -5591,6 +6231,7 @@ class CoolscanMainWindow(QMainWindow):
         s.setValue("scan/dpi", int(self._combo_dpi.currentData()))
         s.setValue("scan/bit_depth", int(self._combo_depth.currentData()))
         s.setValue("scan/multisampling", int(self._saved_multisampling))
+        s.setValue("scan/ls5000_fast_scan", bool(self._is_ls5000_fast_scan_enabled()))
         s.setValue("scan/include_ir", self._chk_ir_scan.isChecked())
         s.setValue("scan/autofocus", self._chk_af.isChecked())
         s.setValue("scan/use_frame_ae", bool(self._saved_frame_ae))
@@ -5624,6 +6265,17 @@ class CoolscanMainWindow(QMainWindow):
         s.sync()
 
     def keyPressEvent(self, event) -> None:
+        if event.key() == Qt.Key_Escape:
+            if hasattr(self, "_preview_label") and self._preview_label.is_eyedropper_mode():
+                self._preview_label.set_eyedropper_mode(False)
+                self._on_cut_eyedropper_cancelled()
+                event.accept()
+                return
+            if hasattr(self, "_strip_canvas") and self._strip_canvas.is_eyedropper_mode():
+                self._strip_canvas.set_eyedropper_mode(False)
+                self._on_strip_eyedropper_cancelled()
+                event.accept()
+                return
         tab_idx = self._tabs.currentIndex()
         if tab_idx in (0, 1):
             fw = QApplication.focusWidget()

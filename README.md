@@ -18,6 +18,7 @@
   - 스트립 캔버스 확대/축소율 표시, 컷 추가/삭제, 모델별 단일 패스 최대 길이(`37.84 mm` / LS-9000 `83.67 mm`) 가드 및 TX-1 등 선단 여백이 짧은 필름을 위한 선택형 **`선단 보강`** 옵션(`hw_y=0` 선단 추가 스캔 병합)을 제공합니다.
 - **단일 패스 · 무이음새 파노라마 고해상도 스캔 (최대 4000 DPI · 14-bit / 16-bit):**
   - `400 / 500 / 666 / 800 / 1000 / 1333 / 2000 / 4000 DPI` 하드웨어 네이티브 해상도와 모델별 최대 원샷 스캔 영역(35mm `5959 × 3946 px` / `37.84 × 25.06 mm`, **LS-9000 중형 `56.9 × 83.7 mm`**)을 단일 패스로 스캔합니다. (**`LS-5000` · `LS-9000` 네이티브 16-bit** 출력, `LS-50` / `LS-4000` 14-bit 출력 지원)
+  - **LS-5000 ED 4000 DPI 2-Line 동시 CCD 고속 스캔 (`스캔 속도: 고속 (2-Line CCD)` / `일반 (1-Line)`):** `LS-5000` 4000 DPI 스캔 시 전용 2-Line CCD 동시 판독(`coolscan/ls5000_twoline.py`, `w[44]=0x40`, `0x09/0x80` → `DTC=0x87` 협력 레코드 파싱·디인터리빙·노출 100% 유지)으로 스캔 속도를 크게 단축합니다(`LS-50` · `LS-4000` · `LS-9000` 및 4000 DPI 미만에서는 기존 `1-Line` 모드 유지).
   - **LS-9000 홀더별 포맷 프리셋:** VPD `0x10..0x1F`로 장착 홀더를 자동 판별하며, 중형 120/220(`6×4.5` 4컷, `6×6` 3컷, `6×7`·`6×8`·`6×9` 2컷, **핫셀블라드 `P27` 56×24 7컷**), `FH-835S`(35mm 2줄 12컷), `FH-835M`(35mm 슬라이드 5컷) 원클릭 배치를 지원합니다.
   - **`파노라마 모드` (`XPan 65mm` · LS-9000 중형 `612` 2타일 / `617` 3타일):** 단일 패스 한계를 넘는 와이드 포맷은 자동 오버랩 타일 분할 스캔(LS-9000은 Zone 1/2 광학 비네팅 방지를 위해 `Tile 1 <= 74 mm`, `Tile 2..N <= 63 mm` 상한 및 `333 DPI` 정방형 고속 프리뷰 지원) 후 2D 상호상관 정합·이음새 블렌딩(`coolscan/panorama.py`) 및 정지 스캔라인 감지기(`detect_frozen_scanlines`)로 16-bit RGB+IR 무이음새 합성합니다.
   - 멀티라인 청크 `READ(0x28)` 전송 및 **Windows USB `IOCTL_CANCEL_IO` / FireWire `FILE_FLAG_OVERLAPPED` + `CancelIoEx` / macOS `libusb` 협조적 취소** 기반 즉시 작업 중단 및 `0x05/2C/00` 자동 복구를 지원합니다.
@@ -36,13 +37,14 @@
 - **노리츠(Noritsu) 스타일 컷별 CMY·D · 회전 워크플로우 & `스트립 컬러,노출 잠금`:**
   - **컷별 CMY·D 색·농도 및 회전 보정:** Tab 2의 3×3 노리츠 CMY·D 키패드·실시간 상태 배지 및 키보드 단축키(`1~9`: 1스텝, `Shift+1~9`: 5스텝, `2`: CMY·D 초기화)와 Tab 1 스트립 캔버스 하단의 컴팩트 컷별 CMY·D·회전 바를 양방향 연동합니다. Tab 1 스트립 썸네일 위에 컷별 보정 오버레이·`SLD`·회전 배지가 실시간 표시되며, 프리뷰/스캔 완료 컷을 더블클릭하면 즉시 Tab 2로 이동합니다.
   - **Tab 1 / Tab 2 양방향 동기화 `스트립 컬러,노출 잠금` 및 슬라이드/노출 제어:**
-    - **ON:** 통스트립 프리뷰에서 추출한 필름 베이스·농도·화이트밸런스 기준(`locked_calibration`)과 하드웨어 RGB 노출(AE)을 빠른 프리뷰, 개별 스캔, IR 먼지 복원 농도 경로(`density_f32`) 및 일괄 자동 저장 전체에 동일하게 고정하며, `프레임 자동 AE 사용`은 자동으로 비활성화됩니다(잠금 해제 시 직전 사용자 상태 복원).
+    - **ON:** 통스트립 프리뷰에서 추출한 필름 베이스·농도·화이트밸런스 기준(`locked_calibration`)과 하드웨어 RGB 노출(AE)을 빠른 프리뷰, 개별 스캔, IR 먼지 복원 농도 경로(`density_f32`) 및 일괄 자동 저장 전체에 동일하게 고정하며, `프레임 자동 AE 사용`은 자동으로 비활성화됩니다(잠금 해제 시 직전 사용자 상태 복원). 함께 제공되는 세션 전용 **`현재 잠금 설정 유지`** 체크박스를 켜면 필름 배출 후 다음 스트립을 넣어도 이전 스트립의 노출·컬러·Spectral 베이스 잠금이 유지되며(앱 종료 시 자동 해제, `MA-21` 비활성화), 기준 노출과 프레임 노출이 3% 이상 차이날 경우 자동으로 비율 보정합니다.
     - **OFF:** 컷별 자동 현상 및 선택형 `프레임 자동 AE 사용`(기본 OFF)을 적용하며, 슬라이드 모드에서는 동적 포지티브 안내 라벨·초보자 툴팁과 선택형 `슬라이드 자동 레벨`(기본 OFF, IT8 ICC 적용 시 자동 비활성화)을 제공합니다.
 - **IR v3 적외선 먼지·스크래치 자동 복원:**
   - 컬러 필름 스캔 시 적외선 채널(Window ID 9)을 동시 수신하며, 다중 각도 방향성 릿지(Directional Ridge) 검출 + 이중 경로 히스테리시스 + C-41 크로스토크 보정 + `64×64` 서브타일 Telea 인페인팅 및 국소 상관 그레인 합성으로 먼지와 미세·장거리 스크래치를 자동 복원합니다(은염 흑백 필름 자동 우회).
   - 민감도 무관 IR 분석 캐시와 `진단용 Raw RGB+IR 16-bit 덤프(raw_ir_dump)` 옵션을 제공합니다.
 - **실시간 필름 현상(Tab 2) 및 백그라운드 일괄 저장:**
   - 컬러 네거티브(C-41), 흑백 네거티브(B&W), 슬라이드(Positive) 현상과 노출·대비·암/명부 클립·색온도·틴트·채도(전 필름 기본값 `1.00`, C-41 내부 `0.92` 색감 보정 분리 적용)·선명도·회전/좌우반전·실시간 히스토그램을 지원하며, 프레임 상하단 미노광 여백(`>4%`, 최대 `12%`) 자동 제외로 동일 스트립 내 톤 커브 일관성을 유지합니다. Tab 2에 8개 현상 슬라이더만 초기화하는 **`슬라이더 초기화`**, 선택된 필름 종류를 유지하는 **`보정값 초기화`**, 그리고 적용 중인 IT8 ICC 프로파일 메타 표시를 제공합니다.
+  - **Spectral LED 네거티브 현상 엔진 (`coolscan/spectral.py`, 컬러 네거티브 전용):** 기존 `Classic` 엔진 외에 아날로그 게인 불변 광학 밀도(`ΔD`)와 협대역 RGB LED × C-41 염료 3×3 역산 행렬 기반의 **`Spectral (LED 역산)`** 엔진을 선택할 수 있습니다. 3종 스톡 프리셋(`Generic C-41` / `Portrait Neutral` / `Cool Daylight`), `unmix_strength` · `preflash` · `print_gamma_rgb` 제어, 조건수 `κ₂`·하이라이트 클리핑 경고(`> 0.1%`) 진단을 제공하며, 컷별 모드(Tab 2 컷 스포이드) 및 스트립 잠금 연동 모드(컷 박스 자동 숨김/복원 오버뷰 스포이드, 10%-trimmed circular mean)를 모두 지원합니다.
   - 비동기 `1400px` 프리뷰 워커(`결과 / 원본 네거티브 / IR 먼지 마스크`, 100% 등배, 원본 비교, 원본 픽셀 좌표 표시)로 UI 멈춤 없이 보정 결과를 확인할 수 있습니다.
   - 스캔과 분리된 FIFO 백그라운드 저장 워커(`ExportWorker`)로 `16-bit TIFF` / `고화질 JPEG(화질 1~100%)`을 즉시 저장하며, **스캔 완료 시 실제 성공 스캔 장수만큼 파일명 시작 번호(Sequential No)를 자동 증가·저장**합니다(중단/부분 실패 시 성공 컷만 반영, 덮어쓰기 방지 지원).
   - **외부 현상용 `16-bit Linear Raw TIFF` 저장 포맷 (Negative Lab Pro / Darktable Negadoctor / ColorPerfect 등):**
@@ -150,8 +152,10 @@ scan-studio-for-coolscan/
 ├── coolscan/
 │   ├── __init__.py              # 공개 API 내보내기
 │   ├── scanner.py               # CoolscanScanner 고수준 SCSI/Vendor 제어, Y 보정 및 스캔 엔진
+│   ├── ls5000_twoline.py        # LS-5000 4000 DPI 2-Line 동시 CCD 스캔 협력 레코드 파서 및 디인터리버
 │   ├── hdr_exposure.py          # 기종·어댑터 독립 2-패스 듀얼 노출(Dual Exposure) HDR 정합 및 16-bit 리니어 병합
 │   ├── it8_calibration.py       # 순수 Python IT8.7/1(ISO 12641) 파싱, 바코드/레퍼런스 조회, ICC v2 생성 및 ΔE2000 검증
+│   ├── spectral.py              # Spectral LED C-41 네거티브 역산 엔진, 10%-trimmed 스포이드 및 노출 불일치 보정
 │   ├── panorama.py              # 다중 타일 파노라마 플래너, 2D 스티칭 및 정지 스캔라인 감지기
 │   ├── transport.py             # 전송 계층 추상화 및 플랫폼별 자동 기기 탐색
 │   ├── scsi_transport.py        # Windows scsiscan.sys FireWire/SBP-2 OVERLAPPED SCSI CDB 전송
@@ -169,7 +173,10 @@ scan-studio-for-coolscan/
 ├── tests/
 │   ├── test_panorama.py         # LS-50 / LS-4000 / LS-5000 / LS-9000 모의 하드웨어 프로토콜, 파노라마 및 GUI 회귀 테스트
 │   ├── test_ma21_hdr_it8.py     # MA-21 어댑터, 듀얼 노출(Dual Exposure), IT8.7/1 ICC 및 슬라이드/UX 회귀 테스트
-│   └── test_linear_export.py    # 16-bit Linear Raw TIFF(linear_tif / linear_both), IR bit-identity 및 GUI/저장 회귀 테스트 (총 73종 테스트)
+│   ├── test_linear_export.py    # 16-bit Linear Raw TIFF(linear_tif / linear_both), IR bit-identity 및 GUI/저장 회귀 테스트
+│   ├── test_ls5000_twoline.py   # LS-5000 4000 DPI 2-Line CCD 격리, 협력 레코드, 디인터리빙 및 노출 유지 테스트
+│   ├── test_spectral_engine.py  # Spectral LED 게인 불변성, 혼합 행렬 조건수, 프리셋 및 스포이드 아웃라이어 테스트
+│   └── test_roll_lock_persistence.py # 롤 단위 잠금 유지, 노출 비율 보정 및 헤드리스 GUI 회귀 테스트 (총 86종 테스트)
 └── logs/
     └── scan_debug.log           # SET WINDOW / SCAN / 모터 좌표 / IR 진단 텔레메트리 로그
 ```

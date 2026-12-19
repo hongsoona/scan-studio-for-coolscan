@@ -467,8 +467,24 @@ class SimulatedCoolscanScanner:
         dual_exposure: bool = False,
         dual_exposure_ev: float = 1.5,
         film_type: str = "color_negative",
+        fast_scan: bool = True,
+        locked_exposures: Optional[dict[int, int]] = None,
     ) -> ScanResult:
-        del skip_ae, film_type
+        del skip_ae, film_type, fast_scan
+        valid_locked: Optional[dict[int, int]] = None
+        if isinstance(locked_exposures, dict):
+            parsed: dict[int, int] = {}
+            ok = True
+            for wid in (1, 2, 3):
+                val = locked_exposures.get(wid)
+                if val is None:
+                    val = locked_exposures.get(str(wid))  # type: ignore[arg-type]
+                if val is None or int(val) <= 0:
+                    ok = False
+                    break
+                parsed[wid] = int(val)
+            if ok:
+                valid_locked = parsed
         t0 = time.perf_counter()
         eff_offset = float(y_offset_mm) if y_offset_mm is not None else self.get_y_offset_mm()
         hw_y_mm = max(0.0, y_mm + eff_offset)
@@ -504,6 +520,7 @@ class SimulatedCoolscanScanner:
                 progress_cb=progress_cb,
                 dual_exposure=do_dual_exp,
                 dual_exposure_ev=eff_dual_ev,
+                locked_exposures=valid_locked,
                 t0=t0,
             )
 
@@ -626,6 +643,7 @@ class SimulatedCoolscanScanner:
             elapsed_s=time.perf_counter() - t0,
             focus_pos=focus_pos,
             multisampling=effective_samples,
+            exposures=dict(valid_locked) if valid_locked is not None else None,
             dual_exposure=do_dual_exp,
             dual_exposure_ev=eff_dual_ev,
             dual_exposure_info=dual_info,
@@ -648,6 +666,7 @@ class SimulatedCoolscanScanner:
         progress_cb: Optional[Callable[[float, str], None]],
         dual_exposure: bool = False,
         dual_exposure_ev: float = 1.5,
+        locked_exposures: Optional[dict[int, int]] = None,
         t0: float,
     ) -> ScanResult:
         if dual_exposure:
@@ -787,6 +806,7 @@ class SimulatedCoolscanScanner:
             multisampling=effective_samples,
             tile_count=n_tiles,
             stitch_info={"seams": [asdict(s) for s in seam_stats]},
+            exposures=dict(locked_exposures) if locked_exposures is not None else None,
             dual_exposure=bool(dual_exposure),
             dual_exposure_ev=float(dual_exposure_ev) if dual_exposure else 0.0,
             dual_exposure_info=pano_dual_info,

@@ -26,6 +26,14 @@ from .hdr_exposure import (
     compute_high_pass_exposures,
     merge_dual_exposure,
 )
+from .ls5000_twoline import (
+    ScanTruncationInfo,
+    compute_two_line_wire_geometry,
+    parse_truncation_cooperation_record,
+    trim_two_line_buffers,
+    unpack_read28_two_line_pairs_into_16,
+    use_ls5000_two_line,
+)
 from .panorama import (
     DEFAULT_MAX_PANORAMA_MM,
     SeamStitchStats,
@@ -1964,6 +1972,7 @@ class CoolscanScanner:
         exposure: int = 60000,
         negative: bool = False,
         skip_shading: bool = False,
+        two_line: bool = False,
     ) -> SenseInfo:
         """Opcode 0x24: SET WINDOW (58-byte Coolscan parameter block)."""
         buf = bytearray(58)
@@ -1981,7 +1990,7 @@ class CoolscanScanner:
         w[41] = 0x80 | (0 if negative else 1)  # 0x81 = uninverted linear transmittance
         w[42] = scan_kind & 0xFF  # 0x01=normal, 0x20=AE, 0x40=AE_WB
         w[43] = 0x04 if (skip_shading and self.profile.model_key == "LS-9000") else 0x02
-        w[44] = 0x02
+        w[44] = 0x40 if two_line else 0x02
         w[45] = 0xFF
         exp_val = (
             0
@@ -2004,6 +2013,7 @@ class CoolscanScanner:
             "bpp": bpp,
             "kind": scan_kind,
             "exp": exposure,
+            "two_line": bool(two_line),
             "sense": sense.summary_ko(),
         })
 
@@ -2041,6 +2051,75 @@ class CoolscanScanner:
             "final_sense": sense.summary_ko(),
         })
         return sense
+
+    def _read_cooperation_record_87(self) -> bytes:
+        """Opcode 0x28 (DTC=0x87): Read LS-5000 cooperation / truncation record."""
+        hdr_cdb = bytes([0x28, 0x00, 0x87, 0x00, 0x00, 0x00, 0x00, 0x00, 0x06, 0x00])
+        hdr, s_hdr = self.transport.execute_cdb(
+            hdr_cdb, direction=ScannerTransport.DIR_IN, alloc_len=6
+        )
+        if not s_hdr.is_ok or len(hdr) < 6:
+            self._log_debug("read_cooperation_87", {
+                "stage": "header",
+                "len": len(hdr),
+                "sense": s_hdr.summary_ko(),
+            })
+            return bytes(hdr)
+        valid_len = int.from_bytes(hdr[2:6], "big")
+        if 0 < valid_len <= 256:
+            total = 6 + valid_len
+            full_cdb = bytes([
+                0x28,
+                0x00,
+                0x87,
+                0x00,
+                0x00,
+                0x00,
+                (total >> 16) & 0xFF,
+                (total >> 8) & 0xFF,
+                total & 0xFF,
+                0x00,
+            ])
+            full, s_full = self.transport.execute_cdb(
+                full_cdb, direction=ScannerTransport.DIR_IN, alloc_len=total
+            )
+            self._log_debug("read_cooperation_87", {
+                "stage": "full",
+                "valid_len": valid_len,
+                "total": total,
+                "got": len(full),
+                "sense": s_full.summary_ko(),
+            })
+            return bytes(full)
+        return bytes(hdr)
+
+    def _issue_scan_with_cooperation(
+        self, window_ids: list[int]
+    ) -> tuple[SenseInfo, Optional[ScanTruncationInfo]]:
+        """Opcode 0x1B: SCAN with 0x09/80 cooperation 0x87 truncation handshake (up to 4 retries)."""
+        payload = bytes(window_ids)
+        cdb = bytes([0x1B, 0x00, 0x00, 0x00, len(payload) & 0xFF, 0x00])
+        truncation: Optional[ScanTruncationInfo] = None
+        sense = decode_sense(bytes(18))
+        for attempt in range(5):
+            _, sense = self.transport.execute_cdb(
+                cdb, direction=ScannerTransport.DIR_OUT, data_out=payload
+            )
+            if sense.sense_key == 0x09 and sense.asc == 0x80:
+                rec = self._read_cooperation_record_87()
+                parsed = parse_truncation_cooperation_record(rec)
+                if parsed is not None:
+                    truncation = parsed
+                if attempt < 4:
+                    continue
+            break
+        self._log_debug("issue_scan_with_cooperation", {
+            "model": self.profile.model_key,
+            "window_ids": window_ids,
+            "final_sense": sense.summary_ko(),
+            "truncation": asdict(truncation) if truncation is not None else None,
+        })
+        return sense, truncation
 
 
     def _measure_ls9000_auto_exposure(
@@ -2265,6 +2344,151 @@ class CoolscanScanner:
             or (sense.sense_key == 0x03 and sense.asc == 0x3B and sense.ascq in (0x00, 0x0E))
         )
 
+    def _read_scan_lines_28_two_line(
+        self,
+        *,
+        lw: int,
+        lh: int,
+        n_colors: int,
+        bytes_per_pixel: int,
+        shift_bits: int,
+        padded_line_bytes: int,
+        truncation: Optional[ScanTruncationInfo],
+        include_ir: bool,
+        cancel_event: Optional[threading.Event] = None,
+        progress_cb: Optional[Callable[[float, str], None]] = None,
+    ) -> tuple[np.ndarray, Optional[np.ndarray], dict]:
+        """Read LS-5000 4000 DPI 2-line interleaved pair chunks via READ(0x28) and trim to `lh`."""
+        raw_1line_bytes = n_colors * lw * bytes_per_pixel
+        first_pad, wire_pair_bytes, lines_first, lines_last, total_pairs = compute_two_line_wire_geometry(
+            raw_1line_bytes, padded_line_bytes, lh, truncation
+        )
+        pairs_per_chunk = max(1, min(16, 524_288 // max(1, wire_pair_bytes)))
+
+        rgb_buf = np.zeros((total_pairs * 2, lw, 3), dtype=np.uint16)
+        ir_buf = np.zeros((total_pairs * 2, lw), dtype=np.uint16) if include_ir else None
+
+        pair = 0
+        last_cb_t = 0.0
+        n_reads = 0
+        n_busy_retries = 0
+        first_read_len: Optional[int] = None
+        first_xfer_in: Optional[int] = None
+        fallback_reason: Optional[str] = None
+
+        while pair < total_pairs:
+            if cancel_event and cancel_event.is_set():
+                try:
+                    self.abort()
+                except Exception:
+                    pass
+                raise InterruptedError("사용자 요청으로 스캔이 취소되었습니다.")
+
+            n_pairs = min(pairs_per_chunk, total_pairs - pair)
+            xfer_in = n_pairs * wire_pair_bytes
+            cdb_rd = bytes([
+                0x28,
+                0x00,
+                0x00,
+                0x00,
+                0x00,
+                0x00,
+                (xfer_in >> 16) & 0xFF,
+                (xfer_in >> 8) & 0xFF,
+                xfer_in & 0xFF,
+                0x00,
+            ])
+
+            retry_with_smaller_chunk = False
+            while True:
+                if cancel_event and cancel_event.is_set():
+                    raise InterruptedError("사용자 요청으로 스캔이 취소되었습니다.")
+                try:
+                    raw, sr = self.transport.execute_cdb(
+                        cdb_rd,
+                        direction=ScannerTransport.DIR_IN,
+                        alloc_len=xfer_in,
+                        chunk_size=max(65536, xfer_in),
+                    )
+                except TransportError as exc:
+                    if self._is_cancel_exception(exc, cancel_event):
+                        raise InterruptedError("사용자 요청으로 스캔이 취소되었습니다.") from exc
+                    raise
+                if sr.is_busy_warming_up:
+                    n_busy_retries += 1
+                    self.wait_ready(timeout_s=60.0, poll_interval_s=0.001, cancel_event=cancel_event)
+                    continue
+                if not sr.is_ok:
+                    if pair == 0 and pairs_per_chunk > 1 and sr.sense_key == 0x05 and sr.asc == 0x24:
+                        fallback_reason = f"sense_{sr.sense_key:02X}_{sr.asc:02X}_{sr.ascq:02X}"
+                        pairs_per_chunk = max(1, n_pairs // 2)
+                        retry_with_smaller_chunk = True
+                        break
+                    raise self.ScannerSenseError(
+                        sr, f"2라인 영상 수신(pair={pair}/{total_pairs}) 실패: {sr.summary_ko()}"
+                    )
+                if len(raw) == 0:
+                    raise TransportError(f"2라인 영상 수신(pair={pair}/{total_pairs}) 데이터 없음 (0B)")
+                n_reads += 1
+                if first_read_len is None:
+                    first_read_len = len(raw)
+                    first_xfer_in = xfer_in
+                break
+
+            if retry_with_smaller_chunk:
+                continue
+
+            if len(raw) < xfer_in and n_pairs > 1:
+                got_pairs = len(raw) // wire_pair_bytes
+                if got_pairs >= 1:
+                    n_pairs = got_pairs
+                    xfer_in = n_pairs * wire_pair_bytes
+                    if got_pairs < pairs_per_chunk:
+                        fallback_reason = f"short_read_{len(raw)}B_clamped_to_{got_pairs}P"
+                        pairs_per_chunk = got_pairs
+                else:
+                    fallback_reason = f"short_read_{len(raw)}B_lt_1pair"
+                    pairs_per_chunk = 1
+                    continue
+
+            unpack_read28_two_line_pairs_into_16(
+                raw=raw[:xfer_in],
+                lw=lw,
+                n_colors=n_colors,
+                bytes_per_pixel=bytes_per_pixel,
+                shift_bits=shift_bits,
+                wire_pair_bytes=wire_pair_bytes,
+                first_pad=first_pad,
+                n_pairs=n_pairs,
+                rgb_out=rgb_buf,
+                pair_offset=pair,
+                ir_out=ir_buf,
+            )
+
+            pair += n_pairs
+            if progress_cb:
+                now_t = time.perf_counter()
+                if pair >= total_pairs or (now_t - last_cb_t) >= 0.08:
+                    last_cb_t = now_t
+                    done_lines = min(lh, max(0, pair * 2 - lines_first))
+                    progress_cb(min(1.0, pair / max(1, total_pairs)), f"2라인 수신 중 ({done_lines}/{lh})")
+
+        rgb, ir = trim_two_line_buffers(rgb_buf, ir_buf, lh=lh, lines_first=lines_first)
+        return rgb, ir, {
+            "two_line": True,
+            "first_pad": first_pad,
+            "wire_pair_bytes": wire_pair_bytes,
+            "lines_first": lines_first,
+            "lines_last": lines_last,
+            "total_pairs": total_pairs,
+            "pairs_per_chunk": pairs_per_chunk,
+            "n_reads": n_reads,
+            "busy_retries": n_busy_retries,
+            "first_read_len": first_read_len,
+            "first_xfer_in": first_xfer_in,
+            "fallback": fallback_reason,
+        }
+
     def _scan_single_tile(
         self,
         x_off_mud: int,
@@ -2285,6 +2509,7 @@ class CoolscanScanner:
         skip_lut: bool = False,
         scan_kind: int = 0x01,
         timing_out: Optional[dict[str, float]] = None,
+        two_line: bool = False,
     ) -> tuple[np.ndarray, Optional[np.ndarray]]:
         """Execute LUT -> SET WINDOW -> GET WINDOW -> SCAN -> line READ(0x28) for one tile."""
         t_tile0 = time.perf_counter()
@@ -2317,6 +2542,7 @@ class CoolscanScanner:
                 scan_kind=scan_kind,
                 exposure=exposures.get(wid, 0),
                 skip_shading=skip_shading,
+                two_line=two_line,
             )
             if not s_win.is_ok:
                 raise self.ScannerSenseError(s_win, f"SET WINDOW(wid={wid}) 실패: {s_win.summary_ko()}")
@@ -2337,7 +2563,11 @@ class CoolscanScanner:
                 gw1_info = f"res={gx_res}x{gy_res}, off=({gx_off},{gy_off}), size=({gw_mud}x{gh_mud})"
         t_after_cmd = time.perf_counter()
 
-        s_scan = self._issue_scan(window_ids)
+        truncation: Optional[ScanTruncationInfo] = None
+        if two_line:
+            s_scan, truncation = self._issue_scan_with_cooperation(window_ids)
+        else:
+            s_scan = self._issue_scan(window_ids)
         if not s_scan.is_ok and not s_scan.is_busy_warming_up:
             raise self.ScannerSenseError(s_scan, f"SCAN(0x1B) 실패: {s_scan.summary_ko()}")
         t_after_scan = time.perf_counter()
@@ -2357,13 +2587,56 @@ class CoolscanScanner:
         else:
             padded_line_bytes = line_bytes
 
+        shift_bits = max(0, 16 - self.profile.max_bits)
+        t_read_start = time.perf_counter()
+        if two_line:
+            rgb, ir, tl_meta = self._read_scan_lines_28_two_line(
+                lw=lw,
+                lh=lh,
+                n_colors=n_colors,
+                bytes_per_pixel=bytes_per_pixel,
+                shift_bits=shift_bits,
+                padded_line_bytes=padded_line_bytes,
+                truncation=truncation,
+                include_ir=include_ir,
+                cancel_event=cancel_event,
+                progress_cb=progress_cb,
+            )
+            read_s = time.perf_counter() - t_read_start
+            if timing_out is not None:
+                timing_out.update({
+                    "pre_ready_s": round(t_after_ready - t_tile0, 3),
+                    "cmd_s": round(t_after_cmd - t_after_ready, 3),
+                    "scan_cmd_s": round(t_after_scan - t_after_cmd, 3),
+                    "seek_s": round(t_after_seek - t_after_scan, 3),
+                    "read_s": round(read_s, 3),
+                    "total_s": round(time.perf_counter() - t_tile0, 3),
+                })
+            self._log_debug("scan_single_tile_perf", {
+                "model": self.profile.model_key,
+                "dpi": real_dpi,
+                "gw1": gw1_info,
+                "lh": lh,
+                "lw": lw,
+                "channels": n_colors,
+                "line_bytes": line_bytes,
+                "padded_line_bytes": padded_line_bytes,
+                **tl_meta,
+                "read_s": f"{read_s:.2f}",
+                "ms_per_line": f"{(read_s * 1000.0 / max(1, lh)):.2f}",
+            })
+            if bit_depth <= 8 and rgb.dtype == np.uint16:
+                rgb = np.ascontiguousarray((rgb >> 8).astype(np.uint8))
+                if ir is not None and ir.dtype == np.uint16:
+                    ir = np.ascontiguousarray((ir >> 8).astype(np.uint8))
+            return rgb, ir
+
         if self.profile.model_key == "LS-5000":
             lines_per_chunk = max(1, min(32, 131072 // max(1, padded_line_bytes)))
         elif self.profile.use_usb_512_block_padding:
             lines_per_chunk = 1
         else:
             lines_per_chunk = max(1, min(32, 65536 // max(1, line_bytes)))
-        shift_bits = max(0, 16 - self.profile.max_bits)
 
         rgb = np.zeros((lh, lw, 3), dtype=np.uint16 if bytes_per_pixel == 2 else np.uint8)
         ir = (
@@ -2373,7 +2646,6 @@ class CoolscanScanner:
         )
 
         y = 0
-        t_read_start = time.perf_counter()
         last_cb_t = 0.0
         n_reads = 0
         n_busy_retries = 0
@@ -2856,6 +3128,26 @@ class CoolscanScanner:
         except Exception:
             pass
 
+    @staticmethod
+    def _valid_locked_exposures(
+        locked_exposures: Optional[dict[int, int]],
+    ) -> Optional[dict[int, int]]:
+        """Validate and normalize a persisted RGB `{1, 2, 3}` exposure dict."""
+        if not isinstance(locked_exposures, dict):
+            return None
+        parsed: dict[int, int] = {}
+        for wid in (1, 2, 3):
+            val = locked_exposures.get(wid)
+            if val is None:
+                val = locked_exposures.get(str(wid))  # type: ignore[arg-type]
+            if val is None:
+                return None
+            iv = int(val)
+            if iv <= 0:
+                return None
+            parsed[wid] = iv
+        return parsed
+
     def scan_window(
         self,
         x_mm: float,
@@ -2875,6 +3167,8 @@ class CoolscanScanner:
         dual_exposure: bool = False,
         dual_exposure_ev: float = 1.5,
         film_type: str = "color_negative",
+        fast_scan: bool = True,
+        locked_exposures: Optional[dict[int, int]] = None,
     ) -> ScanResult:
         """Execute a single continuous scan (SET WINDOW 1회 → SCAN 1회 → READ 루프 → 단일 이미지 반환)."""
         t0 = time.perf_counter()
@@ -2917,6 +3211,8 @@ class CoolscanScanner:
                 dual_exposure=dual_exposure,
                 dual_exposure_ev=dual_exposure_ev,
                 film_type=film_type,
+                fast_scan=fast_scan,
+                locked_exposures=locked_exposures,
                 t0=t0,
             )
 
@@ -3041,7 +3337,10 @@ class CoolscanScanner:
                 af_res = self.autofocus(x_mm + w_mm * 0.5, af_y, cancel_event=cancel_event, keep_timeout=True)
                 focus_pos = af_res.get("focus_pos")
 
-            if skip_ae:
+            valid_locked = self._valid_locked_exposures(locked_exposures)
+            if valid_locked is not None:
+                exposures = dict(valid_locked)
+            elif skip_ae:
                 if film_type in ("slide_positive", "positive"):
                     exposures = dict(
                         self.LS9000_SLIDE_FIXED_EXPOSURES
@@ -3084,6 +3383,9 @@ class CoolscanScanner:
 
             do_dual_exp = bool(dual_exposure and not fast_preview)
             eff_dual_ev = max(0.25, float(dual_exposure_ev)) if do_dual_exp else 0.0
+            two_line = use_ls5000_two_line(
+                self.profile.model_key, pitch, real_dpi, y_dpi, fast_scan
+            )
 
             def _acquire_averaged_pass(
                 pass_exposures: dict[int, int],
@@ -3125,6 +3427,7 @@ class CoolscanScanner:
                         progress_cb=single_cb,
                         y_dpi=y_dpi if use_ls9000_fast_preview else None,
                         pitch_y=pitch_y if use_ls9000_fast_preview else None,
+                        two_line=two_line,
                     )
 
                     if effective_samples == 1:
@@ -3363,6 +3666,8 @@ class CoolscanScanner:
         dual_exposure: bool = False,
         dual_exposure_ev: float = 1.5,
         film_type: str = "color_negative",
+        fast_scan: bool = True,
+        locked_exposures: Optional[dict[int, int]] = None,
         t0: Optional[float] = None,
     ) -> ScanResult:
         """Execute multi-tile seamless panorama scan (>37.84mm) with single center AF/AE lock and raw RGB+IR stitch."""
@@ -3561,7 +3866,10 @@ class CoolscanScanner:
                 af_res = self.autofocus(x_mm + w_mm * 0.5, af_y_mm, cancel_event=cancel_event, keep_timeout=True)
                 focus_pos = af_res.get("focus_pos")
 
-            if skip_ae:
+            valid_locked = self._valid_locked_exposures(locked_exposures)
+            if valid_locked is not None:
+                exposures = dict(valid_locked)
+            elif skip_ae:
                 if film_type in ("slide_positive", "positive"):
                     exposures = dict(
                         self.LS9000_SLIDE_FIXED_EXPOSURES
@@ -3597,6 +3905,9 @@ class CoolscanScanner:
 
             do_dual_exp = bool(dual_exposure and not fast_preview)
             eff_dual_ev = max(0.25, float(dual_exposure_ev)) if do_dual_exp else 0.0
+            two_line = use_ls5000_two_line(
+                self.profile.model_key, pitch, real_dpi, y_dpi, fast_scan
+            )
             max_dual_exp = (
                 self.LS9000_MAX_DUAL_EXPOSURE
                 if self.profile.model_key == "LS-9000"
@@ -3696,6 +4007,7 @@ class CoolscanScanner:
                                 progress_cb=tile_cb,
                                 y_dpi=y_dpi,
                                 pitch_y=pitch_y,
+                                two_line=two_line,
                             )
 
                             if effective_samples == 1:
