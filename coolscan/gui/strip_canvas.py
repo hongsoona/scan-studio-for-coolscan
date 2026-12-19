@@ -50,6 +50,8 @@ class StripCanvasWidget(QWidget):
     deleteRequested = pyqtSignal()
     zoomChanged = pyqtSignal(float)
     maxLengthExceeded = pyqtSignal(float)
+    eyedropper_clicked = pyqtSignal(float, float)  # Normalized (nx, ny) in [0.0, 1.0]
+    eyedropper_cancelled = pyqtSignal()
 
     _HANDLE_PX = 8.0
     _MIN_LEN_MM = 12.0
@@ -80,6 +82,25 @@ class StripCanvasWidget(QWidget):
         self._drag_start_px = QPointF()
         self._drag_orig_box: Optional[FrameBox] = None
         self._exceeded_warned_in_drag: bool = False
+        self._eyedropper_mode: bool = False
+
+    def is_eyedropper_mode(self) -> bool:
+        return bool(self._eyedropper_mode)
+
+    def set_eyedropper_mode(self, enabled: bool) -> None:
+        val = bool(enabled)
+        if self._eyedropper_mode == val:
+            return
+        self._eyedropper_mode = val
+        if val:
+            self._drag_mode = None
+            self._drag_orig_box = None
+            self._exceeded_warned_in_drag = False
+            self.setCursor(Qt.CrossCursor)
+            self.setFocus()
+        else:
+            self.setCursor(Qt.ArrowCursor)
+        self.update()
 
     def set_max_length_mm(self, max_len_mm: float) -> None:
         self.single_pass_max_mm = max(self._MIN_LEN_MM, float(max_len_mm))
@@ -131,6 +152,14 @@ class StripCanvasWidget(QWidget):
 
     def keyPressEvent(self, event) -> None:
         key = event.key()
+        if self._eyedropper_mode:
+            if key == Qt.Key_Escape:
+                self.set_eyedropper_mode(False)
+                self.eyedropper_cancelled.emit()
+                event.accept()
+                return
+            super().keyPressEvent(event)
+            return
         if key == Qt.Key_BracketLeft and self.frames:
             next_idx = (self.selected_idx - 1) if self.selected_idx > 0 else 0
             self.select_frame(next_idx)
@@ -279,6 +308,22 @@ class StripCanvasWidget(QWidget):
 
     def mousePressEvent(self, event) -> None:
         pos = QPointF(event.pos())
+        if self._eyedropper_mode:
+            if event.button() == Qt.RightButton:
+                self.set_eyedropper_mode(False)
+                self.eyedropper_cancelled.emit()
+                event.accept()
+                return
+            if event.button() == Qt.LeftButton:
+                sr = self._strip_rect()
+                if sr.width() > 1e-6 and sr.height() > 1e-6 and sr.contains(pos):
+                    nx = float(np.clip((pos.x() - sr.left()) / sr.width(), 0.0, 1.0))
+                    ny = float(np.clip((pos.y() - sr.top()) / sr.height(), 0.0, 1.0))
+                    self.set_eyedropper_mode(False)
+                    self.eyedropper_clicked.emit(nx, ny)
+                    event.accept()
+                    return
+            return
         idx, mode = self._hit_test(pos)
         if event.button() == Qt.RightButton:
             if idx >= 0:
@@ -312,6 +357,9 @@ class StripCanvasWidget(QWidget):
                 self.update()
 
     def mouseMoveEvent(self, event) -> None:
+        if self._eyedropper_mode:
+            self.setCursor(Qt.CrossCursor)
+            return
         pos = QPointF(event.pos())
         sr = self._strip_rect()
         if self._drag_mode and 0 <= self.selected_idx < len(self.frames) and self._drag_orig_box:
@@ -390,6 +438,9 @@ class StripCanvasWidget(QWidget):
             self.framesChanged.emit()
 
     def mouseDoubleClickEvent(self, event) -> None:
+        if self._eyedropper_mode:
+            event.accept()
+            return
         if event.button() == Qt.LeftButton:
             idx, _ = self._hit_test(QPointF(event.pos()))
             if idx >= 0:
@@ -438,6 +489,16 @@ class StripCanvasWidget(QWidget):
                 p.drawText(QRectF(x - 16, sr.bottom() + 10, 32, 14), Qt.AlignCenter, f"{mm}")
                 p.setPen(QPen(QColor("#4a5363"), 1))
             mm += 10
+
+        if self._eyedropper_mode:
+            p.setPen(QColor("#fbbf24"))
+            p.setFont(QFont(_UI_FONT, 9, QFont.Bold))
+            p.drawText(
+                QRectF(sr.left(), 2.0, sr.width(), max(18.0, sr.top() - 4.0)),
+                Qt.AlignCenter,
+                "스포이드 모드: 필름 베이스 영역을 클릭하세요 (우클릭 / ESC 취소)",
+            )
+            return
 
         # Draw frame crop boxes
         tag_font = QFont(_UI_FONT, 8, QFont.Bold)

@@ -64,6 +64,12 @@ class RenderParams:
     icc_output_space: str = "sRGB"     # "sRGB" | "AdobeRGB" | "Display P3"
     icc_embed_profile: bool = True     # Embed output-space ICC into exported TIFF/JPEG
     linear_raw_mode: bool = False      # Slide: return pure linear RGB (IT8 target capture / external profiling)
+    develop_engine: str = "classic"    # "classic" | "spectral" (C-41 LED spectral dye unmixing)
+    spectral_preset: str = "generic_c41"  # "generic_c41" | "portra_neutral" | "fuji_cool"
+    spectral_unmix_strength: float = 1.0  # 0.0 .. 1.0
+    spectral_preflash: float = 0.0     # 0.0 .. 0.15
+    spectral_print_gamma_rgb: tuple[float, float, float] = (1.0, 1.0, 1.0)
+    spectral_base_rgb_override: Optional[tuple[float, float, float]] = None
 
 
 def append_scan_debug_log(func_name: str, details: dict) -> None:
@@ -1946,6 +1952,8 @@ def _develop_to_pos_f32(
     density_f32: Optional[np.ndarray] = None,
     base_rgb_norm: Optional[np.ndarray] = None,
     defect_mask: Optional[np.ndarray] = None,
+    spectral_diag_out: Optional[dict[str, Any]] = None,
+    clipping_ref_rgb: Optional[np.ndarray] = None,
 ) -> Optional[np.ndarray]:
     """Direct-LUT + float32-strict film developing returning oriented float32 RGB in [0, 1]."""
     if density_f32 is not None:
@@ -1983,7 +1991,36 @@ def _develop_to_pos_f32(
     lock = params.locked_calibration
     use_lock = isinstance(lock, dict) and str(lock.get("film_type", "")) == film_type
 
-    if film_type in ("color_negative", "bw_negative"):
+    use_spectral = (
+        film_type == "color_negative"
+        and str(getattr(params, "develop_engine", "classic") or "classic").strip().lower() == "spectral"
+    )
+    if use_spectral:
+        from .spectral import develop_spectral_c41_to_pos_f32
+
+        if raw_rgb is not None and raw_rgb.size > 0:
+            spectral_src = raw_rgb
+        else:
+            assert density_f32 is not None
+            b_norm = (
+                np.asarray(base_rgb_norm, dtype=np.float32)
+                if base_rgb_norm is not None
+                else np.ones(3, dtype=np.float32)
+            )
+            spectral_src = np.clip(
+                b_norm[None, None, :] * np.power(10.0, -density_f32),
+                0.0,
+                1.0,
+            ).astype(np.float32)
+        pos, spectral_diag = develop_spectral_c41_to_pos_f32(
+            spectral_src,
+            params,
+            roi_bounds=(y0, y1, x0, x1),
+            clipping_ref_rgb=clipping_ref_rgb,
+        )
+        if isinstance(spectral_diag_out, dict):
+            spectral_diag_out["diagnostics"] = spectral_diag
+    elif film_type in ("color_negative", "bw_negative"):
         rgb_src = (
             (np.repeat(raw_rgb[..., None], 3, axis=2) if raw_rgb.ndim == 2 else raw_rgb)
             if (raw_rgb is not None and raw_rgb.size > 0)
@@ -2306,7 +2343,10 @@ def _prepare_ir_and_develop_inputs(
         and raw_ir is not None
         and str(params.film_type) != "bw_negative"
     ):
-        need_rgb = _is_positive_film(params.film_type)
+        need_rgb = _is_positive_film(params.film_type) or (
+            str(params.film_type) == "color_negative"
+            and str(getattr(params, "develop_engine", "classic") or "classic").strip().lower() == "spectral"
+        )
         work_rgb, _, active_state = remove_dust_ir_density(
             work_rgb,
             raw_ir,
@@ -2330,6 +2370,8 @@ def develop_film_frame(
     ir_diag: Optional[dict] = None,
     dpi: int = 4000,
     ir_state: Optional[dict[str, Any]] = None,
+    spectral_diag_out: Optional[dict[str, Any]] = None,
+    clipping_ref_rgb: Optional[np.ndarray] = None,
 ) -> np.ndarray:
     """Convert linear/raw scanner RGB (+ optional IR) into finished positive RGB."""
     density_in = ir_state.get("cleaned_density_f32") if ir_state else None
@@ -2345,6 +2387,8 @@ def develop_film_frame(
         density_f32=density_f32,
         base_rgb_norm=base_rgb_norm,
         defect_mask=defect_mask,
+        spectral_diag_out=spectral_diag_out,
+        clipping_ref_rgb=clipping_ref_rgb,
     )
     if pos is None:
         return np.zeros((100, 150, 3), dtype=np.uint16 if output_16bit else np.uint8)
@@ -2361,6 +2405,8 @@ def develop_film_frame_pair(
     ir_diag: Optional[dict] = None,
     dpi: int = 4000,
     ir_state: Optional[dict[str, Any]] = None,
+    spectral_diag_out: Optional[dict[str, Any]] = None,
+    clipping_ref_rgb: Optional[np.ndarray] = None,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Develop 16-bit and 8-bit positive RGB outputs from a single ToneLUT + USM evaluation."""
     density_in = ir_state.get("cleaned_density_f32") if ir_state else None
@@ -2379,6 +2425,8 @@ def develop_film_frame_pair(
         density_f32=density_f32,
         base_rgb_norm=base_rgb_norm,
         defect_mask=defect_mask,
+        spectral_diag_out=spectral_diag_out,
+        clipping_ref_rgb=clipping_ref_rgb,
     )
     if pos is None:
         return (

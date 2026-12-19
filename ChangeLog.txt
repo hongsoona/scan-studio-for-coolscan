@@ -1,5 +1,19 @@
 # Scan Studio for coolscan ChangeLog
 
+## [Unreleased]
+### Added / Fixed / Changed
+- **롤 단위 노출·컬러 잠금 유지 (`현재 잠금 설정 유지`, `coolscan/gui/main_window.py`, `coolscan/scanner.py`, `coolscan/simulator.py`, `coolscan/spectral.py`, `tests/test_roll_lock_persistence.py`)**:
+  - Tab 1 `스트립 컬러,노출 잠금` 옆에 세션 전용(인메모리, 앱 종료 시 자동 해제, `MA-21` 비활성화) **`현재 잠금 설정 유지`** 체크박스를 추가했습니다.
+  - 활성화 시 필름 배출(`_clear_film_session_state`) 및 다음 스트립 오버뷰 수신(`_render_strip_overview`) 후에도 이전 스트립의 `_strip_locked_cal`, `_strip_locked_exposures`, `_strip_locked_spectral_base_rgb` 및 잠금 상태를 덮어쓰지 않고 유지하며, 다음 스트립의 프리뷰·개별/일괄 스캔에 `locked_exposures` + `skip_ae=True`로 동일 노출을 전달합니다.
+  - 기준 노출과 실제 프레임 노출이 채널별 `3%` 이상 차이날 때 비율을 `[0.05, 20.0]`으로 클램프해 `locked_calibration["base_rgb_norm"]`과 `spectral_base_rgb_override` 양쪽을 비파괴 보정하는 `adapt_locked_calibration_for_exposures()`를 연동했습니다.
+- **LS-5000 ED 4000 DPI 2-Line 동시 CCD 고속 스캔 (`coolscan/ls5000_twoline.py`, `coolscan/scanner.py`, `coolscan/simulator.py`, `coolscan/gui/main_window.py`, `tests/test_ls5000_twoline.py`)**:
+  - `LS-5000` + `pitch == 1` + `4000×4000 DPI` + `fast_scan=True` 조건에만 엄격 격리된 2-Line CCD 스캔(`SET WINDOW w[44]=0x40`, 노출 100% 유지, `0x09/0x80` → `READ 0x28 DTC=0x87` 협력 레코드 파싱 및 `SCAN` 재발행, 512 KiB/`0x05/24` 청크 반감 폴백, `[A_x, B_x]` 디인터리빙·X 미러링·선단/후단 트림)을 구현했습니다.
+  - Tab 1 고해상도 스캔 설정에 `LS-5000` 전용 **`스캔 속도`**(`고속 (2-Line CCD)` 기본값 / `일반 (1-Line)`, `QSettings("scan/ls5000_fast_scan")`) 옵션을 추가했습니다(`LS-50` · `LS-4000` · `LS-9000` 자동 숨김 및 기존 `w[44]=0x02` 유지).
+- **Spectral LED 네거티브 현상 엔진 및 컷/오버뷰 스포이드 (`coolscan/spectral.py`, `coolscan/processing.py`, `coolscan/__init__.py`, `coolscan/gui/strip_canvas.py`, `coolscan/gui/main_window.py`, `tests/test_spectral_engine.py`)**:
+  - 아날로그 게인 불변 상대 광학 밀도(`ΔD`), 협대역 RGB LED × C-41 염료 3×3 혼합 행렬 역산(`M`, `M⁻¹`, `U_eff`), `softplus`, 3종 프리셋(`Generic C-41` / `Portrait Neutral` / `Cool Daylight`), `unmix_strength` / `preflash` / `print_gamma_rgb`, 진단 요약(`κ₂(M)`, 적용 베이스 RGB, `> 0.1%` 하이라이트 클리핑 경고) 및 10%-trimmed circular mean 스포이드 샘플링을 순수 NumPy 모듈로 구현했습니다(Classic / Slide / B&W / Linear Raw TIFF 100% 호환 유지).
+  - 스트립 잠금 OFF에서는 컷별 독립 Spectral 파라미터·Tab 2 컷 스포이드(회전/좌우 반전 역변환 지원)를, 스트립 잠금 ON에서는 스트립 공용 Spectral 설정과 컷 박스 자동 숨김/복원 기능을 갖춘 **오버뷰 스포이드**를 통해 오버뷰·프리뷰·단일/일괄 저장 전체를 일관 연동했습니다.
+  - 전용 단위·헤드리스 GUI 테스트 3종(`tests/test_ls5000_twoline.py`, `tests/test_spectral_engine.py`, `tests/test_roll_lock_persistence.py`)을 추가해 전체 자동 테스트 스위트를 총 86종으로 확장했습니다.
+
 ## [v1.2.0] - 2026-12-16
 ### Added / Fixed / Changed
 - **외부 현상용 `16-bit Linear Raw TIFF` 저장 포맷 (`linear_tif` · `linear_both`) 추가 (`coolscan/processing.py`, `coolscan/__init__.py`, `coolscan/gui/main_window.py`, `tests/test_linear_export.py`)**:

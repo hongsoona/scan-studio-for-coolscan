@@ -8,6 +8,15 @@ from .hdr_exposure import (
     DualExposureDiagnostics,
     merge_dual_exposure,
 )
+from .ls5000_twoline import (
+    ScanTruncationInfo,
+    compute_two_line_wire_geometry,
+    parse_truncation_cooperation_record,
+    trim_two_line_buffers,
+    unpack_read28_two_line_pairs_16,
+    unpack_read28_two_line_pairs_into_16,
+    use_ls5000_two_line,
+)
 from .it8_calibration import (
     IT8_CORE_PATCH_IDS,
     IT8_GAP_ROW_UNITS,
@@ -66,6 +75,17 @@ from .libusb_transport import LibUsbScanTransport, LibUsbTransportError
 from .scsi_transport import ScsiScanTransport, ScsiTransportError
 from .sense_codes import SenseInfo, decode_sense
 from .simulator import SimulatedCoolscanScanner
+from .spectral import (
+    SPECTRAL_PRESETS,
+    SpectralDiagnostics,
+    SpectralStockPreset,
+    adapt_locked_calibration_for_exposures,
+    develop_spectral_c41_to_pos_f32,
+    list_spectral_presets,
+    resolve_spectral_preset,
+    sample_circular_trimmed_mean,
+    unmix_c41_frame,
+)
 from .transport import (
     DeviceSummary,
     ScannerTransport,
@@ -102,6 +122,22 @@ __all__ = [
     "DualExposureConfig",
     "DualExposureDiagnostics",
     "merge_dual_exposure",
+    "ScanTruncationInfo",
+    "compute_two_line_wire_geometry",
+    "parse_truncation_cooperation_record",
+    "trim_two_line_buffers",
+    "unpack_read28_two_line_pairs_16",
+    "unpack_read28_two_line_pairs_into_16",
+    "use_ls5000_two_line",
+    "SPECTRAL_PRESETS",
+    "SpectralDiagnostics",
+    "SpectralStockPreset",
+    "adapt_locked_calibration_for_exposures",
+    "develop_spectral_c41_to_pos_f32",
+    "list_spectral_presets",
+    "resolve_spectral_preset",
+    "sample_circular_trimmed_mean",
+    "unmix_c41_frame",
     "OUTPUT_COLOR_SPACES",
     "IT8_CORE_PATCH_IDS",
     "IT8_GAP_ROW_UNITS",
