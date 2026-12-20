@@ -66,10 +66,13 @@ from ..processing import (
     save_image,
     save_raw_ir_dump,
 )
+from ..lab_look import DEFAULT_LAB_LOOK_STRENGTH, LAB_LOOK_OPTIONS, apply_lab_look
 from ..scanner import CoolscanScanner, DiagnosticSnapshot, ScanResult
 from ..simulator import SimulatedCoolscanScanner
 from ..spectral import (
     adapt_locked_calibration_for_exposures,
+    compute_clipped_ratio_rgb_rects,
+    has_clipping_warning,
     resolve_spectral_preset,
     sample_circular_trimmed_mean,
 )
@@ -536,10 +539,13 @@ class ScanWorker(QThread):
                 is_ma21_scan = bool(getattr(self.scanner, "is_single_slide_adapter", False))
                 is_ls9000_scan = getattr(getattr(self.scanner, "profile", None), "model_key", "") == "LS-9000"
                 use_continuous = bool(self.scan_cfg.get("use_continuous", True))
-                ov_extra: dict[str, Any] = {}
-                if is_ma21_scan or is_ls9000_scan:
-                    ov_extra["skip_ae"] = not use_frame_ae
-                    ov_extra["film_type"] = film_type
+                ov_extra = _filter_supported_kwargs(
+                    self.scanner.scan_strip_overview,
+                    {
+                        "skip_ae": not use_frame_ae,
+                        "film_type": film_type,
+                    },
+                )
                 if is_ls9000_scan:
                     # Always use the live holder's strip_length_mm / strip_height_mm probed inside scan_strip_overview
                     # so swapping FH-835M <-> FH-869* never carries stale dimensions from the previous holder.
@@ -781,15 +787,22 @@ def _export_scan_result(
     ir_diag: dict = {}
     ir_mask: Optional[np.ndarray] = None
     ir_state: Optional[dict[str, Any]] = None
+    lock = params.locked_calibration
+    has_locked_neg = (
+        params.film_type == "color_negative"
+        and isinstance(lock, dict)
+        and str(lock.get("film_type", "")) == "color_negative"
+    )
+    is_spectral_neg = (
+        params.film_type == "color_negative"
+        and getattr(params, "develop_engine", "classic") == "spectral"
+    )
     if params.ir_dust_removal and raw_ir is not None and params.film_type != "bw_negative":
-        is_spectral_neg = (
-            params.film_type == "color_negative"
-            and getattr(params, "develop_engine", "classic") == "spectral"
-        )
         need_rgb = (
             _is_positive_film(params.film_type)
             or fmt in ("linear_tif", "linear_both")
             or is_spectral_neg
+            or has_locked_neg
         )
         work_rgb, ir_mask, ir_state = remove_dust_ir_density(
             raw_rgb,
@@ -839,9 +852,14 @@ def _export_scan_result(
 
     saved_files: list[str] = []
     icc_kw = _output_icc_kwargs(params)
+    dev_ir_state = (
+        None
+        if (_is_positive_film(params.film_type) or is_spectral_neg or has_locked_neg)
+        else ir_state
+    )
     if fmt == "both":
         img16, img8 = develop_film_frame_pair(
-            work_rgb, params, raw_ir=None, dpi=res.dpi, ir_state=ir_state
+            work_rgb, params, raw_ir=None, dpi=res.dpi, ir_state=dev_ir_state
         )
         if not dump_raw_ir:
             ir_state = None
@@ -856,7 +874,7 @@ def _export_scan_result(
         saved_files.append(jpg_path.name)
     elif fmt == "tif":
         img16 = develop_film_frame(
-            work_rgb, params, raw_ir=None, output_16bit=True, dpi=res.dpi, ir_state=ir_state
+            work_rgb, params, raw_ir=None, output_16bit=True, dpi=res.dpi, ir_state=dev_ir_state
         )
         if not dump_raw_ir:
             ir_state = None
@@ -867,7 +885,7 @@ def _export_scan_result(
         saved_files.append(tif_path.name)
     elif fmt == "jpg":
         img8 = develop_film_frame(
-            work_rgb, params, raw_ir=None, output_16bit=False, dpi=res.dpi, ir_state=ir_state
+            work_rgb, params, raw_ir=None, output_16bit=False, dpi=res.dpi, ir_state=dev_ir_state
         )
         if not dump_raw_ir:
             ir_state = None
@@ -890,7 +908,7 @@ def _export_scan_result(
         saved_files.append(lin_path.name)
         if fmt == "linear_both":
             img8 = develop_film_frame(
-                work_rgb, params, raw_ir=None, output_16bit=False, dpi=res.dpi, ir_state=ir_state
+                work_rgb, params, raw_ir=None, output_16bit=False, dpi=res.dpi, ir_state=dev_ir_state
             )
             if not dump_raw_ir:
                 ir_state = None
@@ -1105,11 +1123,17 @@ class PreviewWorker(QThread):
                 new_analysis_entry = analysis
 
             ir_diag: dict[str, Any] = {}
+            lock = params.locked_calibration
+            has_locked_neg = (
+                params.film_type == "color_negative"
+                and isinstance(lock, dict)
+                and str(lock.get("film_type", "")) == "color_negative"
+            )
             is_spectral_neg = (
                 params.film_type == "color_negative"
                 and getattr(params, "develop_engine", "classic") == "spectral"
             )
-            need_rgb = _is_positive_film(params.film_type) or is_spectral_neg
+            need_rgb = _is_positive_film(params.film_type) or is_spectral_neg or has_locked_neg
             if analysis is not None:
                 src_rgb = full_rgb if (full_rgb is not None and need_rgb) else proxy_rgb
                 work_rgb, ir_mask, ir_state = restore_from_ir_analysis(
@@ -1169,13 +1193,19 @@ class PreviewWorker(QThread):
                 render_params = replace(params, ir_dust_removal=False)
                 if active_entry is not None and params.ir_dust_removal and proxy_ir is not None and params.film_type != "bw_negative":
                     work_rgb = active_entry["cleaned_rgb"]
+                    lock = params.locked_calibration
+                    has_locked_neg = (
+                        params.film_type == "color_negative"
+                        and isinstance(lock, dict)
+                        and str(lock.get("film_type", "")) == "color_negative"
+                    )
                     is_spectral_neg = (
                         params.film_type == "color_negative"
                         and getattr(params, "develop_engine", "classic") == "spectral"
                     )
                     dev_ir_state = (
                         None
-                        if (_is_positive_film(params.film_type) or is_spectral_neg)
+                        if (_is_positive_film(params.film_type) or is_spectral_neg or has_locked_neg)
                         else active_entry["ir_state"]
                     )
                     reason = (active_entry.get("diag") or {}).get("skipped_reason")
@@ -1961,6 +1991,33 @@ class CoolscanMainWindow(QMainWindow):
         eng_row.addWidget(self._combo_develop_engine, stretch=1)
         v.addLayout(eng_row)
 
+        look_row = QHBoxLayout()
+        look_row.setSpacing(4)
+        look_row.addWidget(QLabel("랩 룩:"))
+        self._combo_lab_look = QComboBox()
+        for key, label in LAB_LOOK_OPTIONS:
+            self._combo_lab_look.addItem(label, key)
+        self._combo_lab_look.setToolTip(
+            "상용 미니랩(Noritsu / Frontier / Kodak) 컬러 룩 프리셋 (컬러 네거티브 Classic/Spectral 공용)"
+        )
+        self._combo_lab_look.currentIndexChanged.connect(self._on_lab_look_changed)
+        look_row.addWidget(self._combo_lab_look, stretch=1)
+        v.addLayout(look_row)
+
+        look_str_row = QHBoxLayout()
+        look_str_row.setSpacing(4)
+        look_str_row.addWidget(QLabel("강도:"))
+        self._sld_lab_look_strength = QSlider(Qt.Horizontal)
+        self._sld_lab_look_strength.setRange(0, 100)
+        self._sld_lab_look_strength.setValue(int(round(DEFAULT_LAB_LOOK_STRENGTH * 100)))
+        self._sld_lab_look_strength.valueChanged.connect(self._on_dev_slider_moved)
+        self._lbl_lab_look_strength = QLabel(f"{int(round(DEFAULT_LAB_LOOK_STRENGTH * 100))}%")
+        self._lbl_lab_look_strength.setFixedWidth(36)
+        self._lbl_lab_look_strength.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+        look_str_row.addWidget(self._sld_lab_look_strength, stretch=1)
+        look_str_row.addWidget(self._lbl_lab_look_strength)
+        v.addLayout(look_str_row)
+
         self._spectral_params_widget = QWidget()
         sv = QVBoxLayout(self._spectral_params_widget)
         sv.setContentsMargins(0, 2, 0, 0)
@@ -2072,6 +2129,9 @@ class CoolscanMainWindow(QMainWindow):
         self._spectral_group.setVisible(is_c41)
         is_spec = is_c41 and str(self._combo_develop_engine.currentData() or "classic") == "spectral"
         self._spectral_params_widget.setVisible(is_spec)
+        if hasattr(self, "_combo_lab_look") and hasattr(self, "_sld_lab_look_strength"):
+            has_look = is_c41 and str(self._combo_lab_look.currentData() or "none") != "none"
+            self._sld_lab_look_strength.setEnabled(has_look)
         locked = self._is_strip_color_locked()
         if hasattr(self, "_btn_cut_spectral_eyedropper"):
             self._btn_cut_spectral_eyedropper.setEnabled(is_spec and not locked)
@@ -2092,6 +2152,14 @@ class CoolscanMainWindow(QMainWindow):
             self._btn_strip_spectral_eyedropper.setEnabled(is_spec and has_strip and not self._is_ma21_adapter())
 
     def _on_develop_engine_changed(self, *_args) -> None:
+        self._sync_spectral_ui()
+        if self._updating_controls:
+            return
+        self._on_dev_param_changed()
+        if self._is_strip_color_locked() and self._raw_strip_result is not None:
+            self._render_strip_overview()
+
+    def _on_lab_look_changed(self, *_args) -> None:
         self._sync_spectral_ui()
         if self._updating_controls:
             return
@@ -4101,6 +4169,11 @@ class CoolscanMainWindow(QMainWindow):
             or abs(float(p.white_clip_pct) - base.white_clip_pct) > 1e-2
             or abs(float(p.saturation) - base.saturation) > 1e-3
             or abs(float(p.sharpness) - base.sharpness) > 1e-3
+            or (
+                str(p.film_type) == "color_negative"
+                and str(getattr(p, "lab_look", "none") or "none").strip().lower() != "none"
+                and float(getattr(p, "lab_look_strength", DEFAULT_LAB_LOOK_STRENGTH)) > 0.0
+            )
             or bool(p.flip_horizontal)
         )
 
@@ -4124,6 +4197,10 @@ class CoolscanMainWindow(QMainWindow):
             items.append(f"채도 {p.saturation:.2f}")
         if abs(p.sharpness - base.sharpness) > 1e-3:
             items.append(f"선명도 {p.sharpness:.2f}")
+        look_k = str(getattr(p, "lab_look", "none") or "none").strip().lower()
+        look_s = float(getattr(p, "lab_look_strength", DEFAULT_LAB_LOOK_STRENGTH))
+        if str(p.film_type) == "color_negative" and look_k != "none" and look_s > 0.0:
+            items.append(f"랩룩 {look_k.capitalize()} {int(round(look_s * 100))}%")
         if p.flip_horizontal:
             items.append("좌우반전")
         if not items:
@@ -4873,7 +4950,46 @@ class CoolscanMainWindow(QMainWindow):
                 locked_calibration=ov_cal,
                 **extra_sp,
             )
-            self._strip_base_disp_u8 = develop_film_frame(landscape_rgb, base_params, output_16bit=False)
+            ov_spec_box: dict[str, Any] = {}
+            dev_ov_extra = _filter_supported_kwargs(
+                develop_film_frame,
+                {"spectral_diag_out": ov_spec_box},
+            )
+            self._strip_base_disp_u8 = develop_film_frame(
+                landscape_rgb, base_params, output_16bit=False, **dev_ov_extra
+            )
+            ov_diag = ov_spec_box.get("diagnostics")
+            if ov_diag is not None:
+                h_px, w_px = int(landscape_rgb.shape[0]), int(landscape_rgb.shape[1])
+                strip_len = max(1.0, float(self._raw_strip_result.h_mm))
+                strip_h = max(1.0, float(self._strip_height_mm))
+                cut_rois: list[tuple[int, int, int, int]] = []
+                if w_px > 4 and h_px > 4 and strip_len > 1.0 and strip_h > 1.0:
+                    for box in self._strip_canvas.frames:
+                        c0 = max(0, min(w_px - 1, int(round(box.y_mm / strip_len * w_px))))
+                        c1 = max(c0 + 1, min(w_px, int(round(box.end_mm() / strip_len * w_px))))
+                        r0 = max(0, min(h_px - 1, int(round(box.x_mm / strip_h * h_px))))
+                        r1 = max(r0 + 1, min(h_px, int(round((box.x_mm + box.height_mm) / strip_h * h_px))))
+                        if (c1 - c0) >= 4 and (r1 - r0) >= 4:
+                            cut_rois.append((c0, r0, c1, r1))
+                if cut_rois:
+                    clipped = compute_clipped_ratio_rgb_rects(landscape_rgb, cut_rois, inset_frac=0.03)
+                elif w_px > 20 and h_px > 20:
+                    mx = max(1, int(round(w_px * 0.05)))
+                    my = max(1, int(round(h_px * 0.05)))
+                    clipped = compute_clipped_ratio_rgb_rects(
+                        landscape_rgb, [(mx, my, w_px - mx, h_px - my)], inset_frac=0.0
+                    )
+                else:
+                    clipped = getattr(ov_diag, "clipped_ratio_rgb", (0.0, 0.0, 0.0))
+                ov_diag = replace(
+                    ov_diag,
+                    clipped_ratio_rgb=clipped,
+                    clipping_warning=has_clipping_warning(clipped),
+                )
+                self._last_overview_spectral_diag = ov_diag
+                if self._is_strip_color_locked() or not self._scanned_frames:
+                    self._update_spectral_diag_label(ov_diag)
         else:
             self._strip_base_disp_u8 = (
                 (landscape_rgb >> 8).astype(np.uint8) if landscape_rgb.dtype == np.uint16 else landscape_rgb.copy()
@@ -4978,7 +5094,8 @@ class CoolscanMainWindow(QMainWindow):
                 has_grade = bool(cmy_c or cmy_m or cmy_y or cmy_d or has_sld)
                 if has_grade:
                     applied_any = True
-                if lock_active and not has_grade:
+                is_slide_strip = _is_positive_film(self._default_params.film_type)
+                if (lock_active or (is_slide_strip and box.index not in self._scanned_frames)) and not has_grade:
                     continue
                 c0 = max(0, min(w_px - 1, int(round(box.y_mm / strip_len * w_px))))
                 c1 = max(c0 + 1, min(w_px, int(round(box.end_mm() / strip_len * w_px))))
@@ -5030,6 +5147,11 @@ class CoolscanMainWindow(QMainWindow):
                         np.float32(0.0),
                         np.float32(1.0),
                     )
+                if self._default_params.film_type == "color_negative":
+                    look_k = str(getattr(p, "lab_look", "none") or "none").strip().lower()
+                    look_s = float(getattr(p, "lab_look_strength", DEFAULT_LAB_LOOK_STRENGTH))
+                    if look_k != "none" and look_s > 0.0:
+                        patch = apply_lab_look(patch, look_k, look_s, in_place=True)
                 if abs(float(p.saturation) - base_sat) > 1e-3 and p.film_type != "bw_negative":
                     s = float(p.saturation) / max(0.01, float(base_sat))
                     inv_s = 1.0 - s
@@ -5429,6 +5551,12 @@ class CoolscanMainWindow(QMainWindow):
                 self._cut_spectral_base_override = (
                     (float(ov[0]), float(ov[1]), float(ov[2])) if (ov is not None and len(ov) == 3) else None
                 )
+            if hasattr(self, "_combo_lab_look"):
+                lk = str(getattr(p, "lab_look", "none") or "none").strip().lower()
+                li = self._combo_lab_look.findData(lk)
+                self._combo_lab_look.setCurrentIndex(li if li >= 0 else 0)
+                ls_pct = int(round(max(0.0, min(1.0, float(getattr(p, "lab_look_strength", DEFAULT_LAB_LOOK_STRENGTH)))) * 100))
+                self._sld_lab_look_strength.setValue(ls_pct)
             self._last_film_type = p.film_type
             self._sync_film_type_ui(p.film_type)
             self._refresh_slider_labels()
@@ -5498,9 +5626,14 @@ class CoolscanMainWindow(QMainWindow):
         self._lbl_sat.setText(f"{self._sld_sat.value() / 100.0:.2f}")
         self._lbl_sharp.setText(f"{self._sld_sharp.value() / 100.0:.2f}")
         self._lbl_ir_sens.setText(f"{self._sld_ir_sens.value() / 100.0:.2f}")
+        if hasattr(self, "_lbl_lab_look_strength") and hasattr(self, "_sld_lab_look_strength"):
+            self._lbl_lab_look_strength.setText(f"{self._sld_lab_look_strength.value()}%")
 
     def _read_params_from_controls(self) -> RenderParams:
         extra_sp = self._spectral_ui_fields(base_override=self._cut_spectral_base_override)
+        if hasattr(self, "_combo_lab_look") and hasattr(self, "_sld_lab_look_strength"):
+            extra_sp["lab_look"] = str(self._combo_lab_look.currentData() or "none")
+            extra_sp["lab_look_strength"] = self._sld_lab_look_strength.value() / 100.0
         return RenderParams(
             film_type=str(self._combo_film_type.currentData()),
             exposure_ev=self._sld_ev.value() / 100.0,
@@ -5555,6 +5688,12 @@ class CoolscanMainWindow(QMainWindow):
 
         self._update_frame_ae_ui()
         self._sync_film_type_ui(new_type)
+        if _is_positive_film(new_type):
+            # Ensure unvisited cuts on a slide strip never keep stale C-41 negative film_type.
+            self._default_params = replace(self._default_params, film_type=new_type)
+            for k, fp in list(self._frame_params.items()):
+                if not _is_positive_film(fp.film_type):
+                    self._frame_params[k] = replace(fp, film_type=new_type)
         self._on_dev_param_changed()
         self._render_strip_overview()
 
@@ -5742,6 +5881,12 @@ class CoolscanMainWindow(QMainWindow):
         proxy_rgb, proxy_ir, proxy_dpi = self._get_preview_proxy(fidx, res)
         scan_gen = self._frame_scan_gen.get(fidx, 0)
         analysis_key = (fidx, scan_gen, params.film_type)
+        lock = params.locked_calibration
+        has_locked_neg = (
+            params.film_type == "color_negative"
+            and isinstance(lock, dict)
+            and str(lock.get("film_type", "")) == "color_negative"
+        )
         is_spectral_neg = (
             params.film_type == "color_negative"
             and getattr(params, "develop_engine", "classic") == "spectral"
@@ -5751,7 +5896,7 @@ class CoolscanMainWindow(QMainWindow):
             scan_gen,
             params.film_type,
             int(round(params.ir_sensitivity * 100)),
-            1 if is_spectral_neg else 0,
+            1 if (is_spectral_neg or has_locked_neg) else 0,
         )
 
         mode = self._combo_view_mode.currentIndex()

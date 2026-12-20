@@ -5069,7 +5069,11 @@ class CoolscanScanner:
             except Exception:
                 pass
 
-            exposures = self._cached_exposures or {1: 72851, 2: 112781, 3: 126529}
+            is_slide_film = str(film_type).strip().lower() in ("positive", "slide_positive")
+            if is_slide_film and skip_ae:
+                exposures = dict(self.SLIDE_FIXED_EXPOSURES)
+            else:
+                exposures = self._cached_exposures or {1: 72851, 2: 112781, 3: 126529}
             self._strip_overview_exposures = dict(exposures)
 
             # Try continuous 97-DPI strip scan (0xE0/0xB4 -> 0xC1 -> scan_kind=0x02)

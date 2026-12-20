@@ -317,6 +317,74 @@ def compute_clipped_ratio_rgb(raw_rgb: np.ndarray) -> tuple[float, float, float]
     return (float(counts[0] / n_px), float(counts[1] / n_px), float(counts[2] / n_px))
 
 
+def compute_clipped_ratio_rgb_rects(
+    raw_rgb: np.ndarray,
+    rects: Sequence[tuple[int, int, int, int]],
+    inset_frac: float = 0.03,
+) -> tuple[float, float, float]:
+    """Compute per-channel clipped pixel fraction restricted to pixel bounding boxes ``(x0, y0, x1, y1)``.
+
+    Applies an optional ``inset_frac`` (default 3%) inside each box >= 10x10 px so frame borders
+    and unmasked lamp light at strip ends do not trigger false highlight-clipping warnings.
+    Falls back to full-buffer ``compute_clipped_ratio_rgb`` if no valid ROI pixels remain.
+    """
+    arr = np.asarray(raw_rgb)
+    if arr.size == 0 or arr.ndim < 2:
+        return (0.0, 0.0, 0.0)
+    if arr.ndim == 2:
+        arr = np.stack([arr, arr, arr], axis=-1)
+    elif arr.ndim >= 3 and arr.shape[-1] > 3:
+        arr = arr[..., :3]
+    elif arr.ndim >= 3 and arr.shape[-1] == 1:
+        arr = np.repeat(arr, 3, axis=-1)
+
+    h, w = int(arr.shape[0]), int(arr.shape[1])
+    if h <= 0 or w <= 0:
+        return (0.0, 0.0, 0.0)
+
+    inset = max(0.0, min(0.45, float(inset_frac))) if math.isfinite(float(inset_frac)) else 0.03
+    if arr.dtype == np.uint16:
+        thr: Any = CLIP_THRESHOLD_U16
+    elif arr.dtype == np.uint8:
+        thr = 254
+    else:
+        thr = CLIP_THRESHOLD_U16 / 65535.0
+
+    clipped = np.zeros(3, dtype=np.int64)
+    total_px = 0
+
+    for rect in rects:
+        rx0, ry0, rx1, ry1 = int(rect[0]), int(rect[1]), int(rect[2]), int(rect[3])
+        x0 = max(0, min(w, rx0))
+        x1 = max(0, min(w, rx1))
+        y0 = max(0, min(h, ry0))
+        y1 = max(0, min(h, ry1))
+        bw = x1 - x0
+        bh = y1 - y0
+        if bw <= 0 or bh <= 0:
+            continue
+        if inset > 0.0 and bw >= 10 and bh >= 10:
+            ix = max(1, int(round(bw * inset)))
+            iy = max(1, int(round(bh * inset)))
+            if x0 + ix < x1 - ix and y0 + iy < y1 - iy:
+                x0 += ix
+                x1 -= ix
+                y0 += iy
+                y1 -= iy
+        roi = arr[y0:y1, x0:x1]
+        n_roi = int(roi.shape[0] * roi.shape[1])
+        if n_roi <= 0:
+            continue
+        clipped += np.count_nonzero(roi >= thr, axis=(0, 1))
+        total_px += n_roi
+
+    if total_px <= 0:
+        return compute_clipped_ratio_rgb(arr)
+
+    inv_n = 1.0 / float(total_px)
+    return (float(clipped[0] * inv_n), float(clipped[1] * inv_n), float(clipped[2] * inv_n))
+
+
 def has_clipping_warning(
     clipped_ratio_rgb: Sequence[float],
     threshold: float = CLIP_WARNING_THRESHOLD,

@@ -2390,13 +2390,13 @@ tbody tr:hover {
     </tbody>
   </table>
 
-  <h3>7.3 Spectral LED 네거티브 현상 엔진 (컬러 네거티브 전용)</h3>
+  <h3>7.3 Spectral LED 네거티브 현상 엔진 &amp; 상용 랩 컬러 룩 (컬러 네거티브 전용)</h3>
   <p>
-    컬러 네거티브(C-41) 작업 시 Tab 2 우측 보정 패널에서 기존 <code>Classic</code> 엔진 대신 <strong><code>Spectral (LED 역산)</code></strong> 엔진을 선택할 수 있습니다.
-    협대역 RGB LED 광원과 C-41 C/M/Y 염료 흡수 특성을 3×3 역산 행렬로 분리해 아날로그 게인 변화에도 안정적인 색·계조를 재현하며, <code>Classic</code> / 슬라이드 / 흑백 / <code>16-bit Linear Raw TIFF</code> 경로에는 영향을 주지 않습니다.
+    컬러 네거티브(C-41) 작업 시 Tab 2 우측 보정 패널에서 기존 <code>Classic</code> 엔진 대신 <strong><code>Spectral (LED 역산)</code></strong> 엔진을 선택할 수 있으며, <code>Classic</code>과 <code>Spectral</code> 양쪽 모두에 상용 미니랩 컬러 룩(<strong><code>Noritsu</code> · <code>Frontier</code> · <code>Kodak</code></strong>, 강도 <code>0~100%</code>, 기본 <code>75%</code>, 순흑 <code>0 DN</code> 보존)을 적용할 수 있습니다.
+    협대역 RGB LED 광원과 C-41 C/M/Y 염료 흡수 특성을 3×3 역산 행렬로 분리해 아날로그 게인 변화에도 안정적인 색·계조를 재현하며, 슬라이드 / 흑백 / <code>16-bit Linear Raw TIFF</code> 경로에는 영향을 주지 않습니다.
   </p>
   <ul>
-    <li><strong>스톡 프리셋 3종:</strong> <code>Generic C-41</code>, <code>Portrait Neutral</code>, <code>Cool Daylight</code> 프리셋과 함께 <code>역산 강도 (Unmix)</code>, <code>프리플래시 (Preflash)</code>, <code>채널별 프린트 감마 (R/G/B)</code>를 미세 조정할 수 있으며, 하단 진단 줄에 혼합 행렬 조건수(<code>κ₂</code>), 적용된 베이스 RGB, 하이라이트 클리핑 경고(<code>&gt; 0.1%</code>)가 실시간 표시됩니다.</li>
+    <li><strong>스톡 프리셋 3종:</strong> <code>Generic C-41</code>, <code>Portrait Neutral</code>, <code>Cool Daylight</code> 프리셋과 함께 <code>역산 강도 (Unmix)</code>, <code>프리플래시 (Preflash)</code>, <code>채널별 프린트 감마 (R/G/B)</code>를 미세 조정할 수 있으며, 하단 진단 줄에 혼합 행렬 조건수(<code>κ₂</code>), 적용된 베이스 RGB, 컷 내부 ROI 기준 하이라이트 클리핑 경고(<code>&gt; 0.1%</code>)가 실시간 표시됩니다.</li>
     <li><strong>컷별 독립 모드 (<code>스트립 컬러,노출 잠금</code> OFF):</strong> 각 컷이 개별 엔진·프리셋·베이스 RGB를 유지하며, Tab 2의 <strong>컷 베이스 스포이드</strong>로 해당 컷의 필름 테두리(미노광 베이스)를 클릭해 10%-trimmed 평균 베이스 RGB를 샘플링하거나 초기화할 수 있습니다.</li>
     <li><strong>스트립 잠금 연동 모드 (<code>스트립 컬러,노출 잠금</code> ON):</strong> 스트립 공용 Spectral 설정과 <strong>오버뷰 스포이드</strong>를 제공합니다. 오버뷰 스포이드를 누르면 Tab 1 오버뷰의 컷 박스가 자동으로 숨겨져 필름 베이스 여백을 정확히 클릭할 수 있고(우클릭 또는 <code>Esc</code>로 취소 시 컷 박스 복원), 추출된 베이스 RGB가 오버뷰·개별 프리뷰·단일/일괄 저장 전체에 일관 적용됩니다.</li>
   </ul>
@@ -2431,10 +2431,10 @@ tbody tr:hover {
     외부 캘리브레이션 프로그램 없이 순수 Python 내장 엔진으로 <strong>SilverFast 표준(Standard) 및 Advanced IT8.7/1</strong> 슬라이드 타겟을 분석해 <strong>ICC v2 입력 프로파일</strong>을 직접 생성·검증·적용할 수 있습니다.
   </p>
   <ol>
-    <li><strong>IT8 타겟 리니어 스캔:</strong> 필름 종류를 <code>슬라이드 (Positive)</code>로 선택하고 <code>프레임 자동 AE 사용</code>을 해제한 뒤 IT8 타겟을 고해상도 스캔합니다. Tab 2 우측 <code>ICC 색 관리</code> 패널에서 <strong><code>IT8 캘리브레이션...</code></strong>을 엽니다(현재 프레임의 무보정 16-bit 리니어 이미지가 자동 로드됩니다).</li>
+    <li><strong>IT8 타겟 리니어 스캔:</strong> 필름 종류를 <code>슬라이드 (Positive)</code>로 선택하고 <code>프레임 자동 AE 사용</code>을 해제한 뒤 IT8 타겟을 고해상도 스캔합니다. Tab 2 우측 <code>ICC 색 관리</code> 패널에서 <strong><code>IT8 캘리브레이션...</code></strong>을 엽니다(현재 프레임의 무보정 16-bit 리니어 이미지가 자동 로드되며, <code>FH-835M</code> 등 세로 방향 스캔은 코너 검출 전 자동으로 시계방향 90° 회전됩니다).</li>
     <li><strong>ISO 12641 4코너 &amp; 그레이 웨지 정렬:</strong> <code>자동 코너 검출</code> 또는 드래그로 노란 사각형의 4개 코너(<strong><code>A01 · A22 · L22 · L01</code></strong>)를 22×12 컬러 패치 그리드의 네 모서리에 맞춥니다. 하단 24단계 그레이 웨지(<code>GS0~GS23</code>, 좌우 1열 확장)는 자동 투영되며, <strong><code>그레이 웨지 간격</code></strong> 슬라이더(<code>0.00 ~ 2.00</code>, 기본 <code>1.10</code>)로 실시간 미세 조정할 수 있습니다.</li>
     <li><strong>타겟 코드 인식 &amp; 레퍼런스 로드:</strong> <strong><code>바코드 자동 인식</code></strong>으로 타겟 배치 코드(예: <code>E150208</code>, <code>F3100405</code> 등)를 읽어온 뒤 <strong><code>공식 레퍼런스 다운로드</code></strong>를 실행하거나 <code>다운로드 페이지 열기</code>(<code>https://www.silverfast.com/it8calibration/en.html</code>, 코드 입력 시 <code>?group=XXX</code> 자동 연결)에서 받은 <code>.txt</code>/<code>.it8</code> CGATS 파일을 직접 불러옵니다. 로드 시 <code>레퍼런스 총 N개 패치 중 코어 M개 매칭</code> 상태가 표시됩니다.</li>
-    <li><strong>ICC v2 생성 · 검증 · 적용:</strong> <strong><code>ICC v2 프로파일 생성 &amp; 검증</code></strong>을 누르면 288개 코어 패치 기준 ΔE2000 평균/최대·그레이스케일 오차 리포트가 표시됩니다. <code>ICC 파일 저장 (.icc)</code> 또는 <strong><code>저장 후 바로 적용</code></strong>으로 바로 색 관리를 적용할 수 있습니다.</li>
+    <li><strong>ICC v2 (3D cLUT + Matrix+Shaper) 생성 · 검증 · 적용:</strong> <strong><code>ICC v2 프로파일 생성 &amp; 검증</code></strong>을 누르면 288개 코어 패치 기준 <code>17×17×17 A2B0 (mft2)</code> 3D cLUT + Matrix+Shaper 겸용 ICC v2.4 프로파일과 ΔE2000 평균/최대·그레이스케일 오차 리포트가 생성됩니다. 적용 시 사면체(Tetrahedral) 3D 보간, Bradford <code>wtpt → D50</code> 색순응, Adobe식 BPC 및 휘도 보존 소프트 색역 클리핑이 자동 적용됩니다.</li>
   </ol>
   <ul>
     <li><strong><code>ICC 불러오기</code> / <code>해제</code>:</strong> 생성하거나 보유 중인 스캐너 입력 <code>.icc</code>/<code>.icm</code> 프로파일을 불러와 슬라이드 색 변환에 즉시 적용합니다(Tab 2 결과 뷰 상단 메타 배지에 <code>ICC (파일명 -&gt; 출력 색공간)</code> 표시).</li>

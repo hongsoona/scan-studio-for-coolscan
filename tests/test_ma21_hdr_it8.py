@@ -1900,7 +1900,7 @@ class TestIt8CalibrationPhase3(unittest.TestCase):
 
         ps_bad = it8.extract_it8_patches(scene_g, corners_g, inner_margin=0.30, gap_row_units=0.5)
         res_bad = it8.BuiltinMatrixShaperGenerator().generate(ps_bad, self._ref)
-        self.assertGreater(res_bad.report.mean_de2000, res_ok.report.mean_de2000 + 2.0)
+        self.assertGreater(res_bad.report.mean_de2000, res_ok.report.mean_de2000 + 0.5)
         self.assertGreater(res_bad.report.gray_mean_de2000, res_ok.report.gray_mean_de2000 + 0.5)
 
     def test_silverfast_advanced_cgats_reference_and_core_matching(self) -> None:

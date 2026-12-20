@@ -449,17 +449,18 @@ def merge_dual_exposure(
     b_arr = np.array(b_off, dtype=np.float32).reshape(1, 1, 3)
     norm_high = np.clip((high_f32 - b_arr) / k_arr, np.float32(0.0), np.float32(1.0))
 
-    high_max = np.max(high_f32, axis=2)
-    base_max = np.max(base_f32, axis=2)
-
+    # Per-channel cosine-taper linear merge:
+    # Each RGB channel computes its own saturation weight w_high[..., c] after radiometric
+    # OLS normalization `(high - b_off) / k_eff`, so C-41 orange-mask Green & Blue channels
+    # retain full Pass-2 high-SNR data even where Pass-2 Red saturates early.
     b_lo = float(cfg.blend_low)
     b_hi = max(b_lo + 1e-4, float(cfg.blend_high))
-    t = np.clip((high_max - np.float32(b_lo)) / np.float32(b_hi - b_lo), np.float32(0.0), np.float32(1.0))
+    t = np.clip((high_f32 - np.float32(b_lo)) / np.float32(b_hi - b_lo), np.float32(0.0), np.float32(1.0))
     w_high = np.float32(0.5) * (np.float32(1.0) + np.cos(np.float32(math.pi) * t))
-    w_high = np.where(base_max >= np.float32(0.99), np.float32(0.0), w_high).astype(np.float32)
+    w_high = np.where(base_f32 >= np.float32(0.99), np.float32(0.0), w_high).astype(np.float32)
 
-    merged_f32 = w_high[..., None] * norm_high + (np.float32(1.0) - w_high[..., None]) * base_f32
-    blended_high_ratio = float(np.mean(w_high > np.float32(0.01)))
+    merged_f32 = w_high * norm_high + (np.float32(1.0) - w_high) * base_f32
+    blended_high_ratio = float(np.mean(np.any(w_high > np.float32(0.01), axis=2)))
 
     if base_rgb.dtype == np.uint16:
         out_rgb = np.clip(np.rint(merged_f32 * np.float32(65535.0)), 0.0, 65535.0).astype(np.uint16)
