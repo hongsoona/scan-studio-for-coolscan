@@ -1965,7 +1965,11 @@ tbody tr:hover {
     </li>
     <li>
       <strong><code>스캔 속도</code> (<code>고속 (2-Line CCD)</code> / <code>일반 (1-Line)</code> · LS-5000 전용):</strong>
-      <strong>Super Coolscan 5000 ED (<code>LS-5000</code>)</strong> 연결 시에만 표시되며, <code>4000 DPI</code> 본 스캔 시 2-Line 동시 CCD 판독을 사용해 100% 기준 노출을 유지한 채 스캔 시간을 단축합니다. 4000 DPI 미만 해상도나 <code>LS-50</code> · <code>LS-4000</code> · <code>LS-9000</code>에서는 자동으로 일반 1-Line 모드로 동작합니다.
+      <strong>Super Coolscan 5000 ED (<code>LS-5000</code>)</strong> 연결 시에만 표시되며, <code>4000 DPI</code> 본 스캔 시 2-Line 동시 CCD 판독을 사용해 100% 기준 노출을 유지한 채 스캔 시간을 단축합니다. 4000 DPI 미만 해상도나 <code>LS-50</code> · <code>LS-4000</code>에서는 자동으로 일반 1-Line 모드로 동작합니다.
+    </li>
+    <li>
+      <strong><code>CCD 모드</code> (<code>표준 (3-라인)</code> / <code>Super Fine (1-라인)</code> · LS-9000 전용):</strong>
+      <strong>Super Coolscan 9000 ED (<code>LS-9000</code>)</strong> 연결 시에만 표시됩니다. 기본값인 <strong><code>표준 (3-라인)</code></strong>은 <code>4000 / 2000 / 1333 / 1000 / 666 DPI</code>에서 물리 3-라인 CCD 동시 판독 + 광학 전 폭 박스 평균화 + 폐루프 3-CCD 게인 평탄화(<code>±1.5%</code> 한도)로 스캔 속도를 크게 단축하며, 1컷 빠른 프리뷰도 <code>666×666 DPI</code> 3-라인으로 선명하게 제공합니다. IT8 타겟 스캔, 비약수 해상도(<code>800 / 500 / 400 DPI</code>), 또는 <code>Super Fine (1-라인)</code> 선택 시 기존 1-라인 모드로 동작합니다.
     </li>
     <li>
       <strong><code>멀티샘플링</code> (<code>1x / 2x / 4x / 8x / 16x</code>):</strong>
@@ -1976,8 +1980,8 @@ tbody tr:hover {
       적외선 채널을 함께 읽어 필름 표면의 먼지와 스크래치를 자동으로 검출·복원합니다. <em>주의: 은염 입자가 적외선을 차단하는 흑백 네거티브 필름에서는 반드시 체크를 해제해야 합니다.</em>
     </li>
     <li>
-      <strong><code>프레임별 오토포커스 (AF)</code>:</strong>
-      일괄 스캔 시 매 컷마다 필름의 휨(컬링)에 맞춰 초점을 다시 잡습니다. 선명한 결과물을 위해 켜두는 것을 권장합니다.
+      <strong><code>오토포커스 (AF)</code> (<code>끄기</code> / <code>홀더당 1회</code> / <code>컷마다</code>) &amp; <code>재초점</code>:</strong>
+      <strong><code>컷마다</code></strong>는 매 컷마다 필름 컬링에 맞춰 초점을 다시 잡으며, <strong><code>홀더당 1회</code></strong>는 홀더 장착·오버뷰 후 첫 컷(프리뷰 또는 본스캔)에서만 AF를 1회 실행하고 이후 컷에서는 초점을 유지해 컷당 AF 시간을 절약합니다. 새 오버뷰 스캔, 필름/홀더 배출, 홀더 교체 감지, 스캐너 재연결 또는 <strong><code>재초점</code></strong> 버튼 클릭 시 다음 컷에서 초점을 다시 맞춥니다.
     </li>
     <li>
       <strong><code>프레임 자동 AE 사용</code>:</strong>

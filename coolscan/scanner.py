@@ -34,11 +34,21 @@ from .ls5000_twoline import (
     unpack_read28_two_line_pairs_into_16,
     use_ls5000_two_line,
 )
+from .ls9000_threeline import (
+    LS9000_THREE_LINE_BAND_MUD,
+    balance_ls9000_three_line_gains,
+    compute_three_line_wire_geometry,
+    ls9000_three_line_gap,
+    trim_three_line_buffers,
+    unpack_read28_ls9000_three_line_steps_into_16,
+    use_ls9000_three_line,
+)
 from .panorama import (
     DEFAULT_MAX_PANORAMA_MM,
     SeamStitchStats,
     choose_panorama_overlap_ratios,
     detect_frozen_scanlines,
+    plan_ls9000_panorama_tiles_mm,
     plan_panorama_tiles_mm,
     shift_ccd_axis,
     stitch_panorama_tiles,
@@ -1973,6 +1983,7 @@ class CoolscanScanner:
         negative: bool = False,
         skip_shading: bool = False,
         two_line: bool = False,
+        three_line: bool = False,
     ) -> SenseInfo:
         """Opcode 0x24: SET WINDOW (58-byte Coolscan parameter block)."""
         buf = bytearray(58)
@@ -1990,7 +2001,7 @@ class CoolscanScanner:
         w[41] = 0x80 | (0 if negative else 1)  # 0x81 = uninverted linear transmittance
         w[42] = scan_kind & 0xFF  # 0x01=normal, 0x20=AE, 0x40=AE_WB
         w[43] = 0x04 if (skip_shading and self.profile.model_key == "LS-9000") else 0x02
-        w[44] = 0x40 if two_line else 0x02
+        w[44] = 0x40 if (two_line or three_line) else 0x02
         w[45] = 0xFF
         exp_val = (
             0
@@ -2014,6 +2025,7 @@ class CoolscanScanner:
             "kind": scan_kind,
             "exp": exposure,
             "two_line": bool(two_line),
+            "three_line": bool(three_line),
             "sense": sense.summary_ko(),
         })
 
@@ -2088,20 +2100,23 @@ class CoolscanScanner:
                 "valid_len": valid_len,
                 "total": total,
                 "got": len(full),
+                "hex": bytes(full[:36]).hex(" "),
                 "sense": s_full.summary_ko(),
             })
             return bytes(full)
         return bytes(hdr)
 
     def _issue_scan_with_cooperation(
-        self, window_ids: list[int]
+        self, window_ids: list[int], max_retries: int = 6
     ) -> tuple[SenseInfo, Optional[ScanTruncationInfo]]:
-        """Opcode 0x1B: SCAN with 0x09/80 cooperation 0x87 truncation handshake (up to 4 retries)."""
+        """Opcode 0x1B: SCAN with 0x09/80 cooperation 0x87 truncation handshake (up to `max_retries` retries)."""
         payload = bytes(window_ids)
         cdb = bytes([0x1B, 0x00, 0x00, 0x00, len(payload) & 0xFF, 0x00])
         truncation: Optional[ScanTruncationInfo] = None
         sense = decode_sense(bytes(18))
-        for attempt in range(5):
+        retries = 0
+        limit = max(1, int(max_retries))
+        for attempt in range(limit + 1):
             _, sense = self.transport.execute_cdb(
                 cdb, direction=ScannerTransport.DIR_OUT, data_out=payload
             )
@@ -2110,12 +2125,14 @@ class CoolscanScanner:
                 parsed = parse_truncation_cooperation_record(rec)
                 if parsed is not None:
                     truncation = parsed
-                if attempt < 4:
+                if attempt < limit:
+                    retries = attempt + 1
                     continue
             break
         self._log_debug("issue_scan_with_cooperation", {
             "model": self.profile.model_key,
             "window_ids": window_ids,
+            "retries": retries,
             "final_sense": sense.summary_ko(),
             "truncation": asdict(truncation) if truncation is not None else None,
         })
@@ -2489,6 +2506,172 @@ class CoolscanScanner:
             "fallback": fallback_reason,
         }
 
+    def _read_scan_lines_28_three_line(
+        self,
+        *,
+        wire_lw: int,
+        out_lw: int,
+        wire_lh: int,
+        out_lh: int,
+        gap: int,
+        n_colors: int,
+        bytes_per_pixel: int,
+        shift_bits: int,
+        truncation: Optional[ScanTruncationInfo],
+        include_ir: bool,
+        cancel_event: Optional[threading.Event] = None,
+        progress_cb: Optional[Callable[[float, str], None]] = None,
+    ) -> tuple[np.ndarray, Optional[np.ndarray], dict]:
+        """Read LS-9000 3-line interleaved CCD step chunks via READ(0x28), trim, and flatten 3-CCD gains."""
+        eff_wire_lh = int(wire_lh) if int(wire_lh) > 0 else int(out_lh)
+        target_lh = min(int(out_lh), eff_wire_lh) if int(out_lh) > 0 else eff_wire_lh
+        raw_1line_bytes = n_colors * wire_lw * bytes_per_pixel
+        first_pad, wire_step_bytes, lines_first, lines_last, total_steps = compute_three_line_wire_geometry(
+            raw_1line_bytes=raw_1line_bytes,
+            lh=eff_wire_lh,
+            gap=gap,
+            truncation=truncation,
+        )
+        steps_per_chunk = max(1, min(16, 524_288 // max(1, wire_step_bytes)))
+        g = max(1, int(gap))
+        n_bands = (total_steps + g - 1) // g if total_steps > 0 else 0
+        buf_rows = max(n_bands * 3 * g, target_lh + int(lines_first))
+
+        rgb_buf = np.zeros((buf_rows, out_lw, 3), dtype=np.uint16)
+        ir_buf = np.zeros((buf_rows, out_lw), dtype=np.uint16) if include_ir else None
+
+        step = 0
+        last_cb_t = 0.0
+        n_reads = 0
+        n_busy_retries = 0
+        first_read_len: Optional[int] = None
+        first_xfer_in: Optional[int] = None
+        fallback_reason: Optional[str] = None
+
+        while step < total_steps:
+            if cancel_event and cancel_event.is_set():
+                try:
+                    self.abort()
+                except Exception:
+                    pass
+                raise InterruptedError("사용자 요청으로 스캔이 취소되었습니다.")
+
+            n_steps = min(steps_per_chunk, total_steps - step)
+            xfer_in = n_steps * wire_step_bytes
+            cdb_rd = bytes([
+                0x28,
+                0x00,
+                0x00,
+                0x00,
+                0x00,
+                0x00,
+                (xfer_in >> 16) & 0xFF,
+                (xfer_in >> 8) & 0xFF,
+                xfer_in & 0xFF,
+                0x00,
+            ])
+
+            retry_with_smaller_chunk = False
+            while True:
+                if cancel_event and cancel_event.is_set():
+                    raise InterruptedError("사용자 요청으로 스캔이 취소되었습니다.")
+                try:
+                    raw, sr = self.transport.execute_cdb(
+                        cdb_rd,
+                        direction=ScannerTransport.DIR_IN,
+                        alloc_len=xfer_in,
+                        chunk_size=max(65536, xfer_in),
+                    )
+                except TransportError as exc:
+                    if self._is_cancel_exception(exc, cancel_event):
+                        raise InterruptedError("사용자 요청으로 스캔이 취소되었습니다.") from exc
+                    raise
+                if sr.is_busy_warming_up:
+                    n_busy_retries += 1
+                    self.wait_ready(timeout_s=60.0, poll_interval_s=0.001, cancel_event=cancel_event)
+                    continue
+                if not sr.is_ok:
+                    if step == 0 and steps_per_chunk > 1 and sr.sense_key == 0x05 and sr.asc == 0x24:
+                        fallback_reason = f"sense_{sr.sense_key:02X}_{sr.asc:02X}_{sr.ascq:02X}"
+                        steps_per_chunk = max(1, n_steps // 2)
+                        retry_with_smaller_chunk = True
+                        break
+                    raise self.ScannerSenseError(
+                        sr, f"3라인 영상 수신(step={step}/{total_steps}) 실패: {sr.summary_ko()}"
+                    )
+                if len(raw) == 0:
+                    raise TransportError(f"3라인 영상 수신(step={step}/{total_steps}) 데이터 없음 (0B)")
+                n_reads += 1
+                if first_read_len is None:
+                    first_read_len = len(raw)
+                    first_xfer_in = xfer_in
+                break
+
+            if retry_with_smaller_chunk:
+                continue
+
+            if len(raw) < xfer_in and n_steps > 1:
+                got_steps = len(raw) // wire_step_bytes
+                if got_steps >= 1:
+                    n_steps = got_steps
+                    xfer_in = n_steps * wire_step_bytes
+                    if got_steps < steps_per_chunk:
+                        fallback_reason = f"short_read_{len(raw)}B_clamped_to_{got_steps}S"
+                        steps_per_chunk = got_steps
+                else:
+                    fallback_reason = f"short_read_{len(raw)}B_lt_1step"
+                    steps_per_chunk = 1
+                    continue
+
+            unpack_read28_ls9000_three_line_steps_into_16(
+                raw=raw[:xfer_in],
+                wire_lw=wire_lw,
+                out_lw=out_lw,
+                n_colors=n_colors,
+                bytes_per_pixel=bytes_per_pixel,
+                shift_bits=shift_bits,
+                wire_step_bytes=wire_step_bytes,
+                first_pad=first_pad,
+                n_steps=n_steps,
+                gap=g,
+                rgb_out=rgb_buf,
+                step_offset=step,
+                ir_out=ir_buf,
+            )
+
+            step += n_steps
+            if progress_cb:
+                now_t = time.perf_counter()
+                if step >= total_steps or (now_t - last_cb_t) >= 0.08:
+                    last_cb_t = now_t
+                    done_lines = min(target_lh, max(0, step * 3 - lines_first))
+                    progress_cb(min(1.0, step / max(1, total_steps)), f"3라인 수신 중 ({done_lines}/{target_lh})")
+
+        rgb, ir = trim_three_line_buffers(rgb_buf, ir_buf, lh=target_lh, lines_first=lines_first)
+        rgb, ir, bal_diag = balance_ls9000_three_line_gains(
+            rgb, gap=g, ir=ir, lines_first=lines_first
+        )
+        return rgb, ir, {
+            "three_line": True,
+            "gap": g,
+            "wire_lw": wire_lw,
+            "wire_lh": eff_wire_lh,
+            "out_lh": target_lh,
+            "x_bin": max(1, wire_lw // max(1, out_lw)),
+            "first_pad": first_pad,
+            "wire_step_bytes": wire_step_bytes,
+            "lines_first": lines_first,
+            "lines_last": lines_last,
+            "total_steps": total_steps,
+            "steps_per_chunk": steps_per_chunk,
+            "n_reads": n_reads,
+            "busy_retries": n_busy_retries,
+            "first_read_len": first_read_len,
+            "first_xfer_in": first_xfer_in,
+            "fallback": fallback_reason,
+            "gain_balance": bal_diag,
+        }
+
     def _scan_single_tile(
         self,
         x_off_mud: int,
@@ -2510,6 +2693,7 @@ class CoolscanScanner:
         scan_kind: int = 0x01,
         timing_out: Optional[dict[str, float]] = None,
         two_line: bool = False,
+        three_line: bool = False,
     ) -> tuple[np.ndarray, Optional[np.ndarray]]:
         """Execute LUT -> SET WINDOW -> GET WINDOW -> SCAN -> line READ(0x28) for one tile."""
         t_tile0 = time.perf_counter()
@@ -2520,6 +2704,14 @@ class CoolscanScanner:
             lw -= 1
         rw = lw * pitch
         rh = lh * eff_pitch_y
+        if three_line:
+            # LS-9000 3-line hardware rounds window height down to a 36-MUD band multiple.
+            # Round UP within slot_max_h_mud (13,176 = 366*36) so requested frame height is
+            # never truncated, then trust GET WINDOW(1) for exact wire_lh and trim back to lh.
+            band_mud = LS9000_THREE_LINE_BAND_MUD
+            rh_aligned = ((rh + band_mud - 1) // band_mud) * band_mud
+            max_band_mud = (self.profile.slot_max_h_mud // band_mud) * band_mud
+            rh = min(max_band_mud, rh_aligned)
         window_ids = [1, 2, 3] + ([9] if include_ir else [])
 
         self.wait_ready(timeout_s=30.0, poll_interval_s=0.005, cancel_event=cancel_event)
@@ -2543,14 +2735,18 @@ class CoolscanScanner:
                 exposure=exposures.get(wid, 0),
                 skip_shading=skip_shading,
                 two_line=two_line,
+                three_line=three_line,
             )
-            if not s_win.is_ok:
+            if not s_win.is_ok and not (three_line and s_win.sense_key == 0x01):
                 raise self.ScannerSenseError(s_win, f"SET WINDOW(wid={wid}) 실패: {s_win.summary_ko()}")
 
         # LS-50/LS-5000 verifies (1, 2, 3); LS-4000 can verify active windows per profile.
-        # On LS-9000 multi-pass overview passes 2..N, skip redundant GET WINDOW round-trips.
+        # On LS-9000 3-line scans, always read GET WINDOW(1) to sync exact hardware wire width/height.
         gw1_info = ""
-        if not skip_get_window:
+        wire_lw = (lw * pitch) if three_line else lw
+        eff_out_lw = lw
+        wire_lh = (rh // eff_pitch_y) if three_line else lh
+        if not skip_get_window or three_line:
             gw_ids = window_ids if self.profile.get_window_includes_ir else [1, 2, 3]
             gw1 = b""
             for wid in gw_ids:
@@ -2561,11 +2757,24 @@ class CoolscanScanner:
                 gx_res, gy_res = struct.unpack_from(">HH", gw1, 10)
                 gx_off, gy_off, gw_mud, gh_mud = struct.unpack_from(">IIII", gw1, 14)
                 gw1_info = f"res={gx_res}x{gy_res}, off=({gx_off},{gy_off}), size=({gw_mud}x{gh_mud})"
+                if three_line and gw_mud > 0:
+                    # Real LS-9000 3-line mode (w[44]=0x40) ALWAYS streams full 4000 DPI
+                    # optical width (gw_mud pixels per color-line) on the wire even when
+                    # GET WINDOW(1) reports sub-optical gx_res (2000/1333/1000/666 DPI).
+                    if gw_mud >= lw:
+                        wire_lw = int(gw_mud)
+                        if pitch > 1 and wire_lw < lw * pitch:
+                            eff_out_lw = max(1, wire_lw // pitch)
+                if three_line and gy_res > 0 and gh_mud > 0:
+                    gw_py = max(1, self.profile.mud // gy_res)
+                    synced_h = gh_mud // gw_py
+                    if synced_h > 0:
+                        wire_lh = int(synced_h)
         t_after_cmd = time.perf_counter()
 
         truncation: Optional[ScanTruncationInfo] = None
-        if two_line:
-            s_scan, truncation = self._issue_scan_with_cooperation(window_ids)
+        if two_line or three_line:
+            s_scan, truncation = self._issue_scan_with_cooperation(window_ids, max_retries=6)
         else:
             s_scan = self._issue_scan(window_ids)
         if not s_scan.is_ok and not s_scan.is_busy_warming_up:
@@ -2589,6 +2798,50 @@ class CoolscanScanner:
 
         shift_bits = max(0, 16 - self.profile.max_bits)
         t_read_start = time.perf_counter()
+        if three_line:
+            gap = ls9000_three_line_gap(pitch) or 1
+            rgb, ir, tl3_meta = self._read_scan_lines_28_three_line(
+                wire_lw=wire_lw,
+                out_lw=eff_out_lw,
+                wire_lh=wire_lh,
+                out_lh=lh,
+                gap=gap,
+                n_colors=n_colors,
+                bytes_per_pixel=bytes_per_pixel,
+                shift_bits=shift_bits,
+                truncation=truncation,
+                include_ir=include_ir,
+                cancel_event=cancel_event,
+                progress_cb=progress_cb,
+            )
+            read_s = time.perf_counter() - t_read_start
+            if timing_out is not None:
+                timing_out.update({
+                    "pre_ready_s": round(t_after_ready - t_tile0, 3),
+                    "cmd_s": round(t_after_cmd - t_after_ready, 3),
+                    "scan_cmd_s": round(t_after_scan - t_after_cmd, 3),
+                    "seek_s": round(t_after_seek - t_after_scan, 3),
+                    "read_s": round(read_s, 3),
+                    "total_s": round(time.perf_counter() - t_tile0, 3),
+                })
+            self._log_debug("scan_single_tile_perf", {
+                "model": self.profile.model_key,
+                "dpi": real_dpi,
+                "gw1": gw1_info,
+                "lh": lh,
+                "lw": lw,
+                "channels": n_colors,
+                "line_bytes": line_bytes,
+                "padded_line_bytes": padded_line_bytes,
+                **tl3_meta,
+                "read_s": f"{read_s:.2f}",
+                "ms_per_line": f"{(read_s * 1000.0 / max(1, lh)):.2f}",
+            })
+            if bit_depth <= 8 and rgb.dtype == np.uint16:
+                rgb = np.ascontiguousarray((rgb >> 8).astype(np.uint8))
+                if ir is not None and ir.dtype == np.uint16:
+                    ir = np.ascontiguousarray((ir >> 8).astype(np.uint8))
+            return rgb, ir
         if two_line:
             rgb, ir, tl_meta = self._read_scan_lines_28_two_line(
                 lw=lw,
@@ -3169,6 +3422,7 @@ class CoolscanScanner:
         film_type: str = "color_negative",
         fast_scan: bool = True,
         locked_exposures: Optional[dict[int, int]] = None,
+        is_it8: bool = False,
     ) -> ScanResult:
         """Execute a single continuous scan (SET WINDOW 1회 → SCAN 1회 → READ 루프 → 단일 이미지 반환)."""
         t0 = time.perf_counter()
@@ -3213,6 +3467,7 @@ class CoolscanScanner:
                 film_type=film_type,
                 fast_scan=fast_scan,
                 locked_exposures=locked_exposures,
+                is_it8=is_it8,
                 t0=t0,
             )
 
@@ -3386,6 +3641,12 @@ class CoolscanScanner:
             two_line = use_ls5000_two_line(
                 self.profile.model_key, pitch, real_dpi, y_dpi, fast_scan
             )
+            three_line = (
+                (not two_line)
+                and (not use_ls9000_fast_preview)
+                and (real_dpi == y_dpi)
+                and use_ls9000_three_line(self.profile.model_key, pitch, fast_scan, is_it8=is_it8)
+            )
 
             def _acquire_averaged_pass(
                 pass_exposures: dict[int, int],
@@ -3428,6 +3689,7 @@ class CoolscanScanner:
                         y_dpi=y_dpi if use_ls9000_fast_preview else None,
                         pitch_y=pitch_y if use_ls9000_fast_preview else None,
                         two_line=two_line,
+                        three_line=three_line,
                     )
 
                     if effective_samples == 1:
@@ -3668,6 +3930,7 @@ class CoolscanScanner:
         film_type: str = "color_negative",
         fast_scan: bool = True,
         locked_exposures: Optional[dict[int, int]] = None,
+        is_it8: bool = False,
         t0: Optional[float] = None,
     ) -> ScanResult:
         """Execute multi-tile seamless panorama scan (>37.84mm) with single center AF/AE lock and raw RGB+IR stitch."""
@@ -3717,41 +3980,19 @@ class CoolscanScanner:
 
         max_tile_h_mud = (self.profile.slot_max_h_mud // pitch_y) * pitch_y
         if self.profile.model_key == "LS-9000":
-            # Real-hardware verified LS-9000 non-vignetting panorama budget:
-            # Zone 0 (Tile 1 starting at hw_y <= 35mm) is clean up to 74.0mm;
-            # Zone 1/2 (Tile 2..N, or Tile 1 starting past 35mm) starts optical vignette at +64.5mm,
-            # so strictly cap Tile 2..N <= 63.0mm to prevent any white vignette bar on the right edge!
+            # Real-hardware verified LS-9000 non-vignetting equal-overlap panorama planner:
+            # 6x9 (<= 83.67 mm) = 1 tile; 6x12 (114 mm) = 2 tiles; 6x17 (168..176 mm) = 3 equal-overlap tiles.
             hw_start_est_mm = max(0.0, (y_mm - lead_mm) * y_scale + eff_offset_mm + holder_y_origin_mm)
+            tile_plans = plan_ls9000_panorama_tiles_mm(
+                y_mm=y_mm,
+                h_mm=h_mm,
+                single_pass_max_mm=self.max_single_pass_mm,
+                hw_start_mm=hw_start_est_mm,
+            )
             t1_cap_mm = 74.0 if hw_start_est_mm <= 35.0 else 63.0
-            rest_cap_mm = 63.0
-            min_ov_mm = 12.0
-            safe_ls9000_tile_mud = (int(round(t1_cap_mm * mud / 25.4)) // pitch_y) * pitch_y
-            max_tile_h_mud = min(max_tile_h_mud, max(pitch_y * 16, safe_ls9000_tile_mud))
-
-            from .panorama import PanoramaTilePlan
-            if h_mm <= t1_cap_mm:
-                tile_plans = [PanoramaTilePlan(0, y_mm, h_mm, 0.0)]
-            else:
-                max_step_mm = max(10.0, rest_cap_mm - min_ov_mm)
-                rem_after_t1 = max(0.0, h_mm - t1_cap_mm)
-                n_rest = max(1, int(math.ceil(rem_after_t1 / max_step_mm)))
-                target_step = max(10.0, rest_cap_mm - 18.0)
-                t1_h = min(t1_cap_mm, max(58.0, h_mm - n_rest * target_step))
-                rest_h = rest_cap_mm if (t1_h + n_rest * rest_cap_mm - n_rest * min_ov_mm) >= h_mm else rest_cap_mm
-                # Shrink rest_h slightly when n_rest gives generous surplus so overlaps stay ~15..20mm
-                total_sum = t1_h + n_rest * rest_h
-                ov_mm = (total_sum - h_mm) / n_rest
-                if ov_mm > 20.0:
-                    excess = (ov_mm - 20.0) * n_rest
-                    rest_h = max(48.0, rest_h - excess / (n_rest + 1))
-                    t1_h = max(48.0, t1_h - excess / (n_rest + 1))
-                    ov_mm = (t1_h + n_rest * rest_h - h_mm) / n_rest
-                tile_plans = [PanoramaTilePlan(0, y_mm, t1_h, 0.0)]
-                cur_end = y_mm + t1_h
-                for ri in range(n_rest):
-                    ty = cur_end - ov_mm
-                    tile_plans.append(PanoramaTilePlan(ri + 1, ty, rest_h, ov_mm))
-                    cur_end = ty + rest_h
+            if len(tile_plans) > 1:
+                safe_ls9000_tile_mud = (int(round(t1_cap_mm * mud / 25.4)) // pitch_y) * pitch_y
+                max_tile_h_mud = min(max_tile_h_mud, max(pitch_y * 16, safe_ls9000_tile_mud))
         else:
             max_tile_h_mm = max_tile_h_mud * 25.4 / mud
             target_ov, min_ov = choose_panorama_overlap_ratios(h_mm, max_tile_h_mm)
@@ -3908,6 +4149,12 @@ class CoolscanScanner:
             two_line = use_ls5000_two_line(
                 self.profile.model_key, pitch, real_dpi, y_dpi, fast_scan
             )
+            three_line = (
+                (not two_line)
+                and (not use_ls9000_fast_preview)
+                and (real_dpi == y_dpi)
+                and use_ls9000_three_line(self.profile.model_key, pitch, fast_scan, is_it8=is_it8)
+            )
             max_dual_exp = (
                 self.LS9000_MAX_DUAL_EXPOSURE
                 if self.profile.model_key == "LS-9000"
@@ -4008,6 +4255,7 @@ class CoolscanScanner:
                                 y_dpi=y_dpi,
                                 pitch_y=pitch_y,
                                 two_line=two_line,
+                                three_line=three_line,
                             )
 
                             if effective_samples == 1:

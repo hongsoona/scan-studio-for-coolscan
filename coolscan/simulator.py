@@ -469,8 +469,9 @@ class SimulatedCoolscanScanner:
         film_type: str = "color_negative",
         fast_scan: bool = True,
         locked_exposures: Optional[dict[int, int]] = None,
+        is_it8: bool = False,
     ) -> ScanResult:
-        del skip_ae, film_type, fast_scan
+        del skip_ae, film_type, fast_scan, is_it8
         valid_locked: Optional[dict[int, int]] = None
         if isinstance(locked_exposures, dict):
             parsed: dict[int, int] = {}

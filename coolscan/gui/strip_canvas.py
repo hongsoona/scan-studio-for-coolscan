@@ -11,7 +11,11 @@ from PyQt5.QtCore import QPointF, QRectF, Qt, pyqtSignal
 from PyQt5.QtGui import QColor, QFont, QFontMetricsF, QImage, QPainter, QPen, QPixmap
 from PyQt5.QtWidgets import QSizePolicy, QWidget
 
-from ..panorama import DEFAULT_MAX_PANORAMA_MM, estimate_panorama_tile_count
+from ..panorama import (
+    DEFAULT_MAX_PANORAMA_MM,
+    estimate_panorama_tile_count,
+    plan_ls9000_panorama_tiles_mm,
+)
 
 _UI_FONT = "Apple SD Gothic Neo" if sys.platform == "darwin" else "Malgun Gothic"
 _MONO_FONT = "Menlo" if sys.platform == "darwin" else "Consolas"
@@ -507,7 +511,17 @@ class StripCanvasWidget(QWidget):
             r = self._box_to_rect(box, sr)
             is_sel = idx == self.selected_idx
             is_pano = box.is_panorama(self.single_pass_max_mm)
-            n_tiles = estimate_panorama_tile_count(box.length_mm, self.single_pass_max_mm) if is_pano else 1
+            ls9000_plans = None
+            if is_pano and self.single_pass_max_mm >= 55.0:
+                ls9000_plans = plan_ls9000_panorama_tiles_mm(
+                    box.y_mm,
+                    box.length_mm,
+                    single_pass_max_mm=self.single_pass_max_mm,
+                    hw_start_mm=box.y_mm + 6.0,
+                )
+                n_tiles = len(ls9000_plans)
+            else:
+                n_tiles = estimate_panorama_tile_count(box.length_mm, self.single_pass_max_mm) if is_pano else 1
 
             if not box.enabled:
                 pen = QPen(QColor("#697282"), 1.5, Qt.DashLine)
@@ -534,9 +548,18 @@ class StripCanvasWidget(QWidget):
             if is_pano and n_tiles > 1 and box.enabled:
                 guide_pen = QPen(QColor("#e9d5ff" if is_sel else "#c084fc"), 1.0, Qt.DotLine)
                 p.setPen(guide_pen)
-                for k in range(1, n_tiles):
-                    gx = r.left() + r.width() * (float(k) / float(n_tiles))
-                    p.drawLine(QPointF(gx, r.top() + 2.0), QPointF(gx, r.bottom() - 2.0))
+                if ls9000_plans is not None and len(ls9000_plans) == n_tiles and box.length_mm > 1e-6:
+                    for k in range(1, n_tiles):
+                        prev_p = ls9000_plans[k - 1]
+                        cur_p = ls9000_plans[k]
+                        seam_mid_mm = 0.5 * ((prev_p.req_y_mm + prev_p.req_h_mm) + cur_p.req_y_mm)
+                        frac = max(0.05, min(0.95, (seam_mid_mm - box.y_mm) / box.length_mm))
+                        gx = r.left() + r.width() * frac
+                        p.drawLine(QPointF(gx, r.top() + 2.0), QPointF(gx, r.bottom() - 2.0))
+                else:
+                    for k in range(1, n_tiles):
+                        gx = r.left() + r.width() * (float(k) / float(n_tiles))
+                        p.drawLine(QPointF(gx, r.top() + 2.0), QPointF(gx, r.bottom() - 2.0))
 
             # Edge drag handles on selected frame
             if is_sel:
