@@ -480,10 +480,12 @@ class IT8CalibrationDialog(QDialog):
 
     # -- image / corners --
     def set_target_image(self, rgb: np.ndarray, label: str = "") -> None:
-        self._rgb = np.ascontiguousarray(rgb)
+        arr, auto_rot = it8.orient_it8_target_landscape(rgb)
+        self._rgb = arr
         h, w = self._rgb.shape[:2]
         bits = "16-bit" if self._rgb.dtype == np.uint16 else "8-bit"
-        self._lbl_image.setText(f"{label or '타겟'} · {w}×{h}px · {bits}")
+        rot_note = " · 90° 자동 회전" if auto_rot else ""
+        self._lbl_image.setText(f"{label or '타겟'} · {w}×{h}px · {bits}{rot_note}")
         self._btn_save_raw.setEnabled(True)
         self._canvas.set_image(self._rgb)
         self._canvas.set_corners(self._canvas.default_corners())

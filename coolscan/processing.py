@@ -70,6 +70,8 @@ class RenderParams:
     spectral_preflash: float = 0.0     # 0.0 .. 0.15
     spectral_print_gamma_rgb: tuple[float, float, float] = (1.0, 1.0, 1.0)
     spectral_base_rgb_override: Optional[tuple[float, float, float]] = None
+    lab_look: str = "none"             # "none" | "noritsu" | "frontier" | "kodak" (C-41 positive only)
+    lab_look_strength: float = 0.75    # 0.0 .. 1.0
 
 
 def append_scan_debug_log(func_name: str, details: dict) -> None:
@@ -1690,6 +1692,7 @@ def _restore_from_ir_analysis_impl(
     ir_state: dict[str, Any] = {
         "cleaned_density_f32": D_out_state,
         "base_rgb_norm": base_rgb_norm_out,
+        "rgb_reconstructed": bool(reconstruct_rgb),
         "valid_film_mask": _proj_bool(valid_film_mask),
         "core_mask": _proj_mask(core_mask),
         "defect_mask": defect_mask_out,
@@ -2297,6 +2300,14 @@ def _develop_to_pos_f32(
                 np.float32(1.0),
             )
 
+    # Commercial Lab Look color conversion (ColorNegative only; strictly before saturation & USM).
+    lab_look_key = str(getattr(params, "lab_look", "none") or "none").strip().lower()
+    lab_look_str = float(getattr(params, "lab_look_strength", 0.75))
+    if film_type == "color_negative" and lab_look_key != "none" and lab_look_str > 0.0:
+        from .lab_look import apply_lab_look
+
+        pos = apply_lab_look(pos, lab_look_key, lab_look_str, in_place=True)
+
     eff_sat = float(saturation) * 0.92 if film_type == "color_negative" else float(saturation)
     if abs(eff_sat - 1.0) > 1e-3 and film_type != "bw_negative":
         s = eff_sat
@@ -2337,16 +2348,23 @@ def _prepare_ir_and_develop_inputs(
 ) -> tuple[np.ndarray, Optional[np.ndarray], Optional[np.ndarray], Optional[np.ndarray]]:
     work_rgb = raw_rgb
     active_state = ir_state
+    lock = params.locked_calibration
+    has_locked_neg = (
+        str(params.film_type) == "color_negative"
+        and isinstance(lock, dict)
+        and str(lock.get("film_type", "")) == "color_negative"
+    )
+    is_spectral_neg = (
+        str(params.film_type) == "color_negative"
+        and str(getattr(params, "develop_engine", "classic") or "classic").strip().lower() == "spectral"
+    )
+    need_rgb = _is_positive_film(params.film_type) or is_spectral_neg or has_locked_neg
     if (
         active_state is None
         and params.ir_dust_removal
         and raw_ir is not None
         and str(params.film_type) != "bw_negative"
     ):
-        need_rgb = _is_positive_film(params.film_type) or (
-            str(params.film_type) == "color_negative"
-            and str(getattr(params, "develop_engine", "classic") or "classic").strip().lower() == "spectral"
-        )
         work_rgb, _, active_state = remove_dust_ir_density(
             work_rgb,
             raw_ir,
@@ -2356,8 +2374,18 @@ def _prepare_ir_and_develop_inputs(
             diag=ir_diag,
             reconstruct_rgb=need_rgb,
         )
-    density_f32 = active_state.get("cleaned_density_f32") if active_state else None
-    base_rgb_norm = active_state.get("base_rgb_norm") if active_state else None
+    # When RGB was reconstructed directly (positive, Spectral, or strip-locked C-41), bypass
+    # per-cut IR density_f32 so clean pixels stay bit-identical to raw_rgb and strip-locked
+    # unexposed borders / shadows are never lifted by per-cut ir_base clamping.
+    use_reconstructed_rgb = bool(
+        need_rgb
+        and work_rgb is not None
+        and work_rgb.size > 0
+        and active_state is not None
+        and active_state.get("rgb_reconstructed", False)
+    )
+    density_f32 = None if use_reconstructed_rgb else (active_state.get("cleaned_density_f32") if active_state else None)
+    base_rgb_norm = None if use_reconstructed_rgb else (active_state.get("base_rgb_norm") if active_state else None)
     defect_mask = active_state.get("defect_mask") if active_state else None
     return work_rgb, density_f32, base_rgb_norm, defect_mask
 

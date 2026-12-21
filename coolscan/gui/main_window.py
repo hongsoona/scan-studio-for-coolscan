@@ -50,7 +50,7 @@ from PyQt5.QtWidgets import (
 )
 
 from .. import __version__
-from ..panorama import estimate_panorama_tile_count
+from ..panorama import estimate_ls9000_panorama_tile_count, estimate_panorama_tile_count
 from ..processing import (
     RenderParams,
     _is_positive_film,
@@ -66,10 +66,13 @@ from ..processing import (
     save_image,
     save_raw_ir_dump,
 )
+from ..lab_look import DEFAULT_LAB_LOOK_STRENGTH, LAB_LOOK_OPTIONS, apply_lab_look
 from ..scanner import CoolscanScanner, DiagnosticSnapshot, ScanResult
 from ..simulator import SimulatedCoolscanScanner
 from ..spectral import (
     adapt_locked_calibration_for_exposures,
+    compute_clipped_ratio_rgb_rects,
+    has_clipping_warning,
     resolve_spectral_preset,
     sample_circular_trimmed_mean,
 )
@@ -536,10 +539,13 @@ class ScanWorker(QThread):
                 is_ma21_scan = bool(getattr(self.scanner, "is_single_slide_adapter", False))
                 is_ls9000_scan = getattr(getattr(self.scanner, "profile", None), "model_key", "") == "LS-9000"
                 use_continuous = bool(self.scan_cfg.get("use_continuous", True))
-                ov_extra: dict[str, Any] = {}
-                if is_ma21_scan or is_ls9000_scan:
-                    ov_extra["skip_ae"] = not use_frame_ae
-                    ov_extra["film_type"] = film_type
+                ov_extra = _filter_supported_kwargs(
+                    self.scanner.scan_strip_overview,
+                    {
+                        "skip_ae": not use_frame_ae,
+                        "film_type": film_type,
+                    },
+                )
                 if is_ls9000_scan:
                     # Always use the live holder's strip_length_mm / strip_height_mm probed inside scan_strip_overview
                     # so swapping FH-835M <-> FH-869* never carries stale dimensions from the previous holder.
@@ -621,6 +627,7 @@ class ScanWorker(QThread):
                 is_ls9000 = getattr(getattr(self.scanner, "profile", None), "model_key", "") == "LS-9000"
                 min_x_dpi = int(getattr(getattr(self.scanner, "profile", None), "min_x_dpi", 100) or 100)
                 preview_dpi = max(400, min_x_dpi)
+                preview_af = bool(self.scan_cfg.get("autofocus", False))
                 scan_kwargs: dict[str, Any] = {
                     "x_mm": box.x_mm,
                     "y_mm": box.y_mm,
@@ -629,7 +636,7 @@ class ScanWorker(QThread):
                     "dpi": preview_dpi,
                     "bit_depth": 14,
                     "include_ir": False,
-                    "autofocus_first": False,
+                    "autofocus_first": preview_af,
                     "multisampling": 1,
                     "cancel_event": self.cancel_event,
                     "progress_cb": self._emit_prog,
@@ -637,7 +644,19 @@ class ScanWorker(QThread):
                     "film_type": film_type,
                 }
                 if is_ls9000:
-                    scan_kwargs["fast_preview"] = True
+                    ls9000_3line_preview = bool(self.scan_cfg.get("fast_scan", True))
+                    if ls9000_3line_preview:
+                        # 666x666 DPI 3-line CCD (gap=2, 512 steps vs 767 steps @ 666x333 1-line):
+                        # ~35-40% faster AND 2x sharper with 6x optical horizontal box averaging.
+                        scan_kwargs["fast_preview"] = False
+                        scan_kwargs.update(
+                            _filter_supported_kwargs(self.scanner.scan_window, {"fast_scan": True})
+                        )
+                    else:
+                        scan_kwargs["fast_preview"] = True
+                        scan_kwargs.update(
+                            _filter_supported_kwargs(self.scanner.scan_window, {"fast_scan": False})
+                        )
                 locked_exposures = self.scan_cfg.get("locked_exposures")
                 if isinstance(locked_exposures, dict) and lock_exposure:
                     scan_kwargs.update(
@@ -661,7 +680,8 @@ class ScanWorker(QThread):
                 dpi = int(self.scan_cfg.get("dpi", 2000))
                 bit_depth = int(self.scan_cfg.get("bit_depth", 14))
                 include_ir = bool(self.scan_cfg.get("include_ir", True))
-                af = bool(self.scan_cfg.get("autofocus", False))
+                af_pending = bool(self.scan_cfg.get("autofocus", False))
+                af_mode = str(self.scan_cfg.get("af_mode", "every_cut" if af_pending else "off"))
                 lock_exposure = bool(self.scan_cfg.get("lock_exposure", False))
                 use_frame_ae = bool(self.scan_cfg.get("use_frame_ae", True))
                 film_type = str(self.scan_cfg.get("film_type", "color_negative"))
@@ -684,6 +704,7 @@ class ScanWorker(QThread):
                         overall = (idx + frac) / max(1, total)
                         self._emit_prog(overall, f"[F{fnum} ({idx + 1}/{total})] {msg}")
 
+                    cut_af = af_pending if af_mode != "off" else False
                     res = self.scanner.scan_window(
                         x_mm=box.x_mm,
                         y_mm=box.y_mm,
@@ -692,7 +713,7 @@ class ScanWorker(QThread):
                         dpi=dpi,
                         bit_depth=bit_depth,
                         include_ir=include_ir,
-                        autofocus_first=af,
+                        autofocus_first=cut_af,
                         multisampling=multisampling,
                         skip_ae=effective_skip_ae,
                         film_type=film_type,
@@ -702,6 +723,8 @@ class ScanWorker(QThread):
                         progress_cb=sub_cb,
                         **opt_scan_kw,
                     )
+                    if cut_af and af_mode == "once_per_holder":
+                        af_pending = False
                     if float(res.h_mm) < float(box.length_mm) - (2.5 if getattr(res, "tile_count", 1) > 1 else 0.5):
                         self._emit_prog(
                             (i + 1) / max(1, total),
@@ -781,15 +804,22 @@ def _export_scan_result(
     ir_diag: dict = {}
     ir_mask: Optional[np.ndarray] = None
     ir_state: Optional[dict[str, Any]] = None
+    lock = params.locked_calibration
+    has_locked_neg = (
+        params.film_type == "color_negative"
+        and isinstance(lock, dict)
+        and str(lock.get("film_type", "")) == "color_negative"
+    )
+    is_spectral_neg = (
+        params.film_type == "color_negative"
+        and getattr(params, "develop_engine", "classic") == "spectral"
+    )
     if params.ir_dust_removal and raw_ir is not None and params.film_type != "bw_negative":
-        is_spectral_neg = (
-            params.film_type == "color_negative"
-            and getattr(params, "develop_engine", "classic") == "spectral"
-        )
         need_rgb = (
             _is_positive_film(params.film_type)
             or fmt in ("linear_tif", "linear_both")
             or is_spectral_neg
+            or has_locked_neg
         )
         work_rgb, ir_mask, ir_state = remove_dust_ir_density(
             raw_rgb,
@@ -839,9 +869,14 @@ def _export_scan_result(
 
     saved_files: list[str] = []
     icc_kw = _output_icc_kwargs(params)
+    dev_ir_state = (
+        None
+        if (_is_positive_film(params.film_type) or is_spectral_neg or has_locked_neg)
+        else ir_state
+    )
     if fmt == "both":
         img16, img8 = develop_film_frame_pair(
-            work_rgb, params, raw_ir=None, dpi=res.dpi, ir_state=ir_state
+            work_rgb, params, raw_ir=None, dpi=res.dpi, ir_state=dev_ir_state
         )
         if not dump_raw_ir:
             ir_state = None
@@ -856,7 +891,7 @@ def _export_scan_result(
         saved_files.append(jpg_path.name)
     elif fmt == "tif":
         img16 = develop_film_frame(
-            work_rgb, params, raw_ir=None, output_16bit=True, dpi=res.dpi, ir_state=ir_state
+            work_rgb, params, raw_ir=None, output_16bit=True, dpi=res.dpi, ir_state=dev_ir_state
         )
         if not dump_raw_ir:
             ir_state = None
@@ -867,7 +902,7 @@ def _export_scan_result(
         saved_files.append(tif_path.name)
     elif fmt == "jpg":
         img8 = develop_film_frame(
-            work_rgb, params, raw_ir=None, output_16bit=False, dpi=res.dpi, ir_state=ir_state
+            work_rgb, params, raw_ir=None, output_16bit=False, dpi=res.dpi, ir_state=dev_ir_state
         )
         if not dump_raw_ir:
             ir_state = None
@@ -890,7 +925,7 @@ def _export_scan_result(
         saved_files.append(lin_path.name)
         if fmt == "linear_both":
             img8 = develop_film_frame(
-                work_rgb, params, raw_ir=None, output_16bit=False, dpi=res.dpi, ir_state=ir_state
+                work_rgb, params, raw_ir=None, output_16bit=False, dpi=res.dpi, ir_state=dev_ir_state
             )
             if not dump_raw_ir:
                 ir_state = None
@@ -1105,11 +1140,17 @@ class PreviewWorker(QThread):
                 new_analysis_entry = analysis
 
             ir_diag: dict[str, Any] = {}
+            lock = params.locked_calibration
+            has_locked_neg = (
+                params.film_type == "color_negative"
+                and isinstance(lock, dict)
+                and str(lock.get("film_type", "")) == "color_negative"
+            )
             is_spectral_neg = (
                 params.film_type == "color_negative"
                 and getattr(params, "develop_engine", "classic") == "spectral"
             )
-            need_rgb = _is_positive_film(params.film_type) or is_spectral_neg
+            need_rgb = _is_positive_film(params.film_type) or is_spectral_neg or has_locked_neg
             if analysis is not None:
                 src_rgb = full_rgb if (full_rgb is not None and need_rgb) else proxy_rgb
                 work_rgb, ir_mask, ir_state = restore_from_ir_analysis(
@@ -1169,13 +1210,19 @@ class PreviewWorker(QThread):
                 render_params = replace(params, ir_dust_removal=False)
                 if active_entry is not None and params.ir_dust_removal and proxy_ir is not None and params.film_type != "bw_negative":
                     work_rgb = active_entry["cleaned_rgb"]
+                    lock = params.locked_calibration
+                    has_locked_neg = (
+                        params.film_type == "color_negative"
+                        and isinstance(lock, dict)
+                        and str(lock.get("film_type", "")) == "color_negative"
+                    )
                     is_spectral_neg = (
                         params.film_type == "color_negative"
                         and getattr(params, "develop_engine", "classic") == "spectral"
                     )
                     dev_ir_state = (
                         None
-                        if (_is_positive_film(params.film_type) or is_spectral_neg)
+                        if (_is_positive_film(params.film_type) or is_spectral_neg or has_locked_neg)
                         else active_entry["ir_state"]
                     )
                     reason = (active_entry.get("diag") or {}).get("skipped_reason")
@@ -1345,6 +1392,8 @@ class CoolscanMainWindow(QMainWindow):
         self._cmy_d: int = 0
         self._saved_multisampling: int = 1
         self._saved_frame_ae: bool = True
+        self._holder_af_done: bool = False
+        self._worker_af_requested: bool = False
         self._is_busy: bool = False
 
         if getattr(sys, "frozen", False):
@@ -1399,7 +1448,10 @@ class CoolscanMainWindow(QMainWindow):
 
         # 1. Top Toolbar
         toolbar = QFrame()
-        toolbar.setStyleSheet("QFrame { background-color: #1c2029; border: 1px solid #2b3240; border-radius: 6px; }")
+        toolbar.setStyleSheet(
+            "QFrame { background-color: #1c2029; border: 1px solid #2b3240; border-radius: 6px; }"
+            "QPushButton { padding: 5px 8px; }"
+        )
         tb_lay = QHBoxLayout(toolbar)
         tb_lay.setContentsMargins(6, 4, 6, 4)
         tb_lay.setSpacing(4)
@@ -1418,7 +1470,9 @@ class CoolscanMainWindow(QMainWindow):
         tb_lay.addWidget(self._status_badge)
 
         self._combo_scanner = QComboBox()
-        self._combo_scanner.setMinimumWidth(140)
+        self._combo_scanner.setMinimumWidth(110)
+        self._combo_scanner.setMinimumContentsLength(4)
+        self._combo_scanner.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
         self._combo_scanner.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
         self._combo_scanner.setToolTip("연결된 Coolscan 스캐너(USB V ED · 5000 ED / FireWire 4000 ED · 9000 ED)를 선택합니다.")
         self._combo_scanner.currentIndexChanged.connect(self._on_scanner_selected)
@@ -1961,6 +2015,33 @@ class CoolscanMainWindow(QMainWindow):
         eng_row.addWidget(self._combo_develop_engine, stretch=1)
         v.addLayout(eng_row)
 
+        look_row = QHBoxLayout()
+        look_row.setSpacing(4)
+        look_row.addWidget(QLabel("랩 룩:"))
+        self._combo_lab_look = QComboBox()
+        for key, label in LAB_LOOK_OPTIONS:
+            self._combo_lab_look.addItem(label, key)
+        self._combo_lab_look.setToolTip(
+            "상용 미니랩(Noritsu / Frontier / Kodak) 컬러 룩 프리셋 (컬러 네거티브 Classic/Spectral 공용)"
+        )
+        self._combo_lab_look.currentIndexChanged.connect(self._on_lab_look_changed)
+        look_row.addWidget(self._combo_lab_look, stretch=1)
+        v.addLayout(look_row)
+
+        look_str_row = QHBoxLayout()
+        look_str_row.setSpacing(4)
+        look_str_row.addWidget(QLabel("강도:"))
+        self._sld_lab_look_strength = QSlider(Qt.Horizontal)
+        self._sld_lab_look_strength.setRange(0, 100)
+        self._sld_lab_look_strength.setValue(int(round(DEFAULT_LAB_LOOK_STRENGTH * 100)))
+        self._sld_lab_look_strength.valueChanged.connect(self._on_dev_slider_moved)
+        self._lbl_lab_look_strength = QLabel(f"{int(round(DEFAULT_LAB_LOOK_STRENGTH * 100))}%")
+        self._lbl_lab_look_strength.setFixedWidth(36)
+        self._lbl_lab_look_strength.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+        look_str_row.addWidget(self._sld_lab_look_strength, stretch=1)
+        look_str_row.addWidget(self._lbl_lab_look_strength)
+        v.addLayout(look_str_row)
+
         self._spectral_params_widget = QWidget()
         sv = QVBoxLayout(self._spectral_params_widget)
         sv.setContentsMargins(0, 2, 0, 0)
@@ -2072,6 +2153,9 @@ class CoolscanMainWindow(QMainWindow):
         self._spectral_group.setVisible(is_c41)
         is_spec = is_c41 and str(self._combo_develop_engine.currentData() or "classic") == "spectral"
         self._spectral_params_widget.setVisible(is_spec)
+        if hasattr(self, "_combo_lab_look") and hasattr(self, "_sld_lab_look_strength"):
+            has_look = is_c41 and str(self._combo_lab_look.currentData() or "none") != "none"
+            self._sld_lab_look_strength.setEnabled(has_look)
         locked = self._is_strip_color_locked()
         if hasattr(self, "_btn_cut_spectral_eyedropper"):
             self._btn_cut_spectral_eyedropper.setEnabled(is_spec and not locked)
@@ -2092,6 +2176,14 @@ class CoolscanMainWindow(QMainWindow):
             self._btn_strip_spectral_eyedropper.setEnabled(is_spec and has_strip and not self._is_ma21_adapter())
 
     def _on_develop_engine_changed(self, *_args) -> None:
+        self._sync_spectral_ui()
+        if self._updating_controls:
+            return
+        self._on_dev_param_changed()
+        if self._is_strip_color_locked() and self._raw_strip_result is not None:
+            self._render_strip_overview()
+
+    def _on_lab_look_changed(self, *_args) -> None:
         self._sync_spectral_ui()
         if self._updating_controls:
             return
@@ -2497,15 +2589,47 @@ class CoolscanMainWindow(QMainWindow):
         )
         f_scan.addRow(self._lbl_scan_speed, self._combo_scan_speed)
 
+        self._lbl_ls9000_ccd_mode = QLabel("CCD 모드:")
+        self._combo_ls9000_ccd_mode = QComboBox()
+        self._combo_ls9000_ccd_mode.addItem("표준 (3-라인)", True)
+        self._combo_ls9000_ccd_mode.addItem("Super Fine (1-라인)", False)
+        self._combo_ls9000_ccd_mode.setToolTip(
+            "LS-9000 ED 전용: '표준 (3-라인)'은 4000/2000/1333/1000/666 DPI에서 3-라인 동시 CCD 스캔과 "
+            "폐루프 3-CCD 게인 평탄화를 사용합니다. 최고 균일도나 밴딩 방지 시 'Super Fine (1-라인)'을 선택하세요."
+        )
+        f_scan.addRow(self._lbl_ls9000_ccd_mode, self._combo_ls9000_ccd_mode)
+
         self._chk_ir_scan = QCheckBox("IR 적외선 동시 스캔 (컬러 전용)")
         self._chk_ir_scan.setToolTip("일반 은염 흑백(B&W) 필름은 적외선을 차단하므로 흑백 스캔 시에는 체크 해제를 권장합니다.")
         self._chk_ir_scan.setChecked(True)
         f_scan.addRow(self._chk_ir_scan)
 
-        self._chk_af = QCheckBox("프레임별 오토포커스 (AF)")
-        self._chk_af.setToolTip("4000 DPI 광학 선명도를 위해 각 프레임 중앙에 자동 초점을 맞춥니다 (권장 ON).")
-        self._chk_af.setChecked(True)
-        f_scan.addRow(self._chk_af)
+        af_row = QHBoxLayout()
+        af_row.setContentsMargins(0, 0, 0, 0)
+        af_row.setSpacing(6)
+        af_row.addWidget(QLabel("오토포커스 (AF):"))
+        self._combo_af_mode = QComboBox()
+        self._combo_af_mode.addItem("끄기", "off")
+        self._combo_af_mode.addItem("홀더당 1회", "once_per_holder")
+        self._combo_af_mode.addItem("컷마다", "every_cut")
+        self._combo_af_mode.setCurrentIndex(2)
+        self._combo_af_mode.setToolTip(
+            "오토포커스(AF) 동작 모드:\n"
+            "• 끄기: AF를 실행하지 않습니다.\n"
+            "• 홀더당 1회: 홀더 장착·프리뷰 후 첫 컷에서만 AF를 1회 실행하고 이후 컷은 초점을 유지해 시간을 절약합니다.\n"
+            "• 컷마다: 매 프레임 중앙에 AF를 수행합니다 (권장)."
+        )
+        self._combo_af_mode.currentIndexChanged.connect(self._on_af_mode_changed)
+        af_row.addWidget(self._combo_af_mode, stretch=1)
+
+        self._btn_refocus = QPushButton("재초점")
+        self._btn_refocus.setFixedWidth(56)
+        self._btn_refocus.setToolTip(
+            "'홀더당 1회' AF 초점 캐시를 초기화해 다음 프리뷰/스캔에서 오토포커스(AF)를 다시 수행합니다."
+        )
+        self._btn_refocus.clicked.connect(lambda _=False: self._on_refocus_clicked())
+        af_row.addWidget(self._btn_refocus)
+        f_scan.addRow(af_row)
 
         self._chk_frame_ae = QCheckBox("프레임 자동 AE 사용")
         self._chk_frame_ae.setToolTip(self._FRAME_AE_DEFAULT_TOOLTIP)
@@ -2720,11 +2844,18 @@ class CoolscanMainWindow(QMainWindow):
             self._chk_frame_ae.setEnabled(False)
             if hasattr(self, "_combo_scan_speed"):
                 self._combo_scan_speed.setEnabled(False)
+            if hasattr(self, "_combo_ls9000_ccd_mode"):
+                self._combo_ls9000_ccd_mode.setEnabled(False)
+            if hasattr(self, "_combo_af_mode"):
+                self._combo_af_mode.setEnabled(False)
+            if hasattr(self, "_btn_refocus"):
+                self._btn_refocus.setEnabled(False)
             if hasattr(self, "_chk_persist_strip_lock"):
                 self._chk_persist_strip_lock.setEnabled(False)
         else:
             self._update_multisampling_ui()
             self._update_frame_ae_ui()
+            self._update_af_ui()
             self._sync_persist_strip_lock_ui()
             self._combo_dual_ev.setEnabled(self._chk_dual_exposure.isChecked())
             self._sync_ma21_ui(auto_apply_preset=False)
@@ -2806,14 +2937,58 @@ class CoolscanMainWindow(QMainWindow):
             return bool(self._combo_scan_speed.currentData())
         return True
 
+    def _is_ls9000_fast_scan_enabled(self) -> bool:
+        if hasattr(self, "_combo_ls9000_ccd_mode"):
+            return bool(self._combo_ls9000_ccd_mode.currentData())
+        return True
+
     def _update_scan_speed_ui(self) -> None:
-        if not hasattr(self, "_combo_scan_speed"):
-            return
-        is_ls5000 = self._scanner_model_key(self._active_scanner()) == "LS-5000"
-        if hasattr(self, "_lbl_scan_speed"):
-            self._lbl_scan_speed.setVisible(is_ls5000)
-        self._combo_scan_speed.setVisible(is_ls5000)
-        self._combo_scan_speed.setEnabled(is_ls5000 and not self._is_busy)
+        model_key = self._scanner_model_key(self._active_scanner())
+        is_ls5000 = model_key == "LS-5000"
+        is_ls9000 = model_key == "LS-9000"
+        if hasattr(self, "_combo_scan_speed"):
+            if hasattr(self, "_lbl_scan_speed"):
+                self._lbl_scan_speed.setVisible(is_ls5000)
+            self._combo_scan_speed.setVisible(is_ls5000)
+            self._combo_scan_speed.setEnabled(is_ls5000 and not self._is_busy)
+        if hasattr(self, "_combo_ls9000_ccd_mode"):
+            if hasattr(self, "_lbl_ls9000_ccd_mode"):
+                self._lbl_ls9000_ccd_mode.setVisible(is_ls9000)
+            self._combo_ls9000_ccd_mode.setVisible(is_ls9000)
+            self._combo_ls9000_ccd_mode.setEnabled(is_ls9000 and not self._is_busy)
+
+    def _af_mode(self) -> str:
+        if hasattr(self, "_combo_af_mode"):
+            mode = str(self._combo_af_mode.currentData() or "every_cut")
+            if mode in ("off", "once_per_holder", "every_cut"):
+                return mode
+        return "every_cut"
+
+    def _reset_holder_af(self, log_msg: bool = False) -> None:
+        self._holder_af_done = False
+        self._worker_af_requested = False
+        self._update_af_ui()
+        if log_msg:
+            self._log("[오토포커스] 재초점 예약 — 다음 프리뷰/스캔 시 오토포커스(AF)를 다시 수행합니다.")
+
+    def _on_af_mode_changed(self) -> None:
+        self._update_af_ui()
+
+    def _on_refocus_clicked(self) -> None:
+        self._reset_holder_af(log_msg=True)
+
+    def _update_af_ui(self) -> None:
+        if hasattr(self, "_combo_af_mode"):
+            self._combo_af_mode.setEnabled(not self._is_busy)
+        if hasattr(self, "_btn_refocus"):
+            is_once = self._af_mode() == "once_per_holder"
+            self._btn_refocus.setEnabled(is_once and not self._is_busy)
+            if is_once and self._holder_af_done:
+                self._btn_refocus.setToolTip("현재 홀더 초점 유지 중 — 클릭 시 다음 스캔에서 AF를 다시 실행합니다.")
+            else:
+                self._btn_refocus.setToolTip(
+                    "'홀더당 1회' AF 초점 캐시를 초기화해 다음 프리뷰/스캔에서 오토포커스(AF)를 다시 수행합니다."
+                )
 
     def _max_single_pass_mm(self) -> float:
         return float(
@@ -3011,6 +3186,7 @@ class CoolscanMainWindow(QMainWindow):
     def _on_connect_clicked(self) -> None:
         if not self._simulation_mode:
             self._refresh_scanner_list(preserve_selection=True, bind=True)
+        self._reset_holder_af()
         self._silent_diag_failure = False
         self._log("스캐너 연결 및 상태 확인 시작...")
         self._start_worker("diagnostics")
@@ -3059,6 +3235,7 @@ class CoolscanMainWindow(QMainWindow):
 
     def _clear_film_session_state(self) -> None:
         keep_roll_lock = bool(self._persist_strip_lock and self._is_strip_color_locked())
+        self._reset_holder_af()
         self._raw_strip_result = None
         self._strip_landscape_raw = None
         self._strip_base_disp_u8 = None
@@ -3115,6 +3292,7 @@ class CoolscanMainWindow(QMainWindow):
         prev_ready = self._last_film_ready
         if prev_ready is True and not film_ready:
             self._active_scanner().clear_exposure_cache()
+            self._reset_holder_af()
             self._last_film_ready = False
             self._log(f"[상태 변경] {self._active_adapter_label()} 필름이 배출(제거)되었습니다.")
             return
@@ -3197,6 +3375,7 @@ class CoolscanMainWindow(QMainWindow):
 
     def _on_diagnostics_ready(self, snap: DiagnosticSnapshot) -> None:
         self._silent_diag_failure = False
+        self._reset_holder_af()
         scanner = self._active_scanner()
         self._connected_product = snap.identity.product or snap.usb.product_code or snap.usb.model_name
         self._connected_adapter = snap.adapter.model or scanner.display_adapter_name()
@@ -3239,6 +3418,7 @@ class CoolscanMainWindow(QMainWindow):
             )
         if hasattr(self, "_btn_diag"):
             self._btn_diag.setText("홀더/장치 진단" if is_ls9000 else "SA-21 진단")
+        self._update_scan_speed_ui()
         self._update_window_title()
         if not is_ls9000:
             return
@@ -3886,113 +4066,170 @@ class CoolscanMainWindow(QMainWindow):
         flen = float(self._spin_flen.value())
         base_pitch = float(self._spin_pitch.value())
         max_pitch_lim = float(self._spin_pitch.maximum())
-        pitch_span = 2.5 if base_pitch >= 50.0 else 1.5
-        pitch_candidates = [
-            round(base_pitch + dp, 2)
-            for dp in np.arange(-pitch_span, pitch_span + 0.01, 0.1)
-            if 15.0 <= base_pitch + dp <= max_pitch_lim
-        ]
-        if not pitch_candidates:
-            pitch_candidates = [base_pitch]
+        is_ls9000 = self._scanner_model_key(self._active_scanner()) == "LS-9000"
+        preserve_mf_format = bool(
+            is_ls9000
+            and (
+                self._active_ls9000_preset in ("mf_645", "mf_66", "mf_67", "mf_68", "mf_69", "mf_p27", "mf_612", "mf_617")
+                or base_pitch >= 45.0
+            )
+        )
+        is_single_pano = (count == 1) and (flen > 55.0)
+        if preserve_mf_format or is_single_pano:
+            pitch_candidates = [round(base_pitch, 2)]
+        else:
+            pitch_span = 2.5 if base_pitch >= 50.0 else 1.5
+            pitch_candidates = [
+                round(base_pitch + dp, 2)
+                for dp in np.arange(-pitch_span, pitch_span + 0.01, 0.1)
+                if 15.0 <= base_pitch + dp <= max_pitch_lim
+            ]
+            if not pitch_candidates:
+                pitch_candidates = [base_pitch]
 
         best_score = -1e9
         best_start = float(self._spin_offset.value())
         best_pitch = base_pitch
-        is_mf_pitch = base_pitch >= 45.0
+        is_mf_pitch = (base_pitch >= 45.0) or preserve_mf_format
         margin_mm = 2.0 if is_mf_pitch else (2.5 if base_pitch >= 28.0 else 1.5)
-        min_span = (count - 1) * min(pitch_candidates) + min(flen, min(pitch_candidates))
-        start_search_cap = 22.0 if base_pitch >= 40.0 else 15.0
-        max_start_search = min(
-            min(start_search_cap, base_pitch * 0.5),
-            max(4.0, film_end_mm - min_span + 4.0),
-            max(0.0, film_end_mm - min(flen, base_pitch)),
-        )
-
-        for pitch in pitch_candidates:
-            gap_half_mm = (
-                max(0.85, min(2.8, (pitch - flen) * 0.44))
-                if is_mf_pitch
-                else (0.85 if base_pitch >= 28.0 else 0.5)
-            )
-            box_pad_mm = max(0.0, 0.5 * (pitch - flen))
+        if is_single_pano:
+            max_start_search = max(0.0, float(film_end_mm) - flen)
+            gap_half_mm = 1.6
             for start in np.arange(0.0, max_start_search + 0.01, 0.2):
-                boundary_vals: list[float] = []
-                interior_vals: list[float] = []
-                empty_penalty = 0.0
-                valid_frames = 0
-
-                for i in range(count):
-                    fy0 = start + i * pitch
-                    fy1 = fy0 + pitch
-                    if fy0 >= film_end_mm - 5.0:
-                        empty_penalty += 1.0
-                        break
-                    valid_frames += 1
-                    # 프레임 내부(경계 제외) 콘텐츠 점수 및 빈 여백 페널티
-                    box_y0 = fy0 + box_pad_mm
-                    box_y1 = min(fy1 - box_pad_mm, film_end_mm)
-                    i0 = max(0, min(w - 1, int(round((box_y0 + margin_mm) * px_per_mm))))
-                    i1 = max(i0 + 1, min(w, int(round((box_y1 - margin_mm) * px_per_mm))))
-                    if i1 > i0:
-                        empty_frac = float(empty_col[i0:i1].mean())
-                        if empty_frac > 0.15:
-                            empty_penalty += empty_frac * 2.0
-                        interior_vals.append(float(1.0 - gap_score[i0:i1].mean()))
-                        if is_mf_pitch:
-                            # Penalize dark inter-frame border bleeding into either left or right box edge
-                            e_w = max(2, int(round(1.5 * px_per_mm)))
-                            b0 = max(0, min(w - 1, int(round(box_y0 * px_per_mm))))
-                            b1 = max(b0 + 1, min(w, int(round(box_y1 * px_per_mm))))
-                            if (b1 - b0) > 2 * e_w:
-                                edge_dark = 0.5 * (
-                                    float(gap_score[b0 : b0 + e_w].mean())
-                                    + float(gap_score[b1 - e_w : b1].mean())
-                                )
-                                empty_penalty += 0.45 * edge_dark
-                    if fy1 > film_end_mm + 2.5:
-                        empty_penalty += 0.35 * ((fy1 - film_end_mm) / max(1.0, pitch))
-
-                    # 컷 간 검은 경계선(start + (i+1)*pitch 중심 ±gap_half_mm)
-                    if i < count - 1 or fy1 <= film_end_mm + 1.5:
-                        b_mm = fy1
-                        g0 = max(0, min(w - 1, int(round((b_mm - gap_half_mm) * px_per_mm))))
-                        g1 = max(g0 + 1, min(w, int(round((b_mm + gap_half_mm) * px_per_mm))))
-                        if g1 > g0:
-                            boundary_vals.append(float(gap_score[g0:g1].mean()))
-
-                # 선두 왼쪽 검은 경계(start >= 0.4mm일 때 소폭 가산)
-                if start >= 0.4:
-                    g0 = max(0, min(w - 1, int(round((start - gap_half_mm) * px_per_mm))))
-                    g1 = max(g0 + 1, min(w, int(round((start + gap_half_mm) * px_per_mm))))
-                    if g1 > g0:
-                        boundary_vals.append(float(gap_score[g0:g1].mean()) * 0.8)
-
-                if valid_frames < max(1, min(count, 2)) or not boundary_vals or not interior_vals:
+                box_y0 = float(start)
+                box_y1 = min(box_y0 + flen, float(film_end_mm))
+                i0 = max(0, min(w - 1, int(round((box_y0 + margin_mm) * px_per_mm))))
+                i1 = max(i0 + 1, min(w, int(round((box_y1 - margin_mm) * px_per_mm))))
+                if i1 <= i0:
                     continue
-                score = 1.6 * float(np.mean(boundary_vals)) + 0.6 * float(np.mean(interior_vals)) - empty_penalty
+                empty_frac = float(empty_col[i0:i1].mean())
+                empty_penalty = empty_frac * 2.0 if empty_frac > 0.15 else 0.0
+                interior_val = float(1.0 - gap_score[i0:i1].mean())
+                e_w = max(2, int(round(1.5 * px_per_mm)))
+                b0 = max(0, min(w - 1, int(round(box_y0 * px_per_mm))))
+                b1 = max(b0 + 1, min(w, int(round(box_y1 * px_per_mm))))
+                if (b1 - b0) > 2 * e_w:
+                    edge_dark = 0.5 * (
+                        float(gap_score[b0 : b0 + e_w].mean())
+                        + float(gap_score[b1 - e_w : b1].mean())
+                    )
+                    empty_penalty += 0.45 * edge_dark
+                boundary_vals: list[float] = []
+                if box_y0 >= 0.4:
+                    g0 = max(0, min(w - 1, int(round((box_y0 - gap_half_mm) * px_per_mm))))
+                    g1 = max(g0 + 1, min(w, int(round((box_y0 + gap_half_mm * 0.5) * px_per_mm))))
+                    if g1 > g0:
+                        boundary_vals.append(float(gap_score[g0:g1].mean()))
+                if box_y1 <= float(film_end_mm) + 1.5:
+                    g0 = max(0, min(w - 1, int(round((box_y1 - gap_half_mm * 0.5) * px_per_mm))))
+                    g1 = max(g0 + 1, min(w, int(round((box_y1 + gap_half_mm) * px_per_mm))))
+                    if g1 > g0:
+                        boundary_vals.append(float(gap_score[g0:g1].mean()))
+                if not boundary_vals:
+                    continue
+                score = 1.6 * float(np.mean(boundary_vals)) + 0.6 * interior_val - empty_penalty
                 if score > best_score:
                     best_score = score
-                    best_start = float(start)
-                    best_pitch = float(pitch)
+                    best_start = box_y0
+                    best_pitch = base_pitch
+        else:
+            min_span = (count - 1) * min(pitch_candidates) + min(flen, min(pitch_candidates))
+            start_search_cap = 22.0 if base_pitch >= 40.0 else 15.0
+            max_start_search = min(
+                min(start_search_cap, base_pitch * 0.5),
+                max(4.0, film_end_mm - min_span + 4.0),
+                max(0.0, film_end_mm - min(flen, base_pitch)),
+            )
+
+            for pitch in pitch_candidates:
+                gap_half_mm = (
+                    max(0.85, min(2.8, (pitch - flen) * 0.44))
+                    if is_mf_pitch
+                    else (0.85 if base_pitch >= 28.0 else 0.5)
+                )
+                box_pad_mm = max(0.0, 0.5 * (pitch - flen))
+                for start in np.arange(0.0, max_start_search + 0.01, 0.2):
+                    boundary_vals = []
+                    interior_vals: list[float] = []
+                    empty_penalty = 0.0
+                    valid_frames = 0
+
+                    for i in range(count):
+                        fy0 = start + i * pitch
+                        fy1 = fy0 + pitch
+                        if fy0 >= film_end_mm - 5.0:
+                            empty_penalty += 1.0
+                            break
+                        valid_frames += 1
+                        # 프레임 내부(경계 제외) 콘텐츠 점수 및 빈 여백 페널티
+                        box_y0 = fy0 + box_pad_mm
+                        box_y1 = min(fy1 - box_pad_mm, film_end_mm)
+                        i0 = max(0, min(w - 1, int(round((box_y0 + margin_mm) * px_per_mm))))
+                        i1 = max(i0 + 1, min(w, int(round((box_y1 - margin_mm) * px_per_mm))))
+                        if i1 > i0:
+                            empty_frac = float(empty_col[i0:i1].mean())
+                            if empty_frac > 0.15:
+                                empty_penalty += empty_frac * 2.0
+                            interior_vals.append(float(1.0 - gap_score[i0:i1].mean()))
+                            if is_mf_pitch:
+                                # Penalize dark inter-frame border bleeding into either left or right box edge
+                                e_w = max(2, int(round(1.5 * px_per_mm)))
+                                b0 = max(0, min(w - 1, int(round(box_y0 * px_per_mm))))
+                                b1 = max(b0 + 1, min(w, int(round(box_y1 * px_per_mm))))
+                                if (b1 - b0) > 2 * e_w:
+                                    edge_dark = 0.5 * (
+                                        float(gap_score[b0 : b0 + e_w].mean())
+                                        + float(gap_score[b1 - e_w : b1].mean())
+                                    )
+                                    empty_penalty += 0.45 * edge_dark
+                        if fy1 > film_end_mm + 2.5:
+                            empty_penalty += 0.35 * ((fy1 - film_end_mm) / max(1.0, pitch))
+
+                        # 컷 간 검은 경계선(start + (i+1)*pitch 중심 ±gap_half_mm)
+                        if i < count - 1 or fy1 <= film_end_mm + 1.5:
+                            b_mm = fy1
+                            g0 = max(0, min(w - 1, int(round((b_mm - gap_half_mm) * px_per_mm))))
+                            g1 = max(g0 + 1, min(w, int(round((b_mm + gap_half_mm) * px_per_mm))))
+                            if g1 > g0:
+                                boundary_vals.append(float(gap_score[g0:g1].mean()))
+
+                    # 선두 왼쪽 검은 경계(start >= 0.4mm일 때 소폭 가산)
+                    if start >= 0.4:
+                        g0 = max(0, min(w - 1, int(round((start - gap_half_mm) * px_per_mm))))
+                        g1 = max(g0 + 1, min(w, int(round((start + gap_half_mm) * px_per_mm))))
+                        if g1 > g0:
+                            boundary_vals.append(float(gap_score[g0:g1].mean()) * 0.8)
+
+                    if valid_frames < max(1, min(count, 2)) or not boundary_vals or not interior_vals:
+                        continue
+                    score = 1.6 * float(np.mean(boundary_vals)) + 0.6 * float(np.mean(interior_vals)) - empty_penalty
+                    if score > best_score:
+                        best_score = score
+                        best_start = float(start)
+                        best_pitch = float(pitch)
 
         if best_score <= -1e8:
             self._log("[자동 위치 맞춤] 유효한 프레임 경계를 찾지 못했습니다. 피치/길이를 확인해 주세요.")
             return
 
         eff_flen = float(self._spin_flen.value())
-        if eff_flen > best_pitch - 0.15:
+        if not (preserve_mf_format or is_single_pano) and eff_flen > best_pitch - 0.15:
             eff_flen = round(max(14.0, best_pitch - 0.2), 2)
             self._spin_flen.blockSignals(True)
             self._spin_flen.setValue(eff_flen)
             self._spin_flen.blockSignals(False)
-        # 검출된 best_start는 컷 간 경계선 중심이므로, 프레임 길이(eff_flen)를 피치 구간 중앙에 대칭 배치
-        box_start = best_start + max(0.0, 0.5 * (best_pitch - eff_flen))
+        if is_single_pano:
+            box_start = best_start
+        else:
+            # 검출된 best_start는 컷 간 경계선 중심이므로, 프레임 길이(eff_flen)를 피치 구간 중앙에 대칭 배치
+            box_start = best_start + max(0.0, 0.5 * (best_pitch - eff_flen))
         box_start = min(box_start, max(0.0, float(self._strip_len_mm) - eff_flen))
         self._spin_offset.setValue(round(box_start, 2))
-        self._spin_pitch.setValue(round(best_pitch, 2))
+        if not (preserve_mf_format or is_single_pano):
+            self._spin_pitch.setValue(round(best_pitch, 2))
         self._on_relayout_clicked()
         self._log(
-            f"[자동 위치 맞춤] 컷 간 경계 검출 완료 — 시작 {box_start:.2f} mm · 피치 {best_pitch:.2f} mm · 길이 {self._spin_flen.value():.2f} mm"
+            f"[자동 위치 맞춤] 컷 간 경계 검출 완료 — 시작 {box_start:.2f} mm · 피치 {self._spin_pitch.value():.2f} mm · 길이 {self._spin_flen.value():.2f} mm"
         )
 
     def _build_strip_grade_bar(self) -> QFrame:
@@ -4101,6 +4338,11 @@ class CoolscanMainWindow(QMainWindow):
             or abs(float(p.white_clip_pct) - base.white_clip_pct) > 1e-2
             or abs(float(p.saturation) - base.saturation) > 1e-3
             or abs(float(p.sharpness) - base.sharpness) > 1e-3
+            or (
+                str(p.film_type) == "color_negative"
+                and str(getattr(p, "lab_look", "none") or "none").strip().lower() != "none"
+                and float(getattr(p, "lab_look_strength", DEFAULT_LAB_LOOK_STRENGTH)) > 0.0
+            )
             or bool(p.flip_horizontal)
         )
 
@@ -4124,6 +4366,10 @@ class CoolscanMainWindow(QMainWindow):
             items.append(f"채도 {p.saturation:.2f}")
         if abs(p.sharpness - base.sharpness) > 1e-3:
             items.append(f"선명도 {p.sharpness:.2f}")
+        look_k = str(getattr(p, "lab_look", "none") or "none").strip().lower()
+        look_s = float(getattr(p, "lab_look_strength", DEFAULT_LAB_LOOK_STRENGTH))
+        if str(p.film_type) == "color_negative" and look_k != "none" and look_s > 0.0:
+            items.append(f"랩룩 {look_k.capitalize()} {int(round(look_s * 100))}%")
         if p.flip_horizontal:
             items.append("좌우반전")
         if not items:
@@ -4338,7 +4584,15 @@ class CoolscanMainWindow(QMainWindow):
                 status = "미스캔"
             pano_suffix = ""
             if box.length_mm > single_max + 1e-6:
-                n_tiles = estimate_panorama_tile_count(box.length_mm, single_max)
+                if self._scanner_model_key(self._active_scanner()) == "LS-9000":
+                    n_tiles = estimate_ls9000_panorama_tile_count(
+                        box.length_mm,
+                        single_max,
+                        y_mm=box.y_mm,
+                        hw_start_mm=box.y_mm + 6.0,
+                    )
+                else:
+                    n_tiles = estimate_panorama_tile_count(box.length_mm, single_max)
                 pano_suffix = f" · 파노라마 {n_tiles}타일"
             p = self._frame_params.get(box.index, self._default_params)
             has_sld = self._has_slider_adjustments(p)
@@ -4430,6 +4684,7 @@ class CoolscanMainWindow(QMainWindow):
         self._log(f"[자동 Y보정] {val:+.2f} mm 적용 (신뢰도 {conf:.2f}, F{used_frame} 기준)")
 
     def _on_scan_strip_clicked(self) -> None:
+        self._reset_holder_af()
         is_ma21 = self._is_ma21_adapter()
         if is_ma21:
             auto_cal = False
@@ -4512,6 +4767,7 @@ class CoolscanMainWindow(QMainWindow):
         )
 
     def _on_strip_ready(self, res: ScanResult) -> None:
+        self._reset_holder_af()
         is_ma21 = self._is_ma21_adapter()
         if (not is_ma21) and getattr(res, "film_ejected_after_overview", False):
             self._last_film_ready = False
@@ -4873,7 +5129,46 @@ class CoolscanMainWindow(QMainWindow):
                 locked_calibration=ov_cal,
                 **extra_sp,
             )
-            self._strip_base_disp_u8 = develop_film_frame(landscape_rgb, base_params, output_16bit=False)
+            ov_spec_box: dict[str, Any] = {}
+            dev_ov_extra = _filter_supported_kwargs(
+                develop_film_frame,
+                {"spectral_diag_out": ov_spec_box},
+            )
+            self._strip_base_disp_u8 = develop_film_frame(
+                landscape_rgb, base_params, output_16bit=False, **dev_ov_extra
+            )
+            ov_diag = ov_spec_box.get("diagnostics")
+            if ov_diag is not None:
+                h_px, w_px = int(landscape_rgb.shape[0]), int(landscape_rgb.shape[1])
+                strip_len = max(1.0, float(self._raw_strip_result.h_mm))
+                strip_h = max(1.0, float(self._strip_height_mm))
+                cut_rois: list[tuple[int, int, int, int]] = []
+                if w_px > 4 and h_px > 4 and strip_len > 1.0 and strip_h > 1.0:
+                    for box in self._strip_canvas.frames:
+                        c0 = max(0, min(w_px - 1, int(round(box.y_mm / strip_len * w_px))))
+                        c1 = max(c0 + 1, min(w_px, int(round(box.end_mm() / strip_len * w_px))))
+                        r0 = max(0, min(h_px - 1, int(round(box.x_mm / strip_h * h_px))))
+                        r1 = max(r0 + 1, min(h_px, int(round((box.x_mm + box.height_mm) / strip_h * h_px))))
+                        if (c1 - c0) >= 4 and (r1 - r0) >= 4:
+                            cut_rois.append((c0, r0, c1, r1))
+                if cut_rois:
+                    clipped = compute_clipped_ratio_rgb_rects(landscape_rgb, cut_rois, inset_frac=0.03)
+                elif w_px > 20 and h_px > 20:
+                    mx = max(1, int(round(w_px * 0.05)))
+                    my = max(1, int(round(h_px * 0.05)))
+                    clipped = compute_clipped_ratio_rgb_rects(
+                        landscape_rgb, [(mx, my, w_px - mx, h_px - my)], inset_frac=0.0
+                    )
+                else:
+                    clipped = getattr(ov_diag, "clipped_ratio_rgb", (0.0, 0.0, 0.0))
+                ov_diag = replace(
+                    ov_diag,
+                    clipped_ratio_rgb=clipped,
+                    clipping_warning=has_clipping_warning(clipped),
+                )
+                self._last_overview_spectral_diag = ov_diag
+                if self._is_strip_color_locked() or not self._scanned_frames:
+                    self._update_spectral_diag_label(ov_diag)
         else:
             self._strip_base_disp_u8 = (
                 (landscape_rgb >> 8).astype(np.uint8) if landscape_rgb.dtype == np.uint16 else landscape_rgb.copy()
@@ -4978,7 +5273,8 @@ class CoolscanMainWindow(QMainWindow):
                 has_grade = bool(cmy_c or cmy_m or cmy_y or cmy_d or has_sld)
                 if has_grade:
                     applied_any = True
-                if lock_active and not has_grade:
+                is_slide_strip = _is_positive_film(self._default_params.film_type)
+                if (lock_active or (is_slide_strip and box.index not in self._scanned_frames)) and not has_grade:
                     continue
                 c0 = max(0, min(w_px - 1, int(round(box.y_mm / strip_len * w_px))))
                 c1 = max(c0 + 1, min(w_px, int(round(box.end_mm() / strip_len * w_px))))
@@ -5030,6 +5326,11 @@ class CoolscanMainWindow(QMainWindow):
                         np.float32(0.0),
                         np.float32(1.0),
                     )
+                if self._default_params.film_type == "color_negative":
+                    look_k = str(getattr(p, "lab_look", "none") or "none").strip().lower()
+                    look_s = float(getattr(p, "lab_look_strength", DEFAULT_LAB_LOOK_STRENGTH))
+                    if look_k != "none" and look_s > 0.0:
+                        patch = apply_lab_look(patch, look_k, look_s, in_place=True)
                 if abs(float(p.saturation) - base_sat) > 1e-3 and p.film_type != "bw_negative":
                     s = float(p.saturation) / max(0.01, float(base_sat))
                     inv_s = 1.0 - s
@@ -5067,18 +5368,28 @@ class CoolscanMainWindow(QMainWindow):
                 or (self._persist_strip_lock and self._strip_locked_cal is not None)
             )
         )
+        af_mode = self._af_mode()
+        do_af = (af_mode == "every_cut") or (af_mode == "once_per_holder" and not self._holder_af_done)
+        self._worker_af_requested = bool(do_af)
+        model_key = self._scanner_model_key(self._active_scanner())
+        fast_scan_flag = (
+            self._is_ls9000_fast_scan_enabled()
+            if model_key == "LS-9000"
+            else self._is_ls5000_fast_scan_enabled()
+        )
         cfg: dict[str, Any] = {
             "dpi": int(self._combo_dpi.currentData()),
             "bit_depth": int(self._combo_depth.currentData()),
             "include_ir": self._chk_ir_scan.isChecked(),
-            "autofocus": self._chk_af.isChecked(),
+            "autofocus": do_af,
+            "af_mode": af_mode,
             "use_frame_ae": bool(self._chk_frame_ae.isChecked()),
             "film_type": self._active_film_type(),
             "multisampling": ms_val,
             "lock_exposure": lock_exp,
             "dual_exposure": dual_exp,
             "dual_exposure_ev": float(self._combo_dual_ev.currentData() or 1.5),
-            "fast_scan": self._is_ls5000_fast_scan_enabled(),
+            "fast_scan": fast_scan_flag,
         }
         if self._persist_strip_lock and lock_exp and isinstance(self._strip_locked_exposures, dict):
             cfg["locked_exposures"] = dict(self._strip_locked_exposures)
@@ -5120,6 +5431,14 @@ class CoolscanMainWindow(QMainWindow):
         prev_cfg: dict[str, Any] = {
             "lock_exposure": lock_exp,
         }
+        if self._scanner_model_key(self._active_scanner()) == "LS-9000":
+            prev_cfg["fast_scan"] = bool(self._is_ls9000_fast_scan_enabled())
+        af_mode = self._af_mode()
+        preview_af = (af_mode == "once_per_holder") and (not self._holder_af_done)
+        self._worker_af_requested = bool(preview_af)
+        if preview_af:
+            prev_cfg["autofocus"] = True
+            prev_cfg["af_mode"] = af_mode
         if self._persist_strip_lock and lock_exp and isinstance(self._strip_locked_exposures, dict):
             prev_cfg["locked_exposures"] = dict(self._strip_locked_exposures)
         use_frame_ae = bool(self._chk_frame_ae.isChecked()) if hasattr(self, "_chk_frame_ae") else True
@@ -5160,6 +5479,10 @@ class CoolscanMainWindow(QMainWindow):
             self._worker.cancel()
 
     def _on_frame_previewed(self, frame_index: int, res: ScanResult, req_length_mm: float = 0.0) -> None:
+        if self._af_mode() == "once_per_holder" and (res.focus_pos is not None or self._worker_af_requested):
+            self._holder_af_done = True
+            self._worker_af_requested = False
+            self._update_af_ui()
         self._scanned_frames[frame_index] = res
         self._record_frame_scanned_geom(frame_index)
         self._preview_only_frames.add(frame_index)
@@ -5183,6 +5506,10 @@ class CoolscanMainWindow(QMainWindow):
         self._refresh_frame_list(update_overlays=not self._is_strip_color_locked())
 
     def _on_frame_scanned(self, frame_index: int, res: ScanResult, req_length_mm: float = 0.0) -> None:
+        if self._af_mode() == "once_per_holder" and (res.focus_pos is not None or self._worker_af_requested):
+            self._holder_af_done = True
+            self._worker_af_requested = False
+            self._update_af_ui()
         self._preview_only_frames.discard(frame_index)
         self._scanned_frames[frame_index] = res
         self._record_frame_scanned_geom(frame_index)
@@ -5429,6 +5756,12 @@ class CoolscanMainWindow(QMainWindow):
                 self._cut_spectral_base_override = (
                     (float(ov[0]), float(ov[1]), float(ov[2])) if (ov is not None and len(ov) == 3) else None
                 )
+            if hasattr(self, "_combo_lab_look"):
+                lk = str(getattr(p, "lab_look", "none") or "none").strip().lower()
+                li = self._combo_lab_look.findData(lk)
+                self._combo_lab_look.setCurrentIndex(li if li >= 0 else 0)
+                ls_pct = int(round(max(0.0, min(1.0, float(getattr(p, "lab_look_strength", DEFAULT_LAB_LOOK_STRENGTH)))) * 100))
+                self._sld_lab_look_strength.setValue(ls_pct)
             self._last_film_type = p.film_type
             self._sync_film_type_ui(p.film_type)
             self._refresh_slider_labels()
@@ -5498,9 +5831,14 @@ class CoolscanMainWindow(QMainWindow):
         self._lbl_sat.setText(f"{self._sld_sat.value() / 100.0:.2f}")
         self._lbl_sharp.setText(f"{self._sld_sharp.value() / 100.0:.2f}")
         self._lbl_ir_sens.setText(f"{self._sld_ir_sens.value() / 100.0:.2f}")
+        if hasattr(self, "_lbl_lab_look_strength") and hasattr(self, "_sld_lab_look_strength"):
+            self._lbl_lab_look_strength.setText(f"{self._sld_lab_look_strength.value()}%")
 
     def _read_params_from_controls(self) -> RenderParams:
         extra_sp = self._spectral_ui_fields(base_override=self._cut_spectral_base_override)
+        if hasattr(self, "_combo_lab_look") and hasattr(self, "_sld_lab_look_strength"):
+            extra_sp["lab_look"] = str(self._combo_lab_look.currentData() or "none")
+            extra_sp["lab_look_strength"] = self._sld_lab_look_strength.value() / 100.0
         return RenderParams(
             film_type=str(self._combo_film_type.currentData()),
             exposure_ev=self._sld_ev.value() / 100.0,
@@ -5555,6 +5893,12 @@ class CoolscanMainWindow(QMainWindow):
 
         self._update_frame_ae_ui()
         self._sync_film_type_ui(new_type)
+        if _is_positive_film(new_type):
+            # Ensure unvisited cuts on a slide strip never keep stale C-41 negative film_type.
+            self._default_params = replace(self._default_params, film_type=new_type)
+            for k, fp in list(self._frame_params.items()):
+                if not _is_positive_film(fp.film_type):
+                    self._frame_params[k] = replace(fp, film_type=new_type)
         self._on_dev_param_changed()
         self._render_strip_overview()
 
@@ -5742,6 +6086,12 @@ class CoolscanMainWindow(QMainWindow):
         proxy_rgb, proxy_ir, proxy_dpi = self._get_preview_proxy(fidx, res)
         scan_gen = self._frame_scan_gen.get(fidx, 0)
         analysis_key = (fidx, scan_gen, params.film_type)
+        lock = params.locked_calibration
+        has_locked_neg = (
+            params.film_type == "color_negative"
+            and isinstance(lock, dict)
+            and str(lock.get("film_type", "")) == "color_negative"
+        )
         is_spectral_neg = (
             params.film_type == "color_negative"
             and getattr(params, "develop_engine", "classic") == "spectral"
@@ -5751,7 +6101,7 @@ class CoolscanMainWindow(QMainWindow):
             scan_gen,
             params.film_type,
             int(round(params.ir_sensitivity * 100)),
-            1 if is_spectral_neg else 0,
+            1 if (is_spectral_neg or has_locked_neg) else 0,
         )
 
         mode = self._combo_view_mode.currentIndex()
@@ -6096,13 +6446,29 @@ class CoolscanMainWindow(QMainWindow):
             if si >= 0:
                 with QSignalBlocker(self._combo_scan_speed):
                     self._combo_scan_speed.setCurrentIndex(si)
+        if hasattr(self, "_combo_ls9000_ccd_mode"):
+            ls9000_fast_saved = s.value("scan/ls9000_fast_scan", True, type=bool)
+            si9 = self._combo_ls9000_ccd_mode.findData(bool(ls9000_fast_saved))
+            if si9 >= 0:
+                with QSignalBlocker(self._combo_ls9000_ccd_mode):
+                    self._combo_ls9000_ccd_mode.setCurrentIndex(si9)
         if s.contains("scan/include_ir"):
             self._chk_ir_scan.setChecked(s.value("scan/include_ir", True, type=bool))
-        if not s.value("app/af_default_v2", False, type=bool):
-            self._chk_af.setChecked(True)
+        af_mode_loaded = "every_cut"
+        if s.contains("scan/af_mode"):
+            raw_af = str(s.value("scan/af_mode", "every_cut", type=str) or "every_cut")
+            if raw_af in ("off", "once_per_holder", "every_cut"):
+                af_mode_loaded = raw_af
+        elif not s.value("app/af_default_v2", False, type=bool):
+            af_mode_loaded = "every_cut"
             s.setValue("app/af_default_v2", True)
         elif s.contains("scan/autofocus"):
-            self._chk_af.setChecked(s.value("scan/autofocus", True, type=bool))
+            af_mode_loaded = "every_cut" if s.value("scan/autofocus", True, type=bool) else "off"
+        af_idx = self._combo_af_mode.findData(af_mode_loaded)
+        if af_idx >= 0:
+            with QSignalBlocker(self._combo_af_mode):
+                self._combo_af_mode.setCurrentIndex(af_idx)
+        self._update_af_ui()
         if s.contains("scan/dual_exposure"):
             self._chk_dual_exposure.setChecked(s.value("scan/dual_exposure", False, type=bool))
         if s.contains("scan/dual_exposure_ev"):
@@ -6232,8 +6598,10 @@ class CoolscanMainWindow(QMainWindow):
         s.setValue("scan/bit_depth", int(self._combo_depth.currentData()))
         s.setValue("scan/multisampling", int(self._saved_multisampling))
         s.setValue("scan/ls5000_fast_scan", bool(self._is_ls5000_fast_scan_enabled()))
+        s.setValue("scan/ls9000_fast_scan", bool(self._is_ls9000_fast_scan_enabled()))
         s.setValue("scan/include_ir", self._chk_ir_scan.isChecked())
-        s.setValue("scan/autofocus", self._chk_af.isChecked())
+        s.setValue("scan/af_mode", self._af_mode())
+        s.setValue("scan/autofocus", self._af_mode() != "off")
         s.setValue("scan/use_frame_ae", bool(self._saved_frame_ae))
         s.setValue("scan/dual_exposure", self._chk_dual_exposure.isChecked())
         s.setValue("scan/dual_exposure_ev", float(self._combo_dual_ev.currentData() or 1.5))

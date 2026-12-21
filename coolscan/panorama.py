@@ -20,6 +20,10 @@ DEFAULT_MAX_PANORAMA_MM = 100.0
 MF_2TILE_TARGET_OVERLAP_RATIO = 0.32
 MF_3TILE_TARGET_OVERLAP_RATIO = 0.28
 MF_MIN_OVERLAP_RATIO = 0.22
+LS9000_SINGLE_PASS_MAX_MM = 83.67
+LS9000_TILE1_MAX_MM = 74.0
+LS9000_REST_TILE_MAX_MM = 63.0
+LS9000_MIN_OVERLAP_MM = 12.0
 
 
 def choose_panorama_overlap_ratios(
@@ -137,6 +141,83 @@ def plan_panorama_tiles_mm(
             )
         )
     return plans
+
+
+def plan_ls9000_panorama_tiles_mm(
+    y_mm: float,
+    h_mm: float,
+    *,
+    single_pass_max_mm: float = LS9000_SINGLE_PASS_MAX_MM,
+    tile1_max_mm: float = LS9000_TILE1_MAX_MM,
+    rest_max_mm: float = LS9000_REST_TILE_MAX_MM,
+    min_overlap_mm: float = LS9000_MIN_OVERLAP_MM,
+    hw_start_mm: Optional[float] = None,
+) -> list[PanoramaTilePlan]:
+    """Plan LS-9000 ED single/multi-tile medium-format scan with equal seam overlaps.
+
+    - Any frame <= `single_pass_max_mm` (83.67 mm = 13,176 MUD, covering 6x4.5..6x9 83.5 mm)
+      is planned as 1 single-pass tile.
+    - Multi-tile panoramas cap Tile 1 <= 74.0 mm (when starting inside Zone 0 `hw_start_mm <= 35.0 mm`,
+      else 63.0 mm) and Tile 2..N <= 63.0 mm to prevent LS-9000 Zone 1/2 optical vignetting,
+      yielding 2 tiles for 6x12 (114 mm) and exactly 3 equal-overlap tiles for 6x17 (168..176 mm).
+    """
+    start_y = max(0.0, float(y_mm))
+    total_h = max(1.0, float(h_mm))
+    single_cap = max(10.0, float(single_pass_max_mm))
+    if total_h <= single_cap + 1e-6:
+        return [PanoramaTilePlan(index=0, req_y_mm=start_y, req_h_mm=total_h, expected_overlap_prev_mm=0.0)]
+
+    t1_cap = float(tile1_max_mm) if (hw_start_mm is None or float(hw_start_mm) <= 35.0) else float(rest_max_mm)
+    rest_cap = max(16.0, float(rest_max_mm))
+    min_ov = max(4.0, min(rest_cap * 0.4, float(min_overlap_mm)))
+    max_step = max(10.0, rest_cap - min_ov)
+
+    rem_after_t1 = max(0.0, total_h - t1_cap)
+    n_rest = max(1, int(math.ceil((rem_after_t1 - 1e-6) / max_step)))
+    t1_h = t1_cap
+    rest_h = rest_cap
+    ov_mm = (t1_h + n_rest * rest_h - total_h) / float(n_rest)
+    if ov_mm > 20.0:
+        excess = (ov_mm - 20.0) * float(n_rest)
+        shrink = excess / float(n_rest + 1)
+        t1_h = max(48.0, t1_h - shrink)
+        rest_h = max(48.0, rest_h - shrink)
+        ov_mm = max(0.0, (t1_h + n_rest * rest_h - total_h) / float(n_rest))
+
+    plans: list[PanoramaTilePlan] = [
+        PanoramaTilePlan(index=0, req_y_mm=start_y, req_h_mm=t1_h, expected_overlap_prev_mm=0.0)
+    ]
+    cur_end = start_y + t1_h
+    for ri in range(n_rest):
+        ty = cur_end - ov_mm
+        plans.append(
+            PanoramaTilePlan(
+                index=ri + 1,
+                req_y_mm=ty,
+                req_h_mm=rest_h,
+                expected_overlap_prev_mm=ov_mm,
+            )
+        )
+        cur_end = ty + rest_h
+    return plans
+
+
+def estimate_ls9000_panorama_tile_count(
+    length_mm: float,
+    single_pass_max_mm: float = LS9000_SINGLE_PASS_MAX_MM,
+    *,
+    y_mm: float = 0.0,
+    hw_start_mm: Optional[float] = None,
+) -> int:
+    """Return the exact LS-9000 tile count matching `plan_ls9000_panorama_tiles_mm`."""
+    return len(
+        plan_ls9000_panorama_tiles_mm(
+            y_mm=y_mm,
+            h_mm=length_mm,
+            single_pass_max_mm=single_pass_max_mm,
+            hw_start_mm=hw_start_mm,
+        )
+    )
 
 
 def shift_ccd_axis(arr: np.ndarray, dx: int) -> np.ndarray:

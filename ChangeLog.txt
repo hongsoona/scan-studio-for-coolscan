@@ -2,6 +2,27 @@
 
 ## [Unreleased]
 ### Added / Fixed / Changed
+- **LS-9000 ED 네이티브 3-라인 동시 CCD 스캔 (`w[44]=0x40`) + 폐루프 3-CCD 게인 평탄화 (`coolscan/ls9000_threeline.py`, `coolscan/scanner.py`, `coolscan/simulator.py`, `coolscan/gui/main_window.py`, `tests/test_ls9000_threeline_af_pano.py`)**:
+  - `LS-9000` 물리 3-라인 CCD(`optical_gap=12`, `36 MUD/band`) 광학 약수 해상도(`4000 / 2000 / 1333 / 1000 / 666 DPI`) + `fast_scan=True` + 비-IT8 조건에만 엄격 격리된 3-라인 동시 판독 모듈 `coolscan/ls9000_threeline.py`를 추가했습니다(`LS-50`·`LS-4000`·`LS-5000`, `800/500/400 DPI`, IT8 타겟, `Super Fine(1-라인)`은 기존 `w[44]=0x02` 유지).
+  - `SET WINDOW` 36-MUD 밴드 높이 정렬 및 `Sense Key 0x01` 허용, `GET WINDOW(1)` 기반 실기기 광학 전 폭(`gw_mud`) 동기화 + `pitch` 박스 평균화(서브광학 노이즈 저감), `0x09/80/XX → READ 0x28(DTC=0x87) → SCAN 0x1B` 최대 6회 협조 핸드셰이크, 노출 100% 원값 유지, 그리고 선형 16-bit RGB+IR 단계에서 인접 `CCD 0→1 / 1→2 / 2→0` 경계를 `±1.5%` 안전 한도 내 평탄화하는 폐루프 IQM 게인 평탄화(`balance_ls9000_three_line_gains`)를 실기 검증했습니다(`2000 DPI` RGB+IR 스캔 최대 약 2.4배 단축).
+  - Tab 1 스캔 설정에 `LS-9000` 전용 **`CCD 모드`**(`표준 (3-라인)` 기본 / `Super Fine (1-라인)`, `QSettings("scan/ls9000_fast_scan")`)를 추가하고, `표준 (3-라인)` 1컷 빠른 프리뷰를 `666×666 DPI` 3-라인(`gap=2`, `6×` 광학 박스 평균화)으로 최적화했습니다.
+- **오토포커스(AF) 3-모드 (`끄기` / `홀더당 1회` / `컷마다`) + `재초점` (`coolscan/gui/main_window.py`, `tests/test_ls9000_threeline_af_pano.py`)**:
+  - Tab 1 오토포커스 옵션을 3-모드 콤보박스(`off` / `once_per_holder` / `every_cut`, 기존 `QSettings("scan/autofocus")` 하위 호환 마이그레이션 포함)와 **`재초점`** 버튼으로 확장했습니다.
+  - `홀더당 1회` 모드에서는 홀더 장착·오버뷰 후 첫 컷 프리뷰/스캔에서만 AF를 1회 실행하고 이후 컷(일괄 스캔 2..N컷 포함)은 초점을 유지해 컷당 AF 대기 시간을 절약하며, 새 오버뷰·배출·`LS-9000` 홀더 교체 VPD 감지·재연결·`재초점` 클릭 시 자동 초기화됩니다.
+- **LS-9000 ED 중형 파노라마 타일 플래너 보강 및 자동 정렬 포맷 유지 (`coolscan/panorama.py`, `coolscan/scanner.py`, `coolscan/gui/strip_canvas.py`, `coolscan/gui/main_window.py`, `tests/test_ls9000_threeline_af_pano.py`)**:
+  - `plan_ls9000_panorama_tiles_mm()` / `estimate_ls9000_panorama_tile_count()`를 추가해 `6×4.5~6×9 (83.5 mm <= 83.67 mm = 13,176 MUD)` 1타일, `6×12 (114 mm)` 2타일(`2T`), `6×17 (168~176 mm, 프리셋 174.5 mm)` 비네팅 안전 구간 내 정확히 3타일(`3T`) 균등 오버랩 분할을 보장하고 프레임 목록 배지·캔버스 점선 가이드와 동기화했습니다.
+  - `자동 위치 맞춤` 실행 시 사용자가 선택한 LS-9000 중형 프리셋의 컷 길이와 피치를 유지하며 단컷 파노라마(`6×12`/`6×17`) 경계 탐색 범위를 스트립 전체 유효 구간으로 확장했고, 전용 테스트(`tests/test_ls9000_threeline_af_pano.py` 5종)를 추가해 전체 자동 테스트 스위트를 총 98종으로 확장했습니다.
+- **상용 랩 컬러 룩 프리셋 (`Noritsu / Frontier / Kodak`, `coolscan/lab_look.py`, `coolscan/processing.py`, `coolscan/__init__.py`, `coolscan/gui/main_window.py`, `tests/test_lab_look_clut_hdr_fixes.py`)**:
+  - `warmscan`에서 검증된 17-노트 1D RGB 커브(`0.0 → 0.0` 순흑 고정)와 행 합 `1.0000` 3×3 크로스토크 행렬 기반의 상용 미니랩 컬러 룩(`none` / `noritsu` / `frontier` / `kodak`, 기본 강도 `0.75`)을 신규 모듈 `coolscan/lab_look.py`로 추가했습니다.
+  - `color_negative`의 `Classic` 및 `Spectral` 양쪽 최종 포지티브 출력 단계에 적용하며(`bw_negative` · `positive` · `linear_raw_mode` · `linear_tif` 완전 바이패스, `"none"` / `strength <= 0.0` 0 DN 바이패스), Tab 2 컬러 네거티브 보정 패널에 **`랩 룩`** 드롭다운과 **`강도`** 슬라이더(`0~100%`)를 추가했습니다.
+- **슬라이드 3D cLUT (`17×17×17` `A2B0` `mft2`) IT8 ICC 엔진 & 세로 타겟 자동 90° 회전 (`coolscan/it8_calibration.py`, `coolscan/gui/it8_dialog.py`, `coolscan/scanner.py`, `coolscan/gui/main_window.py`)**:
+  - 기존 `build_icc_v2_matrix_shaper()` 하위 호환을 유지하면서, 지각 공간($u = \mathrm{TRC}(d)^{1/2.2}$) Cholesky 정규화 3D 가우시안 RBF 잔차를 피팅한 **`17×17×17` `A2B0` (`mft2`) 3D cLUT + Matrix+Shaper 겸용 ICC v2.4 프로파일** 생성(`build_icc_v2_clut_and_matrix()`)을 기본 적용했습니다.
+  - `apply_icc_profile_f32()`에 `A2B0`/`A2B1`/`A2B2`(`mft2` 16-bit / `mft1` 8-bit, `XYZ`/`Lab` PCS) 파싱 + 6-단체 **사면체(Tetrahedral) 3D 보간**, 외부 프로파일용 Bradford `wtpt → D50` 자동 색순응, **Adobe식 Black Point Compensation (BPC)**, **휘도 보존 소프트 색역 클리핑(`soft_gamut_clip_rgb`)**을 구현했습니다.
+  - 세로(`height > width`, 예: `FH-835M`) IT8 타겟 스캔/로드 시 코너 검출 전 자동으로 시계방향 90° 회전(`orient_it8_target_landscape()`)하며, `SA-21` 슬라이드 + `skip_ae=True` 오버뷰에 `SLIDE_FIXED_EXPOSURES`를 일관 적용하고 슬라이드 전환 시 미방문 컷의 잔여 C-41 파라미터 오반전을 방지했습니다.
+- **스트립 잠금 + IR 검정 테두리 보존, Spectral 오버뷰 ROI 클리핑 정밀화 및 듀얼 노출 채널별 코사인 테이퍼 (`coolscan/processing.py`, `coolscan/spectral.py`, `coolscan/hdr_exposure.py`, `coolscan/gui/main_window.py`, `tests/test_lab_look_clut_hdr_fixes.py`)**:
+  - `color_negative` + `locked_calibration` 활성 시 IR 먼지 제거(`reconstruct_rgb=True`)가 정상 픽셀을 원본 16-bit RGB와 비트 동일하게 보존한 채 스트립 고정 기준으로 현상하도록 수정해, 밝은 장면(고밀도 네거티브) 컷의 미감광 검정 테두리·암부 회색 들뜸을 제거했습니다.
+  - `compute_clipped_ratio_rgb_rects()`를 추가해 Spectral 오버뷰 하이라이트 클리핑 진단을 컷 박스 내부 ROI(3% 인셋, 컷 미배치 시 5% 내부 여백 폴백) 기준으로 평가하여 스트립 끝단 백색광·테두리로 인한 거짓 경고를 제거했습니다.
+  - `merge_dual_exposure()` 블렌딩 가중치를 공용 `max(R,G,B)`에서 **채널별 코사인 테이퍼 `w_high[c]`**로 개선해 C-41 오렌지 마스크에서 Pass-2 Red가 먼저 포화되어도 Green/Blue 채널의 고SNR 데이터를 그대로 보존하며, 전용 회귀 테스트(`tests/test_lab_look_clut_hdr_fixes.py` 7종)를 추가해 전체 자동 테스트 스위트를 총 93종으로 확장했습니다.
 - **롤 단위 노출·컬러 잠금 유지 (`현재 잠금 설정 유지`, `coolscan/gui/main_window.py`, `coolscan/scanner.py`, `coolscan/simulator.py`, `coolscan/spectral.py`, `tests/test_roll_lock_persistence.py`)**:
   - Tab 1 `스트립 컬러,노출 잠금` 옆에 세션 전용(인메모리, 앱 종료 시 자동 해제, `MA-21` 비활성화) **`현재 잠금 설정 유지`** 체크박스를 추가했습니다.
   - 활성화 시 필름 배출(`_clear_film_session_state`) 및 다음 스트립 오버뷰 수신(`_render_strip_overview`) 후에도 이전 스트립의 `_strip_locked_cal`, `_strip_locked_exposures`, `_strip_locked_spectral_base_rgb` 및 잠금 상태를 덮어쓰지 않고 유지하며, 다음 스트립의 프리뷰·개별/일괄 스캔에 `locked_exposures` + `skip_ae=True`로 동일 노출을 전달합니다.

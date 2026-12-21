@@ -461,7 +461,8 @@ class TestLs5000TwoLine(unittest.TestCase):
             ("LS-5000 ED", 2000, True, 0x02),
             ("LS-50 ED", 4000, True, 0x02),
             ("LS-4000 ED", 4000, True, 0x02),
-            ("LS-9000 ED", 4000, True, 0x02),
+            ("LS-9000 ED", 4000, False, 0x02),
+            ("LS-9000 ED", 800, True, 0x02),
         ):
             tm = _TwoLineMockTransport(product)
             sc = CoolscanScanner(transport=tm)
