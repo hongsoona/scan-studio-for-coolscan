@@ -1,6 +1,6 @@
 # Scan Studio for coolscan ChangeLog
 
-## [Unreleased]
+## [v1.3.0] - 2026-12-23
 ### Added / Fixed / Changed
 - **LS-9000 ED 네이티브 3-라인 동시 CCD 스캔 (`w[44]=0x40`) + 폐루프 3-CCD 게인 평탄화 (`coolscan/ls9000_threeline.py`, `coolscan/scanner.py`, `coolscan/simulator.py`, `coolscan/gui/main_window.py`, `tests/test_ls9000_threeline_af_pano.py`)**:
   - `LS-9000` 물리 3-라인 CCD(`optical_gap=12`, `36 MUD/band`) 광학 약수 해상도(`4000 / 2000 / 1333 / 1000 / 666 DPI`) + `fast_scan=True` + 비-IT8 조건에만 엄격 격리된 3-라인 동시 판독 모듈 `coolscan/ls9000_threeline.py`를 추가했습니다(`LS-50`·`LS-4000`·`LS-5000`, `800/500/400 DPI`, IT8 타겟, `Super Fine(1-라인)`은 기존 `w[44]=0x02` 유지).
@@ -34,6 +34,7 @@
   - 아날로그 게인 불변 상대 광학 밀도(`ΔD`), 협대역 RGB LED × C-41 염료 3×3 혼합 행렬 역산(`M`, `M⁻¹`, `U_eff`), `softplus`, 3종 프리셋(`Generic C-41` / `Portrait Neutral` / `Cool Daylight`), `unmix_strength` / `preflash` / `print_gamma_rgb`, 진단 요약(`κ₂(M)`, 적용 베이스 RGB, `> 0.1%` 하이라이트 클리핑 경고) 및 10%-trimmed circular mean 스포이드 샘플링을 순수 NumPy 모듈로 구현했습니다(Classic / Slide / B&W / Linear Raw TIFF 100% 호환 유지).
   - 스트립 잠금 OFF에서는 컷별 독립 Spectral 파라미터·Tab 2 컷 스포이드(회전/좌우 반전 역변환 지원)를, 스트립 잠금 ON에서는 스트립 공용 Spectral 설정과 컷 박스 자동 숨김/복원 기능을 갖춘 **오버뷰 스포이드**를 통해 오버뷰·프리뷰·단일/일괄 저장 전체를 일관 연동했습니다.
   - 전용 단위·헤드리스 GUI 테스트 3종(`tests/test_ls5000_twoline.py`, `tests/test_spectral_engine.py`, `tests/test_roll_lock_persistence.py`)을 추가해 전체 자동 테스트 스위트를 총 86종으로 확장했습니다.
+- **Windows 커널 드라이버(`usbscan.sys` / `scsiscan.sys`) 요구사항 및 macOS 무설치 안내 보강 (`README.md`, `README_EN.md`, `USER_MANUAL.html`)**: Windows 장치 관리자 `이미징 장치` 바인딩 요구사항, 기존 Nikon Scan / SilverFast 9 / VueScan 드라이버 공용 및 WinUSB 주의사항, macOS `libusb` 번들 무설치 차이를 한/영 README와 오프라인 매뉴얼에 명확히 정리했습니다.
 
 ## [v1.2.0] - 2026-12-16
 ### Added / Fixed / Changed
