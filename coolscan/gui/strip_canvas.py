@@ -133,7 +133,9 @@ class StripCanvasWidget(QWidget):
         return self._zoom
 
     def set_zoom(self, zoom: float, viewport_w: Optional[int] = None) -> None:
-        self._zoom = max(1.0, min(4.0, float(zoom)))
+        # 긴 롤(SA-30 전체 프리뷰, ~1.5m)은 232mm 스트립과 같은 배율까지 확대할 수 있게 상한을 늘린다
+        max_zoom = max(4.0, 4.0 * self.strip_length_mm / 232.0)
+        self._zoom = max(1.0, min(max_zoom, float(zoom)))
         base_w = max(self._base_min_w, int(viewport_w or self._base_min_w))
         if self._zoom <= 1.001:
             self._zoom = 1.0

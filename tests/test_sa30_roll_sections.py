@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
+import struct
 import sys
 import tempfile
 import unittest
@@ -21,7 +22,7 @@ for _p in (str(ROOT), str(ROOT / "tests")):
 
 from coolscan import CoolscanScanner
 from coolscan.gui.main_window import CoolscanMainWindow
-from coolscan.sense_codes import SenseInfo
+from coolscan.sense_codes import SenseInfo, decode_sense
 from coolscan.transport import ScannerTransport
 from test_panorama import _MockCoolscanTransport, _ok_sense
 
@@ -38,8 +39,10 @@ class _RollFeederMock(_MockCoolscanTransport):
         physics: bool = False,
         motor_scale: float = 1.0,
         overview_start_mm: float = 0.0,
+        reject_long_overview: bool = False,
     ) -> None:
         super().__init__(product=product, bcd_device=0x0110)
+        self._reject_long_overview = bool(reject_long_overview)
         self._max_frames = int(max_frames)
         self._physics = bool(physics)
         self._motor_scale = float(motor_scale)
@@ -51,10 +54,13 @@ class _RollFeederMock(_MockCoolscanTransport):
     def _pattern(phys_y_mud: np.ndarray, phys_x_mud: np.ndarray) -> np.ndarray:
         ym = phys_y_mud * (25.4 / 4000.0)
         xm = phys_x_mud * (25.4 / 4000.0)
+        # Quasi-periodic (incommensurate) texture: unambiguous within the matcher's search margin over 1.5 m
         return (
             0.46
-            + 0.26 * np.sin(ym * 0.71 + 0.0021 * ym * ym) * np.cos(xm * 0.37)
-            + 0.16 * np.cos((ym - 0.7 * xm) * 0.53)
+            + 0.18 * np.sin(ym * 0.71) * np.cos(xm * 0.37)
+            + 0.12 * np.sin(ym * 0.2337 + 1.0)
+            + 0.08 * np.sin(ym * 0.0911 + 2.0)
+            + 0.10 * np.cos((ym - 0.7 * xm) * 0.53)
         )
 
     def execute_cdb(
@@ -76,6 +82,11 @@ class _RollFeederMock(_MockCoolscanTransport):
             if self._is_ls5000:
                 buf[82] = 16
             return bytes(buf), sense
+        if op == 0x24 and self._reject_long_overview and len(data_out) >= 58:
+            w = data_out[8:58]
+            if w[42] == 0x02 and struct.unpack_from(">I", w, 18)[0] > 47672:
+                self.cdbs.append((op, cdb, data_out))
+                return b"", decode_sense(b"\x02\x05\x24\x00")
         if op == 0x1B and self._physics:
             w1 = self._active_windows.get(1, {})
             if w1.get("scan_kind") == 0x01:
@@ -90,7 +101,7 @@ class _RollFeederMock(_MockCoolscanTransport):
                 ys = (
                     start_mud
                     + (self._read_cursor_y + np.arange(n_lines)) * CoolscanScanner.LS5000_OVERVIEW_LINE_PITCH_MUD
-                ).astype(np.float32)[:, None]
+                ).astype(np.float64)[:, None]
                 xs = np.linspace(3946.0, 0.0, 96, dtype=np.float32)[None, :]
                 vals = np.clip(self._pattern(ys, xs) * 52000.0, 400, 62000).astype(">u2")
                 rgb16 = np.zeros((n_lines, 3, 96), dtype=">u2")
@@ -111,8 +122,8 @@ class _RollFeederMock(_MockCoolscanTransport):
             padded = ((line_bytes + 511) // 512) * 512
             n_lines = max(1, min(lh - self._read_cursor_y, alloc_len // max(1, padded)))
             phys_y_off = float(w1.get("y_off", 0)) / self._motor_scale
-            ys = (phys_y_off + (self._read_cursor_y + np.arange(n_lines)) * pitch).astype(np.float32)[:, None]
-            xs = np.linspace(3946.0, 0.0, lw, dtype=np.float32)[None, :]
+            ys = (phys_y_off + (self._read_cursor_y + np.arange(n_lines)) * pitch).astype(np.float64)[:, None]
+            xs = np.linspace(3946.0, 0.0, lw, dtype=np.float64)[None, :]
             if bytes_per_px == 2:
                 vals = np.clip(self._pattern(ys, xs) * 52000.0, 400, 62000).astype(">u2")
                 block = np.zeros((n_lines, n_colors, lw), dtype=">u2")
@@ -262,6 +273,56 @@ class TestSa30RollSections(unittest.TestCase):
         sc.scan_window(0.0, 180.0, 25.06, 37.84, dpi=400, include_ir=False, skip_ae=True)
         self.assertAlmostEqual(tm.tile_phys_y_mm[-1], sec_origin_mm + 180.0, delta=0.1)
 
+    def test_full_roll_continuous_preview_covers_all_slots(self) -> None:
+        for prod in ("LS-50 ED", "LS-4000 ED", "LS-5000 ED"):
+            sc, tm = _scanner(prod, max_frames=40)
+            ov = sc.scan_strip_overview(prepend_lead=False, roll_full_preview=True)
+            cont = [c for c in tm.set_window_calls if c["scan_kind"] == 0x02]
+            self.assertTrue(cont)
+            self.assertTrue(all(c["h_mud"] == 240000 and c["y_off"] == 0 for c in cont))
+            self.assertFalse(any(c["scan_kind"] == 0x01 for c in tm.set_window_calls))
+            self.assertGreater(ov.h_mm, 1500.0)
+            self.assertFalse(sc._roll_full_preview_unsupported)
+
+            # Without the option (or on a 6-frame SA-21) the window stays at the verified 47672 MUD
+            tm.set_window_calls.clear()
+            ov_std = sc.scan_strip_overview(prepend_lead=False)
+            self.assertTrue(all(c["h_mud"] == 47672 for c in tm.set_window_calls if c["scan_kind"] == 0x02))
+            self.assertLess(ov_std.h_mm, 320.0)
+            sc6, tm6 = _scanner(prod, max_frames=6)
+            sc6.scan_strip_overview(prepend_lead=False, roll_full_preview=True)
+            self.assertTrue(all(c["h_mud"] == 47672 for c in tm6.set_window_calls if c["scan_kind"] == 0x02))
+
+    def test_full_roll_preview_falls_back_when_firmware_rejects_long_window(self) -> None:
+        sc, tm = _scanner("LS-5000 ED", max_frames=40, reject_long_overview=True)
+        ov = sc.scan_strip_overview(prepend_lead=False, roll_full_preview=True)
+        self.assertTrue(sc._roll_full_preview_unsupported)
+        self.assertTrue(290.0 < ov.h_mm < 320.0)
+        accepted = [c for c in tm.set_window_calls if c["scan_kind"] == 0x02]
+        self.assertTrue(accepted and all(c["h_mud"] == 47672 for c in accepted))
+        # Later previews no longer try the long window
+        n_before = len(tm.cdbs)
+        sc.scan_strip_overview(prepend_lead=False, roll_full_preview=True)
+        long_tries = [
+            c for op, c, d in tm.cdbs[n_before:]
+            if op == 0x24 and len(d) >= 58 and d[50] == 0x02 and struct.unpack_from(">I", d, 26)[0] > 47672
+        ]
+        self.assertEqual(long_tries, [])
+
+    def test_full_roll_scale_is_refined_on_a_far_frame(self) -> None:
+        start_mm = 1.2
+        sc, tm = _scanner("LS-5000 ED", max_frames=40, physics=True, motor_scale=1.004, overview_start_mm=start_mm)
+        ov = sc.scan_strip_overview(prepend_lead=False, roll_full_preview=True)
+        self.assertGreater(ov.h_mm, 1500.0)
+        measured, _, _ = sc.calibrate_strip_y_offset(ov)
+        self.assertIsNotNone(measured)
+        assert sc._roll_y_scale is not None
+        self.assertAlmostEqual(sc._roll_y_scale, 1.004, delta=0.0006)
+        for y_req in (28.0, 600.0, 1320.0):
+            tm.tile_phys_y_mm.clear()
+            sc.scan_window(0.0, y_req, 25.06, 37.84, dpi=400, include_ir=False, skip_ae=True)
+            self.assertAlmostEqual(tm.tile_phys_y_mm[-1], start_mm + y_req, delta=0.9)
+
     def test_nominal_feed_keeps_scale_near_sa21_constant(self) -> None:
         sc, _ = _scanner("LS-5000 ED", max_frames=40, physics=True, motor_scale=1.0195, overview_start_mm=1.0)
         ov = sc.scan_strip_overview(prepend_lead=False)
@@ -293,6 +354,17 @@ class TestSa30RollSections(unittest.TestCase):
                 win._on_scan_strip_clicked = lambda: started.append(True)  # type: ignore[method-assign]
                 win._sync_roll_ui()
                 self.assertTrue(win._roll_bar.isVisibleTo(win))
+                # Whole-roll fast preview is the default; the 6-cut stepper only appears when it is off/refused
+                self.assertTrue(win._roll_full_preview_enabled())
+                self.assertFalse(win._btn_roll_next.isVisibleTo(win._roll_bar))
+                sc._roll_full_preview_unsupported = True
+                win._sync_roll_ui()
+                self.assertFalse(win._roll_full_preview_enabled())
+                self.assertTrue(win._btn_roll_next.isVisibleTo(win._roll_bar))
+                sc._roll_full_preview_unsupported = False
+                win._chk_roll_full.setChecked(False)
+                self.assertFalse(win._roll_full_preview_enabled())
+                self.assertTrue(win._btn_roll_next.isVisibleTo(win._roll_bar))
                 self.assertFalse(win._btn_roll_prev.isEnabledTo(win._roll_bar))
 
                 win._shift_roll_section(1)
@@ -306,9 +378,31 @@ class TestSa30RollSections(unittest.TestCase):
                 self.assertEqual(win._roll_section_idx, 6)
                 self.assertFalse(win._btn_roll_next.isEnabledTo(win._roll_bar))
 
+                # Re-enabling the whole-roll preview returns to the first section
+                win._chk_roll_full.setChecked(True)
+                self.assertEqual(win._roll_section_idx, 0)
+                self.assertEqual(sc.roll_base_mm, 0.0)
+                self.assertTrue(win._roll_full_preview_enabled())
+
+                win._chk_roll_full.setChecked(False)
+                win._shift_roll_section(2)
                 win._clear_film_session_state()
                 self.assertEqual(win._roll_section_idx, 0)
                 self.assertEqual(sc.roll_base_mm, 0.0)
+
+                # Roll layout fills frames to the end of a long strip (capped at 40) and long strips can zoom further
+                win._strip_len_mm = 1500.0
+                win._strip_canvas.set_strip_image(None, length_mm=1500.0, height_mm=25.06)
+                win._spin_offset.setValue(2.5)
+                win._spin_pitch.setValue(38.0)
+                win._spin_flen.setValue(37.84)
+                win._apply_roll_preset()
+                self.assertEqual(len(win._strip_canvas.frames), 39)
+                win._strip_canvas.set_zoom(20.0, viewport_w=800)
+                self.assertGreater(win._strip_canvas.zoom_level(), 4.0)
+                win._strip_canvas.set_strip_image(None, length_mm=232.0, height_mm=25.06)
+                win._strip_canvas.set_zoom(20.0, viewport_w=800)
+                self.assertAlmostEqual(win._strip_canvas.zoom_level(), 4.0, places=6)
 
                 # SA-21 (6 frames) hides the bar again
                 sc6, _ = _scanner("LS-5000 ED", max_frames=6)
