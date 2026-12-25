@@ -1673,6 +1673,39 @@ class CoolscanMainWindow(QMainWindow):
         row1b.addWidget(self._btn_all_r)
         lay.addLayout(row1b)
 
+        # Action row 1b-2: SA-30 roll film section stepper (visible only when the feeder reports > 6 frames)
+        self._roll_section_idx = 0
+        self._roll_bar = QWidget()
+        row_roll = QHBoxLayout(self._roll_bar)
+        row_roll.setContentsMargins(0, 0, 0, 0)
+        row_roll.setSpacing(4)
+        self._lbl_roll_section = QLabel("롤 필름 (SA-30): 1~6컷")
+        self._lbl_roll_section.setStyleSheet(
+            "color: #93c5fd; font-weight: bold; padding: 2px 6px; "
+            "background-color: #162033; border: 1px solid #2b3d59; border-radius: 4px;"
+        )
+        row_roll.addWidget(self._lbl_roll_section)
+        self._btn_roll_prev = QPushButton("◀ 이전 6컷")
+        self._btn_roll_prev.setStyleSheet("padding: 4px 6px;")
+        self._btn_roll_prev.setToolTip("롤 필름의 이전 6컷 구간으로 이동해 프리뷰를 다시 스캔합니다.")
+        self._btn_roll_prev.clicked.connect(lambda: self._shift_roll_section(-1))
+        row_roll.addWidget(self._btn_roll_prev)
+        self._btn_roll_next = QPushButton("다음 6컷 ▶")
+        self._btn_roll_next.setStyleSheet("padding: 4px 6px;")
+        self._btn_roll_next.setToolTip(
+            "롤 필름을 6컷(228 mm)만큼 앞으로 옮긴 구간을 프리뷰합니다. "
+            "프레임 배치는 그대로 유지되며, 2구간부터는 슬롯 분할 프리뷰(100 DPI)를 사용합니다."
+        )
+        self._btn_roll_next.clicked.connect(lambda: self._shift_roll_section(1))
+        row_roll.addWidget(self._btn_roll_next)
+        self._btn_roll_first = QPushButton("처음 구간")
+        self._btn_roll_first.setStyleSheet("padding: 4px 6px;")
+        self._btn_roll_first.clicked.connect(lambda: self._shift_roll_section(-self._roll_section_idx))
+        row_roll.addWidget(self._btn_roll_first)
+        row_roll.addStretch(1)
+        self._roll_bar.setVisible(False)
+        lay.addWidget(self._roll_bar)
+
         # Action row 1c: LS-9000 Medium-Format & Holder Layout Presets (visible when LS-9000 is active)
         self._ls9000_preset_bar = QWidget()
         row1c = QHBoxLayout(self._ls9000_preset_bar)
@@ -2835,6 +2868,7 @@ class CoolscanMainWindow(QMainWindow):
             self._frame_list,
             *self._preset_btns,
             *self._ls9000_preset_btns,
+            self._roll_bar,
         ):
             w.setEnabled(not busy)
         self._btn_cancel.setEnabled(busy)
@@ -3233,7 +3267,63 @@ class CoolscanMainWindow(QMainWindow):
             f"{product} · {adapter_model} ({detail})",
         )
 
+    def _roll_sections_supported(self) -> bool:
+        return bool(getattr(self._active_scanner(), "supports_roll_sections", False))
+
+    def _sync_roll_ui(self) -> None:
+        """Show the SA-30 roll section stepper only for roll feeders; never affects SA-21/MA-21/LS-9000."""
+        if not hasattr(self, "_roll_bar"):
+            return
+        scanner = self._active_scanner()
+        supported = self._roll_sections_supported()
+        if not supported:
+            self._roll_section_idx = 0
+        self._roll_bar.setVisible(supported)
+        if not supported:
+            return
+        n = int(getattr(scanner, "ROLL_SECTION_FRAMES", 6))
+        adv = float(getattr(scanner, "roll_section_advance_mm", 228.0))
+        max_idx = int(float(getattr(scanner, "max_roll_base_mm", 0.0)) // adv)
+        idx = self._roll_section_idx
+        self._lbl_roll_section.setText(
+            f"롤 필름 (SA-30): {idx * n + 1}~{idx * n + n}컷 구간 (+{idx * adv:.0f} mm)"
+        )
+        self._btn_roll_prev.setEnabled(idx > 0)
+        self._btn_roll_first.setEnabled(idx > 0)
+        self._btn_roll_next.setEnabled(idx < max_idx)
+
+    def _shift_roll_section(self, delta: int) -> None:
+        if self._is_busy or not self._roll_sections_supported() or delta == 0:
+            return
+        scanner = self._active_scanner()
+        adv = float(scanner.roll_section_advance_mm)
+        max_idx = int(float(scanner.max_roll_base_mm) // adv)
+        new_idx = min(max_idx, max(0, self._roll_section_idx + int(delta)))
+        if new_idx == self._roll_section_idx:
+            return
+        self._roll_section_idx = new_idx
+        scanner.set_roll_base_mm(new_idx * adv)
+        # 이전 구간 프리뷰·컷 캐시는 새 구간 좌표와 맞지 않으므로 비우고 곧바로 새 구간을 프리뷰한다
+        self._raw_strip_result = None
+        self._strip_landscape_raw = None
+        self._strip_base_disp_u8 = None
+        self._strip_cut_raw_cache.clear()
+        self._frame_scanned_geom.clear()
+        self._pending_scan_geom.clear()
+        self._strip_canvas.set_strip_image(None, length_mm=self._strip_len_mm, height_mm=self._strip_height_mm)
+        self._sync_roll_ui()
+        n = int(scanner.ROLL_SECTION_FRAMES)
+        self._log(
+            f"[롤 구간] {new_idx * n + 1}~{new_idx * n + n}컷 구간으로 이동 (+{new_idx * adv:.0f} mm) → 구간 프리뷰 시작"
+        )
+        self._on_scan_strip_clicked()
+
     def _clear_film_session_state(self) -> None:
+        self._roll_section_idx = 0
+        _sc = self._active_scanner()
+        if hasattr(_sc, "set_roll_base_mm"):
+            _sc.set_roll_base_mm(0.0)
+        self._sync_roll_ui()
         keep_roll_lock = bool(self._persist_strip_lock and self._is_strip_color_locked())
         self._reset_holder_af()
         self._raw_strip_result = None
@@ -3480,6 +3570,7 @@ class CoolscanMainWindow(QMainWindow):
         scanner = self._active_scanner()
         is_ls9000 = self._scanner_model_key(scanner) == "LS-9000"
         is_ma21 = (not is_ls9000) and self._is_ma21_adapter()
+        self._sync_roll_ui()
 
         if hasattr(self, "_btn_scan_strip"):
             if is_ma21:
@@ -4682,6 +4773,9 @@ class CoolscanMainWindow(QMainWindow):
         self._spin_y_offset.setValue(val)
         self._spin_y_offset.blockSignals(False)
         self._log(f"[자동 Y보정] {val:+.2f} mm 적용 (신뢰도 {conf:.2f}, F{used_frame} 기준)")
+        roll_scale = getattr(scanner, "_roll_y_scale", None)
+        if roll_scale is not None and self._roll_sections_supported():
+            self._log(f"[롤 이송 배율] SA-30 모드 2점 프로브 실측 배율 {float(roll_scale):.4f} 적용")
 
     def _on_scan_strip_clicked(self) -> None:
         self._reset_holder_af()
@@ -4696,6 +4790,11 @@ class CoolscanMainWindow(QMainWindow):
             auto_cal = self._chk_auto_y_cal.isChecked() if hasattr(self, "_chk_auto_y_cal") else True
             prepend_lead = self._chk_prepend_lead.isChecked() if hasattr(self, "_chk_prepend_lead") else False
             safe_slot = self._chk_safe_slot_preview.isChecked() if hasattr(self, "_chk_safe_slot_preview") else False
+            if float(getattr(self._active_scanner(), "roll_base_mm", 0.0) or 0.0) > 0.0:
+                # SA-30 롤 2구간 이후: 1구간에서 측정한 Y보정·이송 배율을 그대로 쓰는 슬롯 분할 프리뷰
+                auto_cal = False
+                prepend_lead = False
+                safe_slot = True
             mode_suffix = " (슬롯 분할 모드)" if safe_slot else ""
             if auto_cal and prepend_lead:
                 self._log(f"통스트립 전체 프리뷰 + 선단 보강 + 자동 Y보정 시작 (100 DPI){mode_suffix}...")
